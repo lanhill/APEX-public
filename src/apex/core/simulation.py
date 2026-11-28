@@ -19,6 +19,7 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 from apex.domain.observations import DataKey, ObservationSet
+from apex.domain.run_store import StoredRunMeta
 from apex.domain.state import StateVariable
 
 
@@ -330,6 +331,13 @@ def match_vectors(patterns: Sequence[str], available: Sequence[str]) -> tuple[st
 #: Called by an executor as each member finishes: ``(member_id, ok)``.
 MemberCallback = Callable[[int, bool], None]
 
+#: A member's forecast ``(n_keys,)``, or its failure.
+MemberResult = NDArray[np.float64] | MemberFailure
+
+#: Whether a streaming executor may launch its next candidate: called with the
+#: results finished so far, by member id, and the ids in flight.
+LaunchRule = Callable[[Mapping[int, MemberResult], frozenset[int]], bool]
+
 
 class SensitivitySimulator(Protocol):
     """A simulator that also returns its sensitivities (optional capability).
@@ -389,6 +397,55 @@ class Executor(Protocol):
         failure. It is for progress reporting only and must not change results.
         The workflow always passes it, so every executor must accept the keyword. A member
         that raised (a bug) is not reported.
+        """
+        ...
+
+
+class RunRecorder(Protocol):
+    """Where a recording simulator puts successful runs (the run store).
+
+    :class:`apex.storage.run_store.RunStore` is one; simulators see only this protocol.
+    """
+
+    def has(self, stack_id: str, input_digest: str) -> bool:
+        """Return whether the run is already kept."""
+        ...
+
+    def put(
+        self, meta: StoredRunMeta, inputs: Mapping[str, NDArray[np.generic]], files: Sequence[Path]
+    ) -> Path:
+        """Keep the run (its inputs and files); return where."""
+        ...
+
+
+@runtime_checkable
+class StreamingExecutor(Protocol):
+    """An executor that launches candidates one at a time while a rule allows.
+
+    An optional capability: :func:`apex.execution.streaming.run_until` uses it when an
+    executor has it, and runs waves through ``run_all`` otherwise.
+    """
+
+    def run_until(
+        self,
+        simulator: Simulator,
+        candidates: Sequence[MemberInput],
+        keys: Sequence[DataKey],
+        *,
+        launch: LaunchRule,
+        on_result: MemberCallback | None = None,
+    ) -> dict[int, MemberResult]:
+        """Run candidates in their order while ``launch`` allows; return results by id.
+
+        ``launch(finished, in_flight)`` is asked before each launch. While it answers
+        ``False`` nothing more is launched, but the members in flight run to their end: none
+        is ever cancelled. It is asked again once members have finished, and launching
+        resumes if it allows (a failure in flight may free a place). The call returns when
+        nothing is in flight and either ``launch`` is ``False`` or the candidates have run
+        out.
+        Candidates' ``member_id`` values must be distinct. ``launch`` decides only which
+        members run, never a member's result. ``on_result`` is as in
+        :meth:`Executor.run_all`.
         """
         ...
 

@@ -196,7 +196,7 @@ class _Sink:
 
 
 def test_the_taper_diagnostic_states_its_size_before_a_packed_taper_is_built() -> None:
-    """A diagnostic over its size limit must not build the whole taper (42 GB for Ula)."""
+    """A diagnostic over its size limit must not build the whole taper (42 GB, a field case)."""
     loc, _, state, gain, innov = _prepared({"taper_storage": "packed", "block_rows": 4}, False)
     sink = _Sink()
     loc.attach_diagnostics(sink)
@@ -287,7 +287,7 @@ def test_blocks_keep_the_peak_memory_well_below_one_dense_taper(
     dense_bytes = n_state * n_data * 8  # 80 MB
     loc = PriorAdaptiveLocalization([n_state], taper_storage="auto", block_rows=1000)
     # The universal threshold's correlations a few columns at a time (the default is sized
-    # for Ula's 200,713-row variables: 134 MB).
+    # for a field case's 200,713-row variables: 134 MB).
     monkeypatch.setattr(module, "_CORRELATION_ELEMENTS", 2**20)
     tracemalloc.start()
     try:

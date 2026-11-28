@@ -57,6 +57,7 @@ from apex.domain.surrogate import (
     SnapshotSet,
     TrainingDomain,
 )
+from apex.execution.streaming import parallel_width as parallel_width  # re-exported
 from apex.storage.surrogate_directory import MemberRecord, SurrogateDirectory
 
 logger = logging.getLogger(__name__)
@@ -200,28 +201,6 @@ def run_members(
         ran += len(wave)
     pending = tuple(m for m, _ in missing[ran:])
     return MembersOutcome(values, seconds, failed, pending)
-
-
-def parallel_width(executor: Executor, simulator: object = None) -> int | None:
-    """Return how many members an executor runs at once, if it says (``None``: unknown).
-
-    Its ``parallel_width`` (an optional capability: a number, or a method of the simulator,
-    as the ssh executor's, whose width is its hosts' slots over a member's threads), else
-    its ``workers`` (the local executors'), capped by the simulator's ``max_parallel_runs``
-    (an Eclipse licence count), as the executor caps its pool.
-    """
-    width = None
-    for name in ("parallel_width", "workers"):
-        value = getattr(executor, name, None)
-        if callable(value):
-            value = value(simulator)
-        if isinstance(value, int) and value > 0:
-            width = value
-            break
-    cap = getattr(simulator, "max_parallel_runs", None)
-    if width is not None and isinstance(cap, int) and cap > 0:
-        width = min(width, cap)
-    return width
 
 
 #: A stoppable set of runs goes in waves of this many times the executor's parallel width:

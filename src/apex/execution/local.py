@@ -11,8 +11,9 @@ import multiprocessing
 import os
 import time
 from collections.abc import Mapping, Sequence
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, as_completed, wait
 from dataclasses import dataclass
+from types import MappingProxyType
 
 import numpy as np
 from numpy.typing import NDArray
@@ -21,9 +22,11 @@ from apex.core.errors import SimulationError, TransientSimulationError
 from apex.core.plugins import executors
 from apex.core.resources import ResourcePools
 from apex.core.simulation import (
+    LaunchRule,
     MemberCallback,
     MemberFailure,
     MemberInput,
+    MemberResult,
     Simulator,
     refuse_unsupported_stop,
 )
@@ -166,6 +169,26 @@ class SerialExecutor:
             outputs.append(output)
         return outputs
 
+    def run_until(
+        self,
+        simulator: Simulator,
+        candidates: Sequence[MemberInput],
+        keys: Sequence[DataKey],
+        *,
+        launch: LaunchRule,
+        on_result: MemberCallback | None = None,
+    ) -> dict[int, MemberResult]:
+        """Run candidates in order, one at a time, while ``launch`` allows."""
+        distinct_ids(candidates)
+        finished: dict[int, MemberResult] = {}
+        for member in candidates:
+            if not launch(MappingProxyType(finished), frozenset()):
+                break
+            output = run_one(simulator, member, keys, self.pools, self.retry)
+            notify(on_result, member, output)
+            finished[member.member_id] = output
+        return finished
+
 
 @executors.register("process")
 class LocalProcessExecutor:
@@ -205,6 +228,64 @@ class LocalProcessExecutor:
         self.pools: ResourcePools = FilePools() if pools is None else pools
         self.retry = RetryPolicy(retries, retry_delay_s)
 
+    def _width(self, simulator: Simulator, n_members: int) -> int:
+        workers = min(self.workers, n_members)
+        cap = getattr(simulator, "max_parallel_runs", None)
+        if cap is not None and cap < workers:
+            logger.info(
+                "running %d members at a time (the simulator allows %d), not %d",
+                cap,
+                cap,
+                workers,
+                extra={"event": "parallel_runs_capped", "workers": workers, "cap": cap},
+            )
+            workers = cap
+        return workers
+
+    def run_until(
+        self,
+        simulator: Simulator,
+        candidates: Sequence[MemberInput],
+        keys: Sequence[DataKey],
+        *,
+        launch: LaunchRule,
+        on_result: MemberCallback | None = None,
+    ) -> dict[int, MemberResult]:
+        """Run candidates in order as workers free, while ``launch`` allows.
+
+        Members finishing together are recorded in the order of their ids. Members in
+        flight are never cancelled: a bug in one propagates once the others have ended.
+        """
+        distinct_ids(candidates)
+        finished: dict[int, MemberResult] = {}
+        if not candidates:
+            return finished
+        workers = self._width(simulator, len(candidates))
+        pending = iter(candidates)
+        exhausted = False
+        in_flight: dict[Future[MemberResult], MemberInput] = {}
+        context = multiprocessing.get_context(_START_METHOD)
+        with ProcessPoolExecutor(max_workers=workers, mp_context=context) as pool:
+            while True:
+                while not exhausted and len(in_flight) < workers:
+                    ids = frozenset(m.member_id for m in in_flight.values())
+                    if not launch(MappingProxyType(finished), ids):
+                        break
+                    member = next(pending, None)
+                    if member is None:
+                        exhausted = True
+                        break
+                    future = pool.submit(run_one, simulator, member, keys, self.pools, self.retry)
+                    in_flight[future] = member
+                if not in_flight:
+                    return finished
+                done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+                for future in sorted(done, key=lambda f: in_flight[f].member_id):
+                    member = in_flight.pop(future)
+                    output = future.result()  # a bug propagates; the pool waits for the rest
+                    notify(on_result, member, output)
+                    finished[member.member_id] = output
+
     def run_all(
         self,
         simulator: Simulator,
@@ -216,17 +297,7 @@ class LocalProcessExecutor:
         """Run every member in the pool; results keep the input order."""
         if not members:
             return []
-        workers = min(self.workers, len(members))
-        cap = getattr(simulator, "max_parallel_runs", None)
-        if cap is not None and cap < workers:
-            logger.info(
-                "running %d members at a time (the simulator allows %d), not %d",
-                cap,
-                cap,
-                workers,
-                extra={"event": "parallel_runs_capped", "workers": workers, "cap": cap},
-            )
-            workers = cap
+        workers = self._width(simulator, len(members))
         context = multiprocessing.get_context(_START_METHOD)
         with ProcessPoolExecutor(max_workers=workers, mp_context=context) as pool:
             futures = [
@@ -251,3 +322,11 @@ def notify(
     """Report one finished member to ``on_result``, if there is one."""
     if on_result is not None:
         on_result(member.member_id, not isinstance(output, MemberFailure))
+
+
+def distinct_ids(candidates: Sequence[MemberInput]) -> None:
+    """Refuse candidates sharing a ``member_id``: results are keyed by it."""
+    ids = [m.member_id for m in candidates]
+    if len(set(ids)) != len(ids):
+        repeated = sorted({i for i in ids if ids.count(i) > 1})
+        raise ValueError(f"candidates' member ids must be distinct; repeated: {repeated[:10]}")

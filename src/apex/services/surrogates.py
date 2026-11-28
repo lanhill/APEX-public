@@ -115,6 +115,7 @@ from apex.domain.surrogate import (
     FOLDS_NOTE,
     BuildCost,
     CoarseSection,
+    DesignSection,
     DomainSummary,
     FitRecord,
     GateResult,
@@ -152,6 +153,7 @@ from apex.storage.inputs import read_observation_section
 from apex.storage.locks import exclusive, serialized
 from apex.storage.run_directory import SURROGATE, RunDirectory
 from apex.storage.run_results import RunResults
+from apex.storage.run_store import RunStore, StoredRun
 from apex.storage.surrogate_directory import (
     BUILD_FINGERPRINT,
     CHECK,
@@ -380,6 +382,7 @@ def resolve_surrogate_config(
         "design": design.model_copy(update={
             "ensemble_file": design.ensemble_file and resolve(design.ensemble_file),
             "run_dir": None if design.run_dir is None else resolve(design.run_dir),
+            "store_dir": None if design.store_dir is None else resolve(design.store_dir),
             # A plan's options naming files are resolved as every plugin's.
             "options": {
                 key: os.path.abspath(base / str(value)) if _is_path_option(key, value) else value
@@ -785,8 +788,16 @@ def surrogate_case(
     field_plugin: str | None = None,
     field_region: str | None = None,
     connectivity_file: Path | None = None,
+    record: Callable[[Simulator, Executor], Simulator] | None = None,
 ) -> SurrogateCase:
     """Compose the stack a build (or a check) runs, from the case's configuration.
+
+    ``record(simulator, executor)`` wraps the stack's innermost simulator first, before
+    fields and the parameterizations (the run store's recorder,
+    ``services.run_store.recording``, given the executor that runs the members); it is
+    refused with an executor that runs whole stacks elsewhere (the ssh executor's remote
+    mode), whose files never come back, and for optimizations (not recorded yet).
+    ``None``: as before.
 
     ``keys`` are what the full runs answer (:func:`case_keys`), ``variances`` their
     observation errors' for a gate against them (``None``: relative errors).
@@ -803,6 +814,8 @@ def surrogate_case(
         the keys cannot be bounded in time.
     """
     if isinstance(case, OptimizationConfig):
+        if record is not None:
+            raise ConfigError("the run store does not record an optimization's runs yet")
         if fields:
             raise ConfigError(
                 "a surrogate of an optimization takes no [case] fields yet ("
@@ -827,6 +840,14 @@ def surrogate_case(
         properties = PropertyMap(composition.build_parameterizations(case), layout)
         executor = executors.create(case.execution.name, **case.execution.options)
         inner, cells, per_value = stack.simulator, 0, None
+        if record is not None:
+            if getattr(executor, "remote", False):
+                raise ConfigError(
+                    "the run store records runs whose files come back to this machine: the "
+                    "ssh executor's remote mode runs whole stacks on the hosts; use "
+                    'mode = "files"'
+                )
+            inner = record(inner, executor)
         if fields:
             # The region and the connectivity file only when named: a build without them
             # calls as before.
@@ -836,11 +857,11 @@ def surrogate_case(
             if connectivity_file is not None:
                 named["connectivity_file"] = connectivity_file
             inner, cells, per_value = _field_stack(
-                case, stack.simulator, fields, field_times, field_cells, field_plugin, **named,
+                case, inner, fields, field_times, field_cells, field_plugin, **named,
             )  # fmt: skip
         elif connectivity_file is not None:
             # No fields, but a plugin that takes the runs' cell graph.
-            inner = _cell_graph_stack(case, stack.simulator, connectivity_file, executor)
+            inner = _cell_graph_stack(case, inner, connectivity_file, executor)
         simulator = parameterized(inner, properties)
         composition.check_executor(executor, simulator)
         composition.prepare_remote(executor, simulator, case)
@@ -1602,6 +1623,128 @@ def _run_columns(
     )
 
 
+def _store_runs(
+    store_dir: Path, case: SurrogateCase
+) -> tuple[list[tuple[StoredRun, dict[str, NDArray[np.float64]]]], CaseFileSimulator, str]:
+    """Return the store's usable runs of the case with their inputs, the deck and its stack.
+
+    Usable: of the case's stack, whole (not stopped early) and with the case's inputs
+    (another case on the same deck and options shares the stack); runs whose stored inputs
+    cannot be read are left out with a warning. In the order of their input digests.
+
+    Raises
+    ------
+    ConfigError
+        If the case has parameterizations, its stack cannot be identified or read back from
+        files, or the store holds no usable run of it.
+    """
+    from apex.services.run_store import stack_identity
+
+    config = case.config
+    if not isinstance(config, HistoryMatchConfig):
+        raise ConfigError("plan 'store' is for history-matching cases (not optimizations) yet")
+    if config.parameterizations:
+        raise ConfigError(
+            "plan 'store' needs a case without [[parameterizations]]: the store keeps the "
+            "simulator's inputs, which cannot be mapped back to the state"
+        )
+    deck = composition.forecast_stack(_deck_alone(config), checks=False).simulator
+    if not isinstance(deck, CaseFileSimulator):
+        raise ConfigError(f"plan 'store' reads stored files: {config.simulator} leaves none")
+    # The program's version where the case's members run (its [execution]: the ssh
+    # executor's hosts), as the recorder named the stack.
+    stack_id = stack_identity(config, deck, case.executor).stack_id
+    sizes = {v.name: v.size for v in case.layout.variables}
+    usable: list[tuple[StoredRun, dict[str, NDArray[np.float64]]]] = []
+    seen = False
+    for run in RunStore(store_dir).iter(stack_id):
+        seen = True
+        if run.meta.stop_at is not None:
+            continue  # an early-start run is another snapshot
+        try:
+            inputs = run.inputs()
+        except Exception as error:  # noqa: BLE001 (a damaged stored run is left out)
+            logger.warning(
+                "stored run %s: its inputs cannot be read (%r); left out", run.path, error,
+                extra={"event": "store_run_unreadable", "path": str(run.path)},
+            )  # fmt: skip
+            continue
+        if {k: int(v.size) for k, v in inputs.items()} != sizes:
+            logger.warning(
+                "stored run %s has other inputs than the case's; left out", run.path,
+                extra={"event": "store_run_foreign", "path": str(run.path)},
+            )  # fmt: skip
+            continue
+        usable.append((run, inputs))
+    if not seen:
+        raise ConfigError(f"the run store {store_dir} holds no run of the case's stack {stack_id}")
+    if not usable:
+        raise ConfigError(f"the run store {store_dir} holds no run with the case's inputs")
+    return usable, deck, stack_id
+
+
+def store_runs_digest(store_dir: Path, case: SurrogateCase) -> str:
+    """Return a digest of the runs plan ``store`` reads (the build's fingerprint takes it).
+
+    Only those: runs of other stacks or cases, or stopped early, leave it unchanged.
+    """
+    usable, _, stack_id = _store_runs(store_dir, case)
+    return _digest([stack_id, [run.meta.input_digest for run, _ in usable]])
+
+
+def _store_columns(
+    store_dir: Path, case: SurrogateCase
+) -> tuple[dict[str, NDArray[np.float64]], NDArray[np.float64], NDArray[np.bool_]]:
+    """Return a run store's runs of the case, as :func:`_run_columns`.
+
+    Inputs ``{var: (size, n)}`` (the simulator's inputs, which are the state), outputs
+    ``(n_keys, n)`` read from the stored files at the keys, and ``(n,)`` which runs gave
+    every key finitely (a stored run that cannot be read counts as failed).
+
+    Raises
+    ------
+    ConfigError
+        As :func:`_store_runs`.
+    """
+    usable, deck, _ = _store_runs(store_dir, case)
+    sizes = {v.name: v.size for v in case.layout.variables}
+    columns: dict[str, list[NDArray[np.float64]]] = {name: [] for name in sizes}
+    values: list[NDArray[np.float64]] = []
+    for run, inputs in usable:
+        try:
+            read = np.asarray(deck.read(run.case, case.keys), dtype=np.float64)
+        except Exception as error:  # noqa: BLE001 (a damaged stored run is a failed one)
+            logger.warning(
+                "stored run %s does not give the keys: %r", run.path, error,
+                extra={"event": "store_run_unreadable", "path": str(run.path)},
+            )  # fmt: skip
+            read = np.full(len(case.keys), np.nan)
+        for name in sizes:
+            columns[name].append(np.asarray(inputs[name], dtype=np.float64).reshape(-1))
+        values.append(read)
+    pooled = np.ascontiguousarray(np.stack(values, axis=1))
+    return (
+        {k: np.ascontiguousarray(np.stack(v, axis=1)) for k, v in columns.items()},
+        pooled,
+        np.all(np.isfinite(pooled), axis=0),
+    )
+
+
+def _free_columns(
+    section: DesignSection, case: SurrogateCase
+) -> tuple[dict[str, NDArray[np.float64]], NDArray[np.float64], NDArray[np.bool_]]:
+    """Return the stored forecasts a free plan reuses: a run's (``run``) or a store's."""
+    if section.plan == "store":
+        assert section.store_dir is not None
+        return _store_columns(section.store_dir, case)
+    assert section.run_dir is not None
+    return _run_columns(section.run_dir, section.iterations, case)
+
+
+#: Plans that reuse stored forecasts: no simulator runs, no coarse runs, no fields.
+FREE_PLANS = ("run", "store")
+
+
 def _stored_generators(case: HistoryMatchConfig, layout: StateLayout) -> list[str]:
     """Return the prior generators of the case that ignore their random stream (``stored``)."""
     names = {case.prior.generator_for(v.name).name for v in layout.variables}
@@ -1690,8 +1833,8 @@ def design_plan(config: SurrogateConfig) -> BuiltinDesign | AdaptiveDesign:
             )
         if config.coarse is not None:
             raise ConfigError("[case] fields with a [coarse] stack are not supported yet")
-        if name == "run":
-            raise ConfigError("plan 'run' reuses a run's forecasts, which hold no fields")
+        if name in FREE_PLANS:
+            raise ConfigError(f"plan {name!r} reuses stored forecasts, which hold no fields")
     try:
         plan = surrogate_designs.create(name, **config.design.options)
     except UnknownPluginError as error:
@@ -1701,8 +1844,8 @@ def design_plan(config: SurrogateConfig) -> BuiltinDesign | AdaptiveDesign:
     except (TypeError, ValueError) as error:
         raise ConfigError(f"[design] plan = {name!r}: {error}") from error
     if isinstance(plan, BuiltinDesign):
-        if config.coarse is not None and name == "run":
-            raise ConfigError("plan 'run' has no coarse runs: [coarse] needs a drawn design")
+        if config.coarse is not None and name in FREE_PLANS:
+            raise ConfigError(f"plan {name!r} has no coarse runs: [coarse] needs a drawn design")
         return plan
     if config.coarse is not None or config.case.fields:
         raise ConfigError(
@@ -1931,8 +2074,8 @@ def _spare_columns(config: SurrogateConfig, case: SurrogateCase) -> int | None:
             else case.layout
         )
         columns = next(iter(_ensemble_file(section.ensemble_file, layout).values())).shape[-1]
-    elif section.plan == "run" and section.run_dir is not None:
-        _, _, finite = _run_columns(section.run_dir, section.iterations, case)
+    elif section.plan in FREE_PLANS:
+        _, _, finite = _free_columns(section, case)
         columns = int(np.count_nonzero(finite))
     else:
         return None
@@ -2003,7 +2146,7 @@ def calibration_count(config: SurrogateConfig, case: SurrogateCase) -> Calibrati
                 f"{spare}, or 0"
             )
         return CalibrationCount(given, f"[design] calibration = {given}", False, wanted,
-                                told is not None, config.design.plan == "run")  # fmt: skip
+                                told is not None, config.design.plan in FREE_PLANS)  # fmt: skip
     if not wanted:
         return CalibrationCount(0, None, True, False, told is not None)
     if adaptive:
@@ -2023,7 +2166,7 @@ def calibration_count(config: SurrogateConfig, case: SurrogateCase) -> Calibrati
         # a design that fitted before still does.
         rule += f", capped at the {spare} column(s) the design's ensemble leaves"
         runs = spare
-    return CalibrationCount(runs, rule, True, True, True, config.design.plan == "run")
+    return CalibrationCount(runs, rule, True, True, True, config.design.plan in FREE_PLANS)
 
 
 def draw_design(
@@ -2070,13 +2213,13 @@ def draw_design(
             ensemble = _ensemble_file(section.ensemble_file, layout)
             design = ensemble_design("file", ensemble, n_held, rng, n_train, n_only, n_cal)
         else:
-            assert section.run_dir is not None
-            ensemble, outputs, finite = _run_columns(section.run_dir, section.iterations, case)
+            ensemble, outputs, finite = _free_columns(section, case)
             # The design chooses among the members whose forecasts are finite; ids are the
             # pooled columns, so the others are recorded as failed by theirs.
             usable = np.flatnonzero(finite)
             design = ensemble_design(
-                "run", {k: v[:, usable] for k, v in ensemble.items()}, n_held, rng, n_train,
+                section.plan,  # type: ignore[arg-type]
+                {k: v[:, usable] for k, v in ensemble.items()}, n_held, rng, n_train,
                 n_calibration=n_cal,
             )  # fmt: skip
             assert design.training_columns is not None
@@ -2085,7 +2228,7 @@ def draw_design(
             train = [int(usable[c]) for c in design.training_columns]
             calibrating = [int(usable[c]) for c in design.calibration_columns or ()]
             return StoredDesign(
-                plan="run",
+                plan=section.plan,
                 held_out_ids=tuple(held),
                 training_ids=tuple(train),
                 held_out=design.held_out,
@@ -2249,6 +2392,9 @@ def fingerprint_parts(
     if not design.get("options"):
         # Absent before the plans' options existed: builds keep their digest.
         design.pop("options", None)
+    if design.get("store_dir") is not None:
+        # A store by the case's runs it holds, not its path: once they grew, another build.
+        design["store_dir"] = store_runs_digest(Path(design["store_dir"]), case)
     if not legacy:
         if design.get("ensemble_file") is not None:
             design["ensemble_file"] = _file_contents(design["ensemble_file"])
@@ -2411,11 +2557,11 @@ def _grown_training(
     )
     if fingerprint_parts(earlier, case).get("design") != saved_parts.get("design"):
         return None  # more than the training count changed
-    if config.design.plan not in ("file", "run"):
+    if config.design.plan not in ("file", *FREE_PLANS):
         raise ConfigError(
             f"{directory.path} holds a surrogate build of other runs (design differ): "
             f"raising [design] training from {before} to {config.design.training} reuses the "
-            "runs only with plan 'file' or 'run' (a "
+            "runs only with plan 'file', 'run' or 'store' (a "
             f"member is its ensemble's column); plan {config.design.plan!r} draws other "
             "inputs for the same ids: build in another output_dir"
         )
@@ -2577,27 +2723,27 @@ def plan_build(config: SurrogateConfig) -> SurrogateBuildPlan:
             f"a Latin hypercube over {case.layout.n_state} state entries spreads few runs over "
             "many coordinates; a field's design is better drawn from its prior (plan 'prior')"
         )
-    if config.design.plan == "run":
-        assert config.design.run_dir is not None
-        _, _, finite = _run_columns(config.design.run_dir, config.design.iterations, case)
+    if config.design.plan in FREE_PLANS:
+        _, _, finite = _free_columns(config.design, case)
         available = int(np.count_nonzero(finite))
         wanted = config.design.training + config.design.held_out + counted.runs
         if available < wanted:
+            source = config.design.run_dir or config.design.store_dir
             raise ConfigError(
-                f"{config.design.run_dir} holds {available} members with finite forecasts, "
+                f"{source} holds {available} members with finite forecasts, "
                 f"fewer than the {wanted} the design asks for"
                 + (f" (with {counted.runs} calibration runs)" if counted.runs else "")
             )
     runs = (
         0
-        if config.design.plan == "run"
+        if config.design.plan in FREE_PLANS
         else config.design.training + config.design.held_out + counted.runs
     )
     fine_runs = runs
     if config.coarse is not None:
         # Every run also on the coarse stack, the calibration runs excepted
         # (their spread is the fine model's), and the members run on it only.
-        runs = 2 * runs - (0 if config.design.plan == "run" else counted.runs)
+        runs = 2 * runs - (0 if config.design.plan in FREE_PLANS else counted.runs)
         runs += config.design.coarse_only
     # No new fine runs (plan 'run'; refused with fields today): no state files to state.
     per_run = (
@@ -3133,7 +3279,7 @@ def _reconciled_design(
                 f"{directory.path}: the design drawn again does not give its saved runs; "
                 "build in another output_dir"
             )
-        if config.design.plan not in ("file", "run"):
+        if config.design.plan not in ("file", *FREE_PLANS):
             journal = directory.journal()
             ids = set(design.calibration_ids) | set(drawn.calibration_ids)
             made = sorted(
@@ -3345,9 +3491,10 @@ def _build(
             extra={"event": "surrogate_calibration_runs", "runs": len(design.calibration_ids),
                    "rule": counted.rule, "automatic": counted.automatic},
         )  # fmt: skip
+    source = config.design.run_dir or config.design.store_dir
     plan_provenance = case.provenance.model_copy(update={
         "plan": design.plan, "seed": section.seed,
-        "source": None if config.design.run_dir is None else str(config.design.run_dir),
+        "source": None if source is None else str(source),
     })  # fmt: skip
     keep = config.output.keep_simulations
     calibration_values: dict[int, NDArray[np.float64]] = {}
@@ -3356,7 +3503,7 @@ def _build(
     coarse_values: dict[int, NDArray[np.float64]] | None = None
     coarse_only: tuple[dict[str, NDArray[np.float64]], NDArray[np.float64]] | None = None
     coarse_only_failed: dict[int, str] = {}
-    if design.plan == "run":
+    if design.plan in FREE_PLANS:
         assert design.held_out_outputs is not None
         assert design.training_outputs is not None
         values = {int(m): design.held_out_outputs[:, j] for j, m in enumerate(design.held_out_ids)}

@@ -31,10 +31,11 @@ ShowProgress = Annotated[
 
 def surrogate_plan_lines(plan: SurrogateBuildPlan) -> list[str]:
     """Format a build's plan (``apex validate``) for the terminal."""
-    runs = "none (the run's stored forecasts)" if plan.plan == "run" else f"{plan.simulator_runs:,}"
+    stored = {"run": "none (the run's stored forecasts)", "store": "none (the store's runs)"}
+    runs = stored.get(plan.plan, f"{plan.simulator_runs:,}")
     if plan.coarse_only:
         runs += f", {plan.coarse_only:,} of them coarse-only"
-    if plan.calibration and plan.plan != "run":
+    if plan.calibration and plan.plan not in ("run", "store"):
         runs += f", {plan.calibration:,} of them for the spread's calibration"
     runs_text = (
         f"{plan.training} training and {plan.held_out} held-out runs"

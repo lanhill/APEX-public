@@ -3490,3 +3490,10 @@ def test_a_refused_goal_only_comparison_names_no_server_path(
                                     goal="Compare ES-MDA with GIES on this case",
                                     budget=300))  # fmt: skip
     assert str(tmp_path) not in str(refused.value)
+
+
+def test_the_assistant_says_its_own_choices_are_its_own() -> None:
+    """2026-11-28: asked to compare PSO against EnOpt, the answer said each
+    optimizer kept its own settings "as you asked", though no setting was asked for."""
+    assert "is your choice: say it is yours" in SYSTEM
+    assert 'never "as you asked"' in SYSTEM

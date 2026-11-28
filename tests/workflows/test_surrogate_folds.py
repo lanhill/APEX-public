@@ -439,7 +439,7 @@ def test_what_a_validation_by_folds_refuses(tmp_path: Path) -> None:
         load('plan = "prior"\ntraining = 8\nheld_out = 2\nfolds = 4')
     with pytest.raises(ConfigError, match="held_out must be at least 1"):
         load('plan = "prior"\ntraining = 8')
-    with pytest.raises(ConfigError, match="for plans prior, lhs, file and run"):
+    with pytest.raises(ConfigError, match="for plans prior, lhs, file, run and store"):
         load('plan = "adaptive_test"\ntraining = 8\nvalidation = "folds"\nfolds = 4')
     # Fewer successful runs than folds (failures are decided only by the runs).
     with pytest.raises(WorkflowError, match="4 folds need at least 4 successful runs, got 3"):

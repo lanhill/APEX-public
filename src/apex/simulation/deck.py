@@ -319,9 +319,9 @@ def failure_error(
     one of ``extra_patterns`` (a simulator's ``transient_patterns`` option). Not when the
     signal is SIGABRT: the program aborted itself (a failed assertion, ``abort()``), which
     the same input repeats on any host, so a retry only spends hours (OPM Flow's
-    ``isfinite(rate)`` assertion on Ula, 2026-11-27; the user's decision). An abort after
-    running out of memory (an uncaught ``std::bad_alloc``: :data:`MEMORY_ABORT`) depends on
-    the host's load, and stays transient.
+    ``isfinite(rate)`` assertion on a large field case, 2026-11-27; the user's decision).
+    An abort after running out of memory (an uncaught ``std::bad_alloc``:
+    :data:`MEMORY_ABORT`) depends on the host's load, and stays transient.
     """
     try:
         text = log.read_text(errors="replace")[-20_000:]

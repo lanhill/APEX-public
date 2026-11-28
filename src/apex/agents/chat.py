@@ -595,7 +595,9 @@ SYSTEM = (
     "never guess a number a tool can give. Answer a follow-up with only what it asks, and "
     "point to your earlier answer (or the draft) for the rest: never repeat the earlier "
     "answer or the whole draft. Answer only what the user asked, and never say the user "
-    "mentioned or asked something their messages do not say. The agents are tools: "
+    "mentioned or asked something their messages do not say. A setting the user did not "
+    "ask for (each method's own options, a budget, a seed) is your choice: say it is yours "
+    '("I kept each optimizer\'s defaults"), never "as you asked". The agents are tools: '
     "monitor_run checks a run's health (it does not read the job's events; only if the "
     "user's own message asks about a run's logs, errors or warnings: call job_events for "
     "the run's job before saying it is healthy; otherwise don't mention them), "

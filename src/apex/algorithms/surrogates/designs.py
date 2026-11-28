@@ -35,7 +35,7 @@ from apex.core.plugins import surrogate_designs
 from apex.core.surrogates import BuiltinDesign
 
 #: Core's plans; packages add others through ``surrogate_designs``.
-BUILTIN_PLANS = ("prior", "lhs", "file", "run")
+BUILTIN_PLANS = ("prior", "lhs", "file", "run", "store")
 DesignPlan = str
 
 
@@ -57,11 +57,16 @@ class RunDesign(BuiltinDesign):
     """The forecasts a history-matching run already holds (``run_dir``): no simulator runs."""
 
 
+class StoreDesign(BuiltinDesign):
+    """The runs a run store holds of the case's stack (``store_dir``): no runs."""
+
+
 _BUILTIN_CLASSES: dict[str, type[BuiltinDesign]] = {
     "prior": PriorDesign,
     "lhs": LatinHypercubeDesign,
     "file": FileDesign,
     "run": RunDesign,
+    "store": StoreDesign,
 }
 
 
@@ -319,7 +324,7 @@ def sampled_design(
 
 
 def ensemble_design(
-    plan: Literal["file", "run"],
+    plan: Literal["file", "run", "store"],
     ensemble: Mapping[str, NDArray[np.float64]],
     n_held_out: int,
     rng: np.random.Generator,

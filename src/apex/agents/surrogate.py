@@ -173,7 +173,8 @@ def surrogate_facts(path: Path, job: dict[str, object] | None) -> SurrogateFacts
     # design's undrawn runs and a coarse stage's runs (the review of 2026-11-09).
     planned = config.design.training + config.design.held_out
     lost = set() if summary is None else set(summary.failed)
-    if config.design.plan == "run":  # a run's forecasts: nothing simulated, all there once read
+    # Stored forecasts (a run's, a store's): nothing simulated, all there once read.
+    if config.design.plan in ("run", "store"):
         finished, failed = (0, 0) if summary is None else (planned, len(lost))
     else:
         journal = directory.journal()

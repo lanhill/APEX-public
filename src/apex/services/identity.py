@@ -211,6 +211,13 @@ def surrogate_build_id(
     # An executor's locations by path, never their trees (as a run's: the review).
     locations = _executor_locations(document)
     design = document.get("design") or {}
+    if design.get("store_dir"):
+        # A design from a run store by the runs it holds, not its path: every
+        # stack's (the case's alone would need its stack composed here), so a store's
+        # unrelated growth gives a new id, whose build reads the same runs again for free.
+        from apex.storage.run_store import RunStore
+
+        design["store_dir"] = RunStore(Path(str(design["store_dir"]))).contents_digest()
     if design.get("run_dir"):
         # A design from a run's forecasts reads its snapshot and its checkpoints: those,
         # not the run's whole folder (its simulations, its growing events).

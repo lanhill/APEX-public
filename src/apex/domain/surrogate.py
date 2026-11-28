@@ -1252,6 +1252,10 @@ class DesignSection(_Frozen):
     - ``file``: columns of a stored ensemble (``ensemble_file``, one array per variable);
     - ``run``: the forecasts an existing history-matching run holds (``run_dir``, its
       ``iterations``): free snapshots, no simulator run;
+    - ``store``: the runs a run store holds of the case's simulator stack (``store_dir``):
+      free snapshots, read from their stored summary files at the keys, no
+      simulator run; for a case without ``[[parameterizations]]`` (the store keeps the
+      simulator's inputs, which are then the state) and without fields or a coarse stack;
     - another plan of the registry ``surrogate_designs``, with its
       ``options``: e.g. an adaptive plan that chooses training runs where the surrogate is
       uncertain (the held-out runs are drawn from the prior first, fixed by the seed).
@@ -1271,12 +1275,13 @@ class DesignSection(_Frozen):
     ``folds`` (K, default 5) near-equal folds (``numpy.array_split``); each fold is predicted
     by the plugin fitted on the other folds' runs, the gate is evaluated once over every
     run's out-of-fold prediction, and the shipped model is fitted on every run, so it is not
-    itself gated. Plans ``prior``, ``lhs``, ``file`` and ``run`` only.
+    itself gated. Plans ``prior``, ``lhs``, ``file``, ``run`` and ``store`` only.
     """
 
     plan: str = Field(
         default="prior",
-        description="prior, lhs, file, run, or another plan of the registry surrogate_designs.",
+        description="prior, lhs, file, run, store, or another plan of the registry "
+        "surrogate_designs.",
     )
     options: dict[str, JsonValue] = Field(
         default_factory=dict, description="Another plan's options (core's plans take none)."
@@ -1313,6 +1318,7 @@ class DesignSection(_Frozen):
         default=None, description="file: an .npz with one (size, n) array per state variable."
     )
     run_dir: Path | None = Field(default=None, description="run: a history-matching run.")
+    store_dir: Path | None = Field(default=None, description="store: a run store's folder.")
     iterations: Literal["all"] | list[int] = Field(
         default="all", description="run: its saved iterates whose members are pooled."
     )
@@ -1357,6 +1363,9 @@ class DesignSection(_Frozen):
         for name in ("folds", "fold_seed"):
             if document.get(name) is None:
                 document.pop(name, None)
+        # And the run store's folder: builds of other plans keep their bytes.
+        if document.get("store_dir") is None:
+            document.pop("store_dir", None)
         return document
 
     @property
@@ -1382,9 +1391,9 @@ class DesignSection(_Frozen):
                 f"validation = 'folds' makes every design run a training run: held_out must be "
                 f"0, got {self.held_out}"
             )
-        if self.plan not in ("prior", "lhs", "file", "run"):
+        if self.plan not in ("prior", "lhs", "file", "run", "store"):
             raise ValueError(
-                f"validation = 'folds' is for plans prior, lhs, file and run; plan "
+                f"validation = 'folds' is for plans prior, lhs, file, run and store; plan "
                 f"{self.plan!r} chooses its runs with the surrogate and its held-out runs"
             )
         if self.n_folds > self.training:
@@ -1396,7 +1405,7 @@ class DesignSection(_Frozen):
 
     @model_validator(mode="after")
     def _plan_inputs(self) -> Self:
-        needs = {"file": "ensemble_file", "run": "run_dir"}
+        needs = {"file": "ensemble_file", "run": "run_dir", "store": "store_dir"}
         for plan, option in needs.items():
             given = getattr(self, option) is not None
             if (self.plan == plan) != given:
@@ -1405,16 +1414,16 @@ class DesignSection(_Frozen):
                     if given
                     else f"plan = {plan!r} needs {option}"
                 )
-        if self.options and self.plan in ("prior", "lhs", "file", "run"):
+        if self.options and self.plan in ("prior", "lhs", "file", "run", "store"):
             raise ValueError(f"plan = {self.plan!r} takes no options")
         if self.box and self.plan != "lhs":
             raise ValueError("box is for plan = 'lhs'")
         if self.iterations != "all" and self.plan != "run":
             raise ValueError("iterations are for plan = 'run'")
-        if self.coarse_only and self.plan == "run":
+        if self.coarse_only and self.plan in ("run", "store"):
             raise ValueError(
-                "coarse_only is for drawn designs (prior, lhs, file): plan = 'run' reuses a "
-                "run's forecasts and has no coarse runs; remove coarse_only"
+                f"coarse_only is for drawn designs (prior, lhs, file): plan = {self.plan!r} "
+                "reuses stored forecasts and has no coarse runs; remove coarse_only"
             )
         for name, (lower, upper) in self.box.items():
             if not (math.isfinite(lower) and math.isfinite(upper) and lower <= upper):
