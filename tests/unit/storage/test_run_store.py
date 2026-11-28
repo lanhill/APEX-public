@@ -272,3 +272,12 @@ def test_any_variable_name_is_stored_and_case_names_are_checked(tmp_path: Path) 
         store.put(_meta(input_digest(other)), other, [tmp_path / "MODEL_X.UNSMRY"])
     with pytest.raises(ValueError, match="input_digest"):
         _meta("x" + input_digest(other))  # anchored: no digest inside a longer string
+
+
+def test_the_esmry_copy_is_left_out_when_the_summary_is_there(tmp_path: Path) -> None:
+    """OPM's .ESMRY repeats the .UNSMRY: a third of a stored field-case run (2026-11-28)."""
+    for name in ("MODEL.SMSPEC", "MODEL.UNSMRY", "MODEL.ESMRY"):
+        (tmp_path / name).write_text("")
+    assert [p.name for p in summary_files(tmp_path / "MODEL")] == ["MODEL.SMSPEC", "MODEL.UNSMRY"]
+    (tmp_path / "MODEL.UNSMRY").unlink()  # only the compact form: it is kept
+    assert [p.name for p in summary_files(tmp_path / "MODEL")] == ["MODEL.ESMRY", "MODEL.SMSPEC"]

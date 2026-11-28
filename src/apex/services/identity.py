@@ -174,6 +174,11 @@ def run_id(config: HistoryMatchConfig, engine: Mapping[str, Any] | None = None) 
     document["run"].pop("name", None)
     document["run"].pop("output_dir", None)
     locations = _executor_locations(document)
+    collect = document.get("collect")
+    if isinstance(collect, dict):
+        # [collect]'s store and registry by their paths, never their trees: they
+        # grow with the run itself, and a run's id must not change with its own update.
+        locations["collect"] = {k: collect.pop(k, None) for k in ("store", "registry")}
     template = config.simulator.options.get("deck_template_file")
     identity = {
         "config": _content(document),

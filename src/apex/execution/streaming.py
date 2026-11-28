@@ -19,6 +19,7 @@ from apex.core.simulation import (
     StreamingExecutor,
 )
 from apex.domain.observations import DataKey
+from apex.execution.local import distinct
 
 
 def parallel_width(executor: Executor, simulator: object = None) -> int | None:
@@ -67,14 +68,11 @@ def run_until(
     ValueError
         If two candidates share a ``member_id``.
     """
-    ids = [m.member_id for m in candidates]
-    if len(set(ids)) != len(ids):
-        repeated = sorted({i for i in ids if ids.count(i) > 1})
-        raise ValueError(f"candidates' member ids must be distinct; repeated: {repeated[:10]}")
     if isinstance(executor, StreamingExecutor):
         return executor.run_until(simulator, candidates, keys, launch=launch, on_result=on_result)
     width = parallel_width(executor, simulator) or 1
     finished: dict[int, MemberResult] = {}
+    seen: set[int] = set()
     position = 0
     while position < len(candidates):
         wave: list[MemberInput] = []
@@ -82,7 +80,9 @@ def run_until(
             in_flight = frozenset(m.member_id for m in wave)
             if not launch(MappingProxyType(finished), in_flight):
                 break
-            wave.append(candidates[position])
+            member = candidates[position]  # taken only when launched
+            distinct(member, seen)
+            wave.append(member)
             position += 1
         if not wave:
             break

@@ -77,7 +77,7 @@ import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
-from typing import Protocol, Self, runtime_checkable
+from typing import Literal, Protocol, Self, runtime_checkable
 
 import numpy as np
 from numpy.typing import NDArray
@@ -165,6 +165,21 @@ class RefitOptions(Protocol):
 
     def refit_options(self) -> Mapping[str, object]:
         """Return the options a refit of this fitted model takes over the configuration's."""
+        ...
+
+
+@runtime_checkable
+class IncrementalSurrogate(Protocol):
+    """A surrogate warm-started from its previous version on new runs.
+
+    Declared by ``refits_from_runs = "update"``: an update may call :meth:`update` on the
+    previous version's model with the runs it lacks (a GP's new points, a network fine-tuned),
+    instead of fitting a new model on every run. The fitted result must be what the plugin
+    documents; an update gates it as any version is gated.
+    """
+
+    def update(self, snapshots: SnapshotSet, rng: np.random.Generator) -> None:
+        """Take in the runs ``snapshots`` holds that the model has not seen."""
         ...
 
 
@@ -395,6 +410,11 @@ class SurrogateCapabilities:
         Whether it gives a predictive standard deviation (``predict_std``).
     gradients
         Whether it supplies the derivatives of its outputs with respect to its inputs.
+    refits_from_runs
+        How a registered model of it is updated from new runs: ``refit``
+        (fitted again on the pooled runs, the default), ``update`` (also warm-started from
+        the previous version, :class:`IncrementalSurrogate`), or ``none`` (refused: its runs
+        must come from its own design, e.g. an adaptive one).
     """
 
     inputs: frozenset[str]
@@ -402,6 +422,7 @@ class SurrogateCapabilities:
     extrapolates: bool = False
     uncertainty: bool = False
     gradients: bool = False
+    refits_from_runs: Literal["refit", "update", "none"] = "refit"
 
     def __post_init__(self) -> None:
         """Check the words against the vocabularies.

@@ -1683,6 +1683,12 @@ def _store_runs(
     return usable, deck, stack_id
 
 
+def store_digests(store_dir: Path, case: SurrogateCase) -> list[str]:
+    """Return the input digests of the runs plan ``store`` reads, in their column order."""
+    usable, _, _ = _store_runs(store_dir, case)
+    return [run.meta.input_digest for run, _ in usable]
+
+
 def store_runs_digest(store_dir: Path, case: SurrogateCase) -> str:
     """Return a digest of the runs plan ``store`` reads (the build's fingerprint takes it).
 
@@ -2217,28 +2223,62 @@ def draw_design(
             # The design chooses among the members whose forecasts are finite; ids are the
             # pooled columns, so the others are recorded as failed by theirs.
             usable = np.flatnonzero(finite)
-            design = ensemble_design(
-                section.plan,  # type: ignore[arg-type]
-                {k: v[:, usable] for k, v in ensemble.items()}, n_held, rng, n_train,
-                n_calibration=n_cal,
-            )  # fmt: skip
-            assert design.training_columns is not None
-            assert design.held_out_columns is not None
-            held = [int(usable[c]) for c in design.held_out_columns]
-            train = [int(usable[c]) for c in design.training_columns]
-            calibrating = [int(usable[c]) for c in design.calibration_columns or ()]
+            if section.plan == "store":
+                # By a keyed hash of each run's input digest, not a permutation
+                # of positions: a run keeps its role as the store grows, and new runs join the
+                # held-out ones in proportion.
+                assert section.store_dir is not None
+                digests = store_digests(section.store_dir, case)
+                ranked = sorted(
+                    (int(j) for j in usable),
+                    key=lambda j: hashlib.sha256(
+                        f"{config.surrogate.seed}:{digests[j]}".encode()
+                    ).hexdigest(),
+                )
+                if len(ranked) < n_held + n_train + n_cal:
+                    raise ValueError(
+                        f"the ensemble has {len(ranked)} columns, fewer than the {n_held} "
+                        f"held-out and {n_train} training runs asked for"
+                    )
+                held = ranked[:n_held]
+                train = ranked[n_held : n_held + n_train]
+                calibrating = ranked[n_held + n_train : n_held + n_train + n_cal]
+                held_in: Mapping[str, NDArray[np.float64]] = {
+                    k: np.ascontiguousarray(v[:, held]) for k, v in ensemble.items()
+                }
+                train_in: Mapping[str, NDArray[np.float64]] = {
+                    k: np.ascontiguousarray(v[:, train]) for k, v in ensemble.items()
+                }
+                calibration_in: Mapping[str, NDArray[np.float64]] | None = (
+                    {k: np.ascontiguousarray(v[:, calibrating]) for k, v in ensemble.items()}
+                    if calibrating
+                    else None
+                )
+            else:
+                design = ensemble_design(
+                    section.plan,  # type: ignore[arg-type]
+                    {k: v[:, usable] for k, v in ensemble.items()}, n_held, rng, n_train,
+                    n_calibration=n_cal,
+                )  # fmt: skip
+                assert design.training_columns is not None
+                assert design.held_out_columns is not None
+                held = [int(usable[c]) for c in design.held_out_columns]
+                train = [int(usable[c]) for c in design.training_columns]
+                calibrating = [int(usable[c]) for c in design.calibration_columns or ()]
+                held_in, train_in = design.held_out, design.training
+                calibration_in = design.calibration
             return StoredDesign(
                 plan=section.plan,
                 held_out_ids=tuple(held),
                 training_ids=tuple(train),
-                held_out=design.held_out,
-                training=design.training,
+                held_out=held_in,
+                training=train_in,
                 held_out_outputs=np.ascontiguousarray(outputs[:, held]),
                 training_outputs=np.ascontiguousarray(outputs[:, train]),
                 failed_ids=tuple(int(i) for i in np.flatnonzero(~finite)),
                 # The run's forecasts again (free): further members, none trained or gated on.
                 calibration_ids=tuple(calibrating),
-                calibration=design.calibration,
+                calibration=calibration_in,
                 calibration_outputs=np.ascontiguousarray(outputs[:, calibrating])
                 if calibrating
                 else None,
@@ -2813,8 +2853,12 @@ def build_config(
     progress: ProgressReporter | None = None,
     max_runs: int | None = None,
     stopped: Callable[[], bool] | None = None,
+    own_logging: bool = True,
 ) -> BuildResult:
     """Start or resume a build from a resolved configuration (one process per directory).
+
+    ``own_logging = False`` keeps the caller's logging (a model updated at a run's end logs
+    into that run's events), instead of pointing it at the build's folder.
 
     ``stopped`` (a job's stop decision 4) is checked between waves of
     member runs; once true the build ends as stopped, its finished members kept.
@@ -2830,7 +2874,11 @@ def build_config(
     assert config.surrogate.output_dir is not None
     with exclusive(config.surrogate.output_dir, "surrogate build"):
         return _build(
-            config, progress, max_runs, _with_stop_file(config.surrogate.output_dir, stopped)
+            config,
+            progress,
+            max_runs,
+            _with_stop_file(config.surrogate.output_dir, stopped),
+            own_logging=own_logging,
         )
 
 
@@ -3392,6 +3440,8 @@ def _build(
     progress: ProgressReporter | None,
     max_runs: int | None,
     stopped: Callable[[], bool] | None = None,
+    *,
+    own_logging: bool = True,
 ) -> BuildResult:
     section = config.surrogate
     assert section.output_dir is not None
@@ -3412,7 +3462,8 @@ def _build(
         raise ConfigError("\n".join(problems))
     case = _build_case(config)
     _open_build(directory, config, case)
-    composition.configure_logging(directory.path)
+    if own_logging:
+        composition.configure_logging(directory.path)
     directory.write_json(
         "provenance.json",
         provenance.collect(

@@ -116,6 +116,23 @@ Suppose a history-matching case `CASE.toml` has 20 uncertain scalar inputs and y
 - `run`: the forecasts a history-matching run already holds. No simulator runs. The run must be of the same simulator stack, and its stored forecasts must be the keys' raw values. Members whose stored forecasts are not finite at every key are recorded as failed and left out. The held-out members are taken first from the run's members, chosen by the seed, and the training members come from the rest.
 - `store`: the runs a run store holds of the case's simulator stack (`store_dir`). No simulator runs. Each run is read again at the keys from its stored summary files, so a build may take keys the producing workflow never asked for. The stack is named by the `[simulator]` section alone: the simulator, the version its program reports where the members ran, its options without the program and without options that never change a run (`keep_files`, `timeout_s`, ...), and the deck template's folder by content. The version is the one where the case's members run, so the build's case keeps the `[execution]` the runs were made with (an executor that runs members on other machines asks them). Runs are taken in the order of their input digests; the held-out and training members are chosen among them by the seed, as with `run`. A build is named by the runs the store holds, not by its folder, so once the store has grown a new build goes in another `output_dir`. For a history-matching case without `[[parameterizations]]` (the store keeps the simulator's inputs, which are then the state), without fields and without a coarse stack. Runs a history match already kept enter a store with `apex runstore import RUN_DIR --store DIR`: only the members that finished (no failure marker, a log that ends normally, the case's keys and the schedule's last report date read), each with its attempts, under the program version the run recorded; a live run, a run whose input files changed since, and a run with model error are refused (files the deck includes are not recorded by a run, so a change to them is not seen: keep them as the run had them).
 
+### Versions updated from new runs
+
+A model registry keeps a surrogate's versions under `<registry>/<name>/versions/v<n>/`, each a complete build that is never changed in place; `registry.json` names the current one. `apex surrogate register BUILD_DIR NAME --root REGISTRY` takes a finished build that passed its gate in as version 1. `apex surrogate update NAME --root REGISTRY --store STORE` builds the next version from every run of the model's stack in the store (plan `store`), with the current version's share of held-out runs, once at least `--min-new-runs` (20) new runs reached the store (`--force` builds anyway); it runs no simulator. The new version is promoted only if it passes its gate; one that fails is kept, marked failed, and the current version stays. Each version's `lineage.json` records its parent, its runs and the current version's error on the new runs. `apex surrogate versions NAME --root REGISTRY` lists them.
+
+A history match keeps its runs and updates models through `[collect]`:
+
+```toml
+[collect]
+store = "/path/to/store"        # every successful deck run kept here
+registry = "/path/to/registry"
+models = ["my_model"]           # updated when the run ends
+update = "auto"                 # or "off"
+min_new_runs = 20
+```
+
+`[collect]` changes neither the run's results nor its identity. The simulator's files must come back to the machine running the history match.
+
   ```toml
   [surrogate]
   name = "from_run"

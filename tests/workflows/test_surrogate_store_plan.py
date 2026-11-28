@@ -164,13 +164,13 @@ def test_a_relative_store_is_the_configurations_and_a_grown_store_is_another_bui
         surrogates.build(path)
 
 
-def _filled_store_more(folder: Path, n: int) -> None:
+def _filled_store_more(folder: Path, n: int, seed: int = 99) -> None:
     config = composition.load_config(folder / "case" / "hm.toml")
     deck = composition.forecast_stack(config, checks=False).simulator
     recorder = recording(config, deck, RunStore(folder / "store"), producer="t", source="prior")
-    rng = np.random.default_rng(99)
-    members = [MemberInput(100 + k, {"x": rng.uniform(-6.0, 6.0, cases.N_STATE)},
-                           folder / "work_more" / str(k)) for k in range(n)]  # fmt: skip
+    rng = np.random.default_rng(seed)
+    members = [MemberInput(100 * seed + k, {"x": rng.uniform(-6.0, 6.0, cases.N_STATE)},
+                           folder / f"work_more_{seed}" / str(k)) for k in range(n)]  # fmt: skip
     keys = [DataKey(t, d) for t, d in cases.keys_in_order()]
     SerialExecutor(retries=0).run_all(recorder, members, keys)
 

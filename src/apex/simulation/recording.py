@@ -41,15 +41,21 @@ MetaFor = Callable[[MemberInput, str, str], StoredRunMeta]
 def summary_files(case: Path) -> list[Path]:
     """Return a deck case's summary files: ``CASE.SMSPEC``, ``.UNSMRY``, ``.Snnnn``, ``.ESMRY``.
 
-    A simulator whose summaries are other files declares ``stored_files(case)`` instead.
+    OPM Flow's ``.ESMRY`` repeats the ``.UNSMRY`` (or ``.Snnnn``) in another form, which APEX's
+    reading does not use: it is left out when they are there (a third of a stored run on a
+    large field case, measured 2026-11-28). A simulator whose summaries are other files
+    declares ``stored_files(case)`` instead.
     """
     if not case.parent.is_dir():
         return []
-    return sorted(
+    found = sorted(
         p
         for p in case.parent.iterdir()
         if p.is_file() and p.stem == case.name and is_summary_file(p)
     )
+    if any(p.suffix.upper() != ".ESMRY" and p.suffix.upper() != ".SMSPEC" for p in found):
+        found = [p for p in found if p.suffix.upper() != ".ESMRY"]
+    return found
 
 
 @dataclass(frozen=True)

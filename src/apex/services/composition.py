@@ -253,6 +253,19 @@ def _resolved_paths(config: HistoryMatchConfig, base: Path) -> HistoryMatchConfi
     return config.model_copy(
         update={
             "run": config.run.model_copy(update={"output_dir": output_dir}),
+            # the run store and registry against the configuration's folder too.
+            "collect": None
+            if config.collect is None
+            else config.collect.model_copy(
+                update={
+                    "store": None
+                    if config.collect.store is None
+                    else resolve(config.collect.store),
+                    "registry": None
+                    if config.collect.registry is None
+                    else resolve(config.collect.registry),
+                }
+            ),
             "prior": prior,
             "observations": config.observations.model_copy(
                 update={
@@ -510,8 +523,12 @@ def forecast_stack(
     observations: ObservationSet | None = None,
     *,
     checks: bool = True,
+    record: Callable[[Simulator], Simulator] | None = None,
 ) -> ForecastStack:
     """Build the simulator stack a run forecasts with: the simulator and its wrappers.
+
+    ``record`` wraps the deck simulator first, under every other wrapper (the run store's
+    recorder, ``[collect] store``).
 
     The one place that builds it: the run here, and a remote member's worker on its host
     (``checks = False``: the run already made the deck's checks and logged its
@@ -528,6 +545,8 @@ def forecast_stack(
         # without either needs no copy of the observations.
         observations = read_observation_section(config.observations)
     simulator: Simulator = simulators.create(config.simulator.name, **_simulator_options(config))
+    if record is not None:
+        simulator = record(simulator)
     # geophysics wraps the deck simulator, and model error wraps the result
     # (its residuals cover scalar keys only, so the field keys pass through).
     geophysics = build_geophysics(config)
@@ -830,10 +849,13 @@ def build_run(
     assert config.run.output_dir is not None  # set by load_config
     run_dir = RunDirectory(config.run.output_dir)
     try:
-        stack = forecast_stack(config, layout, observations)
+        executor = executors.create(config.execution.name, **config.execution.options)
+        # Only a run records ([collect] store): a read-only build (reports, predictions,
+        # figures: surrogate=False) composes no recorder, asks no program its version.
+        record = _recorder(config, executor) if surrogate else None
+        stack = forecast_stack(config, layout, observations, record=record)
         simulator, geophysics_warnings = stack.simulator, list(stack.warnings)
         auxiliary = stack.auxiliary
-        executor = executors.create(config.execution.name, **config.execution.options)
         check_executor(executor, simulator)
         refuse_remote_state_inputs(executor, stack.model_error)
         prepare_remote(executor, simulator, config)
@@ -943,6 +965,58 @@ def build_run(
     except ValueError as error:  # a transform or metric that does not fit the case
         raise ConfigError(f"invalid configuration: {error}") from error
     return Run(config, workflow, method, run_dir, tuple(geophysics_warnings))
+
+
+def _recorder(
+    config: HistoryMatchConfig, executor: object
+) -> Callable[[Simulator], Simulator] | None:
+    """Return the run store's recorder for ``[collect] store``, or ``None``."""
+    if config.collect is None or config.collect.store is None:
+        return None
+    from apex.services.run_store import recording, refuse_remote
+    from apex.storage.run_store import RunStore
+
+    refuse_remote(executor)  # type: ignore[arg-type]
+    store = RunStore(config.collect.store)
+    source = config.collect.source or "history_match"
+
+    def record(simulator: Simulator) -> Simulator:
+        return recording(config, simulator, store, executor=executor,  # type: ignore[arg-type]
+                         producer="history_match", source=source, run=config.run.name)  # fmt: skip
+
+    return record
+
+
+def collect_updates(config: HistoryMatchConfig) -> None:
+    """Update ``[collect] models`` from the store after a run; never fails it.
+
+    Each model builds its next version once ``min_new_runs`` new runs reached the store; a
+    failed update is logged, and the run's result stands.
+    """
+    collect = config.collect
+    if collect is None or collect.update != "auto" or not collect.models:
+        return
+    from apex.services.surrogate_registry import update
+
+    assert collect.store is not None
+    assert collect.registry is not None
+    for name in collect.models:
+        try:
+            # The run's logging kept: its events record the update.
+            result = update(collect.registry, name, collect.store,
+                            min_new_runs=collect.min_new_runs, own_logging=False)  # fmt: skip
+        except Exception as error:  # noqa: BLE001 (a model's update never fails the run)
+            logger.error("collect: %s not updated: %r", name, error,
+                         extra={"event": "collect_update_failed", "model": name})  # fmt: skip
+            continue
+        logger.info(
+            "collect: %s, %d new runs: %s", name, result.new_runs,
+            "no update" if result.version is None else
+            f"{result.version.name} {'promoted' if result.promoted else 'failed its gate'}",
+            extra={"event": "collect_update", "model": name, "new_runs": result.new_runs,
+                   "version": None if result.version is None else result.version.name,
+                   "promoted": result.promoted},
+        )  # fmt: skip
 
 
 def refuse_early_gate(
@@ -2509,6 +2583,7 @@ def start_built(
             _log_failure(error)
             raise
         _write_summary(run, result)
+        collect_updates(run.config)
     return result
 
 
@@ -2557,6 +2632,7 @@ def resume(
             _log_failure(error)
             raise
         _write_summary(run, result)
+        collect_updates(run.config)
     return result
 
 
@@ -2797,11 +2873,12 @@ def write_run_provenance(run: "Run", *, resumed: bool) -> None:
 def snapshot_text(config: HistoryMatchConfig) -> str:
     """Return a run's configuration snapshot (``config.json``).
 
-    Sections added later that a run leaves unset (``[surrogate]``) are left out,
+    Sections added later that a run leaves unset (``[surrogate]``, ``[collect]``)
+    are left out,
     so that frozen copies of older code still read and resume a plain run's
     snapshot (their configuration refuses keys it does not know).
     """
-    exclude = {"surrogate"} if config.surrogate is None else set()
+    exclude = {name for name in ("surrogate", "collect") if getattr(config, name) is None}
     return config.model_dump_json(indent=2, exclude=exclude)
 
 

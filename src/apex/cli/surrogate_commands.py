@@ -233,3 +233,67 @@ def check_command(
     typer.echo("\n".join(lines))
     if not summary.passed:
         raise typer.Exit(1)
+
+
+RegistryRoot = Annotated[
+    Path, typer.Option("--root", help="The model registry's folder (its models' versions).")
+]
+
+
+@surrogate_app.command("register")
+def register_command(
+    build_dir: Annotated[Path, typer.Argument(help="A finished, passed surrogate build.")],
+    name: Annotated[str, typer.Argument(help="The model's name in the registry.")],
+    root: RegistryRoot,
+) -> None:
+    """Register a build as a model's first version."""
+    from apex.services.surrogate_registry import register
+
+    try:
+        version = register(build_dir, root, name)
+    except (ApexError, ValueError) as error:
+        typer.echo(f"error: {error}", err=True)
+        raise typer.Exit(1) from error
+    typer.echo(f"{name} {version.name}: {version.model_file}")
+
+
+@surrogate_app.command("update")
+def update_command(
+    name: Annotated[str, typer.Argument(help="The model's name in the registry.")],
+    root: RegistryRoot,
+    store: Annotated[Path, typer.Option("--store", help="The run store holding new runs.")],
+    min_new_runs: Annotated[
+        int, typer.Option(help="Build a new version only with this many new runs.")
+    ] = 20,
+    force: Annotated[bool, typer.Option(help="Build it whatever the number of new runs.")] = False,
+) -> None:
+    """Build a model's next version from the run store; promote it if it passes."""
+    from apex.services.surrogate_registry import update
+
+    try:
+        result = update(root, name, store, min_new_runs=min_new_runs, force=force)
+    except (ApexError, ValueError) as error:
+        typer.echo(f"error: {error}", err=True)
+        raise typer.Exit(1) from error
+    if result.version is None:
+        typer.echo(f"{name}: {result.new_runs} new runs, fewer than {min_new_runs}: no update")
+        return
+    state = "promoted" if result.promoted else "failed its gate (current unchanged)"
+    typer.echo(f"{name} {result.version.name} ({result.new_runs} new runs): {state}")
+
+
+@surrogate_app.command("versions")
+def versions_command(
+    name: Annotated[str, typer.Argument(help="The model's name in the registry.")],
+    root: RegistryRoot,
+) -> None:
+    """List a model's versions, the current one marked."""
+    from apex.storage.surrogate_registry import SurrogateRegistry
+
+    registry = SurrogateRegistry(root, name)
+    current = registry.current()
+    for version in registry.versions():
+        mark = "*" if current is not None and version.name == current.name else " "
+        record = version.record
+        typer.echo(f"{mark} {version.name}  {record.get('status')}  runs {record.get('runs')}"
+                   f"  added {record.get('added')}  {record.get('created')}")  # fmt: skip

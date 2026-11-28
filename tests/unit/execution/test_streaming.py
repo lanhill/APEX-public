@@ -118,3 +118,33 @@ def test_the_rule_sees_results_and_members_in_flight() -> None:
     assert seen[0] == ((), ())
     assert seen[1] == ((), (0,))
     assert all(len(f) + len(i) <= 3 for f, i in seen)
+
+
+class _Lazy(Sequence[MemberInput]):
+    """Candidates built only when taken (a collection's states and folders): records which."""
+
+    def __init__(self, n: int) -> None:
+        self.n = n
+        self.taken: list[int] = []
+
+    def __len__(self) -> int:
+        return self.n
+
+    def __getitem__(self, index: int) -> MemberInput:  # type: ignore[override]
+        if not 0 <= index < self.n:
+            raise IndexError(index)
+        self.taken.append(index)
+        return MemberInput(index, {"x": np.array([float(index), 1.0])})
+
+
+@pytest.mark.parametrize(
+    "executor",
+    [SerialExecutor(retries=0), LocalProcessExecutor(workers=3, retries=0), _WavesOnly()],
+    ids=["serial", "process", "waves"],
+)
+def test_only_the_candidates_launched_are_taken(executor: object) -> None:
+    """Every candidate was once read up front (484 states and work folders on a field case)."""
+    candidates = _Lazy(500)
+    finished = run_until(executor, _model(), candidates, KEYS, launch=_until(4))  # type: ignore[arg-type]
+    assert sorted(set(candidates.taken)) == sorted(finished)
+    assert max(candidates.taken) < 10

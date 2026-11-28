@@ -62,7 +62,7 @@ EXECUTABLE_KEYS = ("executable",)
 #: Options that pass arguments to that program (``eclrun_args``, ``flow_args``, ...).
 ARGUMENT_SUFFIXES = ("_args",)
 #: Fields that name a directory APEX writes.
-OUTPUT_KEYS = ("output_dir",)
+OUTPUT_KEYS = ("output_dir", "store", "registry")  # [collect]'s are written
 #: Fields that name a run directory whose snapshot APEX executes.
 SOURCE_KEYS = ("run_dir",)
 #: Where a program named in ``executables`` may resolve, besides the code roots.

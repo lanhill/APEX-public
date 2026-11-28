@@ -179,11 +179,13 @@ class SerialExecutor:
         on_result: MemberCallback | None = None,
     ) -> dict[int, MemberResult]:
         """Run candidates in order, one at a time, while ``launch`` allows."""
-        distinct_ids(candidates)
+        seen: set[int] = set()
         finished: dict[int, MemberResult] = {}
-        for member in candidates:
+        for position in range(len(candidates)):
             if not launch(MappingProxyType(finished), frozenset()):
                 break
+            member = candidates[position]  # taken only when launched
+            distinct(member, seen)
             output = run_one(simulator, member, keys, self.pools, self.retry)
             notify(on_result, member, output)
             finished[member.member_id] = output
@@ -256,7 +258,7 @@ class LocalProcessExecutor:
         Members finishing together are recorded in the order of their ids. Members in
         flight are never cancelled: a bug in one propagates once the others have ended.
         """
-        distinct_ids(candidates)
+        seen: set[int] = set()
         finished: dict[int, MemberResult] = {}
         if not candidates:
             return finished
@@ -275,6 +277,7 @@ class LocalProcessExecutor:
                     if member is None:
                         exhausted = True
                         break
+                    distinct(member, seen)
                     future = pool.submit(run_one, simulator, member, keys, self.pools, self.retry)
                     in_flight[future] = member
                 if not in_flight:
@@ -324,9 +327,12 @@ def notify(
         on_result(member.member_id, not isinstance(output, MemberFailure))
 
 
-def distinct_ids(candidates: Sequence[MemberInput]) -> None:
-    """Refuse candidates sharing a ``member_id``: results are keyed by it."""
-    ids = [m.member_id for m in candidates]
-    if len(set(ids)) != len(ids):
-        repeated = sorted({i for i in ids if ids.count(i) > 1})
-        raise ValueError(f"candidates' member ids must be distinct; repeated: {repeated[:10]}")
+def distinct(member: MemberInput, seen: set[int]) -> None:
+    """Refuse a candidate whose ``member_id`` was launched already: results are keyed by it.
+
+    Checked as each candidate is launched, never all up front: a collection's candidates
+    may be built only when they are taken (their states, their folders).
+    """
+    if member.member_id in seen:
+        raise ValueError(f"candidates' member ids must be distinct; repeated: {member.member_id}")
+    seen.add(member.member_id)

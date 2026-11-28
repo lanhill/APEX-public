@@ -1088,6 +1088,40 @@ class GeophysicsSection(_Strict):
         return self
 
 
+class CollectSection(_Strict):
+    """``[collect]``: every simulator run kept in a run store, models updated.
+
+    Left out of the run's identity, as ``[output]``: it changes no result. ``store`` makes
+    the deck simulator's every successful run (checks, rejected trials and the posterior's
+    re-forecast included) go to that run store, under the case's stack; the ssh executor's
+    remote mode is refused (the files must come back). ``models`` are updated from the store
+    when the run ends (``update = "auto"``), each once ``min_new_runs`` new runs reached it.
+    """
+
+    store: Path | None = Field(
+        default=None, description="The run store the deck simulator's runs go to."
+    )
+    models: list[str] = Field(
+        default_factory=list, description="Registered models updated from the store."
+    )
+    registry: Path | None = Field(default=None, description="The model registry's folder.")
+    update: Literal["auto", "off"] = Field(
+        default="auto", description="auto: update the models when the run ends."
+    )
+    min_new_runs: int = Field(
+        default=20, ge=1, description="New runs a model needs before an update builds."
+    )
+    source: str | None = Field(
+        default=None, description="The runs' source in the store (default: history_match)."
+    )
+
+    @model_validator(mode="after")
+    def _complete(self) -> Self:
+        if self.models and (self.store is None or self.registry is None):
+            raise ValueError("[collect] models need a store and a registry")
+        return self
+
+
 class SurrogateRunSection(_Strict):
     """``[surrogate]``: forecasts by a fitted surrogate, checked by the simulator.
 
@@ -1215,6 +1249,10 @@ class HistoryMatchConfig(_Strict):
     surrogate: SurrogateRunSection | None = Field(
         default=None,
         description="Forecasts by a fitted surrogate, checked by the simulator.",
+    )
+    collect: CollectSection | None = Field(
+        default=None,
+        description="The simulator's runs kept in a run store; models updated.",
     )
     metrics: list[MetricSection] | None = Field(
         default=None,
