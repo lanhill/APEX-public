@@ -131,7 +131,7 @@ update = "auto"                 # or "off"
 min_new_runs = 20
 ```
 
-`[collect]` changes neither the run's results nor its identity. The simulator's files must come back to the machine running the history match.
+`[collect]` changes none of the run's results; its `store` and `registry` count in the run's identity by their paths, not their contents, so a run that collects elsewhere is a run of its own. The simulator's files must come back to the machine running the history match.
 
   ```toml
   [surrogate]

@@ -84,6 +84,9 @@ written to a file or a log.
 | `max_failed_fraction` | number | 0.2 | |
 | `min_mismatch_reduction` | number | 0.1 | |
 | `notify_on` | array | ["warning", "critical"] | |
+| `optimization_final_bias` | number | 0.05 | |
+| `optimization_final_outside_share` | number | 0.5 | |
+| `optimization_final_spread_ratio` | number | 2.0 | |
 | `optimization_hypervolume_drop` | number | 0.05 | |
 | `optimization_infeasible_generations` | integer | 10 | |
 | `optimization_min_front_generations` | integer | 10 | |

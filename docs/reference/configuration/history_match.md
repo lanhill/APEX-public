@@ -5,7 +5,7 @@ generated: reference
 
 # Configuring history match: reference
 
-Every one of these 17 items, with its options, as APEX's code defines them. Written from the code; the user guide teaches their use.
+Every one of these 18 items, with its options, as APEX's code defines them. Written from the code; the user guide teaches their use.
 
 ## `history_match:case`
 
@@ -19,6 +19,19 @@ the parameters that generated the observations. Metrics against the true model
 |---|---|---|---|
 | `kind` | string | synthetic | |
 | `truth_file` | string or null | | |
+
+## `history_match:collect`
+
+The simulator's runs kept in a run store; models updated.
+
+| option | type | default | description |
+|---|---|---|---|
+| `min_new_runs` | integer | 20 | New runs a model needs before an update builds. |
+| `models` | array | | Registered models updated from the store. |
+| `registry` | string or null | | The model registry's folder. |
+| `source` | string or null | | The runs' source in the store (default: history_match). |
+| `store` | string or null | | The run store the deck simulator's runs go to. |
+| `update` | string | auto | auto: update the models when the run ends. |
 
 ## `history_match:data_transforms`
 

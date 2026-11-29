@@ -1091,7 +1091,8 @@ class GeophysicsSection(_Strict):
 class CollectSection(_Strict):
     """``[collect]``: every simulator run kept in a run store, models updated.
 
-    Left out of the run's identity, as ``[output]``: it changes no result. ``store`` makes
+    In the run's identity by its folders' paths, not their contents (they change as runs
+    are added). ``store`` makes
     the deck simulator's every successful run (checks, rejected trials and the posterior's
     re-forecast included) go to that run store, under the case's stack; the ssh executor's
     remote mode is refused (the files must come back). ``models`` are updated from the store

@@ -5,7 +5,7 @@ generated: reference
 
 # The apex surrogate commands: reference
 
-Every one of these 2 items, with its options, as APEX's code defines them. Written from the code; the user guide teaches their use.
+Every one of these 5 items, with its options, as APEX's code defines them. Written from the code; the user guide teaches their use.
 
 ## `apex surrogate build`
 
@@ -39,3 +39,42 @@ uv run apex surrogate check MODEL
 | `--min-inside` | 0.8 | Fail unless this share of the successful runs is inside the model's domain. |
 | `--max-runs` | | Run at most this many full runs now (resume continues). |
 | `--progress` (on) / `--no-progress` (off) | true | Show progress on standard error (bars, or timestamped lines). |
+
+## `apex surrogate register`
+
+Register a build as a model's first version.
+
+```bash
+uv run apex surrogate register BUILD_DIR NAME
+```
+
+| option | default | description |
+|---|---|---|
+| `--root` | | The model registry's folder (its models' versions). |
+
+## `apex surrogate update`
+
+Build a model's next version from the run store; promote it if it passes.
+
+```bash
+uv run apex surrogate update NAME
+```
+
+| option | default | description |
+|---|---|---|
+| `--root` | | The model registry's folder (its models' versions). |
+| `--store` | | The run store holding new runs. |
+| `--min-new-runs` | 20 | Build a new version only with this many new runs. |
+| `--force` (on) / `--no-force` (off) | false | Build it whatever the number of new runs. |
+
+## `apex surrogate versions`
+
+List a model's versions, the current one marked.
+
+```bash
+uv run apex surrogate versions NAME
+```
+
+| option | default | description |
+|---|---|---|
+| `--root` | | The model registry's folder (its models' versions). |
