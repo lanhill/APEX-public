@@ -140,6 +140,12 @@ def templates_names(paths: Sequence[Path]) -> frozenset[str] | None:
 # A name ends at a quote, a blank, list punctuation (GEOS) or an XML tag's angle bracket
 # (OpenGeoSys's <mesh>${case_dir}/a.vtu</mesh>): none is part of a deck's file names.
 _CASE_PATH = re.compile(r"\$\{case_dir\}/([^'\"\s,{}<>]+)")
+#: ``case_dir`` named anywhere else in a template (once its ``${case_dir}/<path>`` and its
+#: Mako comment lines are taken out): in its code, e.g. ``case_dir + '/actnum.npy'``, a path
+#: the template opens itself, which the pattern above cannot see.
+_CASE_NAME = re.compile(r"\bcase_dir\b")
+#: Mako's comment lines (``## ...``).
+_MAKO_COMMENT = re.compile(r"^[ \t]*##.*$", re.MULTILINE)
 
 
 def case_dir_files(template_path: Path) -> list[str] | None:
@@ -147,11 +153,19 @@ def case_dir_files(template_path: Path) -> list[str] | None:
 
     What a remote host needs of the case folder, instead of the whole folder
     (which may hold results and runs). ``None`` when a path is itself computed by the
-    template (``${case_dir}/grid_${level}.inc``): then the whole folder is needed.
+    template (``${case_dir}/grid_${level}.inc``), or the template names ``case_dir`` in its
+    code (``case_dir + '/actnum.npy'``, a file it opens while it renders): then the whole
+    folder is needed. Conservative: ``case_dir`` in a deck comment (``--``) or a ``<%doc>``
+    block also asks for the whole folder (only Mako's ``##`` lines are skipped), and a
+    template pulled in by ``<%include>`` is not read. Keep runs out of a template's folder:
+    the whole folder is copied as it is.
     """
-    found = [m.rstrip("/") for m in _CASE_PATH.findall(template_path.read_text(errors="replace"))]
+    text = template_path.read_text(errors="replace")
+    found = [m.rstrip("/") for m in _CASE_PATH.findall(text)]
     if any("$" in path or ".." in Path(path).parts for path in found):
         return None
+    if _CASE_NAME.search(_MAKO_COMMENT.sub("", _CASE_PATH.sub("", text))):
+        return None  # the template uses case_dir in its code: which files, only it knows
     return sorted(set(found))
 
 

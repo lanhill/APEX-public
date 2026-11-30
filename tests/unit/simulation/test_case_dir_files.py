@@ -38,3 +38,36 @@ def test_a_computed_path_needs_the_whole_folder(tmp_path: Path, path: str) -> No
     template = tmp_path / "deck.mako"
     template.write_text(f"INCLUDE\n '${{case_dir}}/{path}' /\n")
     assert case_dir_files(template) is None
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "<% poro_full = scatter(poro, case_dir + '/actnum.npy', 0.0) %>\n",  # Norne's template
+        "<% grid = np.load(f'{case_dir}/grid.npz') %>\n",
+        "INCLUDE\n '${case_dir}' /\n",  # the folder itself
+        "INCLUDE\n '${case_dir + \"/x.inc\"}' /\n",
+        "<% grid = np.load(context['case_dir'] + '/g.npy') %>\n",
+    ],
+)
+def test_a_template_using_case_dir_in_its_code_needs_the_whole_folder(
+    tmp_path: Path, code: str
+) -> None:
+    """A file the template opens while it renders (case_dir in its code) is not one the
+    ${case_dir}/<path> pattern can name: the whole folder (the Norne scorings' remote mode
+    lacked actnum.npy on the hosts, 2026-11-29)."""
+    template = tmp_path / "deck.mako"
+    template.write_text("INCLUDE\n '${case_dir}/grid.inc' /\n" + code)
+    assert case_dir_files(template) is None
+
+
+def test_case_dir_in_a_mako_comment_or_a_longer_name_changes_nothing(tmp_path: Path) -> None:
+    """A Mako comment line and names that only contain case_dir are no use of it."""
+    template = tmp_path / "deck.mako"
+    template.write_text(
+        "## files under case_dir: grid.inc\n"
+        "  ## case_dir is set by the simulator\n"
+        "INCLUDE\n '${case_dir}/grid.inc' /\n"
+        "<% my_case_dir_note = 1 %>\n"
+    )
+    assert case_dir_files(template) == ["grid.inc"]

@@ -183,6 +183,8 @@ def test_the_case_folder_pattern_is_the_deck_simulators(tmp_path: Path) -> None:
     from apex.storage import pet_export
 
     assert pet_export._CASE_PATH.pattern == deck._CASE_PATH.pattern
+    assert pet_export._CASE_NAME.pattern == deck._CASE_NAME.pattern
+    assert pet_export._MAKO_COMMENT.pattern == deck._MAKO_COMMENT.pattern
     template = tmp_path / "deck.mako"
     template.write_text("<mesh>${case_dir}/injector.vtu</mesh>\nINCLUDE\n '${case_dir}/g.inc' /\n")
     assert pet_export.case_dir_files(template) == deck.case_dir_files(template)

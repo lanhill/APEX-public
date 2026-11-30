@@ -417,16 +417,26 @@ def _observations(
 #: The same pattern as ``simulation.deck``'s, which storage may not import (a sibling layer,
 #: import-linter): a test holds the two equal (``<>`` ends a name, as an XML tag does).
 _CASE_PATH = re.compile(r"\$\{case_dir\}/([^'\"\s,{}<>]+)")
+#: ``case_dir`` named anywhere else in a template (once its ``${case_dir}/<path>`` and its
+#: Mako comment lines are taken out): in its code, e.g. ``case_dir + '/actnum.npy'``, a path
+#: the template opens itself, which the pattern above cannot see.
+_CASE_NAME = re.compile(r"\bcase_dir\b")
+#: Mako's comment lines (``## ...``).
+_MAKO_COMMENT = re.compile(r"^[ \t]*##.*$", re.MULTILINE)
 
 
 def case_dir_files(template: Path) -> list[str] | None:
     """Return the paths ``template`` names under ``${case_dir}``.
 
-    ``None`` if one is computed (``${case_dir}/grid_${level}.inc``) or leaves the folder.
+    ``None`` if one is computed (``${case_dir}/grid_${level}.inc``), leaves the folder, or
+    the template names ``case_dir`` in its code (a file it opens while it renders).
     """
-    found = [m.rstrip("/") for m in _CASE_PATH.findall(template.read_text(errors="replace"))]
+    text = template.read_text(errors="replace")
+    found = [m.rstrip("/") for m in _CASE_PATH.findall(text)]
     if any("$" in path or ".." in Path(path).parts for path in found):
         return None
+    if _CASE_NAME.search(_MAKO_COMMENT.sub("", _CASE_PATH.sub("", text))):
+        return None  # the template uses case_dir in its code: which files, only it knows
     return sorted(set(found))
 
 
@@ -455,8 +465,9 @@ def _simulator(
         case_dir = base / case_dir
     included = case_dir_files(template)
     if included is None:
-        raise ConfigError("the template computes an included file's path, or names one "
-                          "outside its case folder: PET's runfile needs fixed paths")  # fmt: skip
+        raise ConfigError("the template computes an included file's path, names one "
+                          "outside its case folder, or uses case_dir in its code (a file it "
+                          "opens while it renders): PET's runfile needs fixed paths")  # fmt: skip
     for relative in included:
         origin = case_dir / relative
         if not origin.is_file():

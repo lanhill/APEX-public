@@ -160,7 +160,7 @@ def test_a_runner_runs_flow_elsewhere_on_the_decks_includes_there(
     assert call["env"] == {"OMP_NUM_THREADS": "1"}
     assert call["timeout_s"] == 99.0
     assert case_path == member.work_dir / "MODEL"  # type: ignore[operator]
-    assert runner.files == []  # the template names nothing under ${case_dir} but itself
+    assert runner.files is None  # the bare ${case_dir}: the whole folder (case_dir_files)
 
 
 @pytest.mark.parametrize(("code", "log", "error"), [
