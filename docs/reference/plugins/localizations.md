@@ -26,7 +26,7 @@ name = "adaptive"
 | `taper_storage` | string | auto | How the taper is kept between updates (memory and time differ; the results agree with `"dense"` up to rounding, about 1e-15 relative, since BLAS may round the products of a block of rows differently; a resume in the same mode is exact): - `"dense"`: the whole `(n_state, n_data)` doubles, built at once (the original; the build needs about three such arrays); - `"packed"`: `pack_taper`'s exact encoding, built a block of rows at a time: one bit per entry for a `hard` taper, doubles otherwise (so no saving for `soft` and `sigmoid`); - `"recompute"`: the prior's normalised state and data and each variable's threshold, the taper's rows rebuilt for each block at every update (one more product of the size of the gain per update); - `"auto"` (default): `"packed"` for a `hard` taper, `"recompute"` otherwise. |
 | `threshold` | string | universal | `"universal"` (default): a threshold per state variable and datum, estimated from correlations with a shuffled ensemble and growing with the variable's size; `"fixed"`: `cutoff` everywhere. With many cells and few members the universal threshold can keep almost nothing; a fixed one does not. |
 | `threshold_scale` | number | 1.0 | Multiplier of the universal threshold (positive, default 1); larger keeps fewer correlations. Not with `threshold = "fixed"`. |
-| `unlocalized` | array | | State variables updated without localization (their taper rows are 1), e.g. a model-error network's parameters `nn_params`, whose single weights correlate too weakly with the data for the threshold and are all switched off otherwise (5Spots, 2026-11-07: 0.0025% kept). Default none. |
+| `unlocalized` | array | [] | State variables updated without localization (their taper rows are 1), e.g. a model-error network's parameters `nn_params`, whose single weights correlate too weakly with the data for the threshold and are all switched off otherwise (5Spots, 2026-11-07: 0.0025% kept). Default none. |
 
 ## `adaptive_per_update`
 
@@ -45,7 +45,7 @@ name = "adaptive_per_update"
 | `taper` | string | hard | `"hard"` (default), `"soft"` or `"sigmoid"` (PET `type`). |
 | `threshold` | string | universal | `"universal"` (default): `threshold_scale * sqrt(2 ln n_block) * sigma` from the shuffled correlations; `"fixed"`: `cutoff` for every datum and cell. The universal threshold grows with the block's size, so with many cells and few members it can keep almost nothing (0.45 for 18,000 cells and 100 members); a fixed one does not. |
 | `threshold_scale` | number | 1.0 | Multiplier of the universal threshold (PET `autoadaloc` value, `nstd`). |
-| `unlocalized` | array | | State variables updated without localization (their taper rows are 1), e.g. a model-error network's parameters `nn_params`, whose single weights correlate too weakly with the data for the threshold and are all switched off otherwise (5Spots, 2026-11-07: 0.0025% kept). Default none. |
+| `unlocalized` | array | [] | State variables updated without localization (their taper rows are 1), e.g. a model-error network's parameters `nn_params`, whose single weights correlate too weakly with the data for the threshold and are all switched off otherwise (5Spots, 2026-11-07: 0.0025% kept). Default none. |
 
 ## `adaptive_prior`
 
@@ -66,7 +66,7 @@ name = "adaptive_prior"
 | `taper_storage` | string | auto | How the taper is kept between updates (memory and time differ; the results agree with `"dense"` up to rounding, about 1e-15 relative, since BLAS may round the products of a block of rows differently; a resume in the same mode is exact): - `"dense"`: the whole `(n_state, n_data)` doubles, built at once (the original; the build needs about three such arrays); - `"packed"`: `pack_taper`'s exact encoding, built a block of rows at a time: one bit per entry for a `hard` taper, doubles otherwise (so no saving for `soft` and `sigmoid`); - `"recompute"`: the prior's normalised state and data and each variable's threshold, the taper's rows rebuilt for each block at every update (one more product of the size of the gain per update); - `"auto"` (default): `"packed"` for a `hard` taper, `"recompute"` otherwise. |
 | `threshold` | string | universal | `"universal"` (default): a threshold per state variable and datum, estimated from correlations with a shuffled ensemble and growing with the variable's size; `"fixed"`: `cutoff` everywhere. With many cells and few members the universal threshold can keep almost nothing; a fixed one does not. |
 | `threshold_scale` | number | 1.0 | Multiplier of the universal threshold (positive, default 1); larger keeps fewer correlations. Not with `threshold = "fixed"`. |
-| `unlocalized` | array | | State variables updated without localization (their taper rows are 1), e.g. a model-error network's parameters `nn_params`, whose single weights correlate too weakly with the data for the threshold and are all switched off otherwise (5Spots, 2026-11-07: 0.0025% kept). Default none. |
+| `unlocalized` | array | [] | State variables updated without localization (their taper rows are 1), e.g. a model-error network's parameters `nn_params`, whose single weights correlate too weakly with the data for the threshold and are all switched off otherwise (5Spots, 2026-11-07: 0.0025% kept). Default none. |
 
 ## `adaptive_projected`
 

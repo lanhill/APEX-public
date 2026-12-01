@@ -435,3 +435,92 @@ def test_dakotas_genetic_algorithms_are_refused(method: str) -> None:
     which would kill an optimization's worker; they are refused when the optimizer is built."""
     with pytest.raises(ValueError, match="refused"):
         optimizers.create("ropt", method=method)
+
+
+@pytest.mark.skipif(not _dakota(), reason="ropt-dakota is not installed")
+def test_dakota_leaves_the_floating_point_environment_as_it_found_it() -> None:
+    """Measured 2026-12-01: Dakota's OPT++ left the thread's x87 control word at 53-bit
+    precision (0x27f, from 0x37f), so every later LAPACK decomposition in the process differed
+    in its last bits (the surrogate split references' refits failed after this module in the
+    same pytest worker). The run gives the environment back, and APEX's evaluations compute
+    in the caller's environment while Dakota runs. Dakota lowers the word once per process,
+    partway through its first run (numerics review of 53db4ca0), so every run starts in
+    Dakota's modes, and two identical runs in one process are identical. This test alone
+    cannot fail without that: Dakota runs earlier in the worker may have lowered the word
+    already, and a quadratic may reach no x87 code; the start in Dakota's modes is checked
+    by test_a_dakota_run_starts_in_dakotas_modes."""
+    from apex.algorithms.optimization import Problem
+    from apex.core import floating_point
+
+    before = floating_point.controls()
+    if before is None:
+        pytest.skip("x86-64 Linux's floating-point environment")
+    # Not vacuous: the run starts in the default modes, which Dakota changes unless kept.
+    assert before == floating_point.DEFAULT_X86_64
+    runs = []
+    for _ in range(2):
+        seen: list[tuple[int, int] | None] = []
+
+        def quadratic(
+            controls: np.ndarray,
+            realizations: np.ndarray,
+            seen: list[tuple[int, int] | None] = seen,
+        ) -> np.ndarray:
+            seen.append(floating_point.controls())
+            return 0.5 * np.sum((controls - 1.0) ** 2, axis=0)
+
+        problem = Problem(
+            objective=quadratic, x0=np.array([1.5, -1.5, 0.5]), lower=np.full(3, -2.0),
+            upper=np.full(3, 2.0), n_realizations=1,
+        )  # fmt: skip
+        optimizer = optimizers.create(
+            "ropt", method="dakota/optpp_q_newton", maxiter=5, number_of_perturbations=2,
+            perturbation_magnitude=0.001, seed=5, max_batches=4,
+        )  # fmt: skip
+        optimizer.minimize(problem)
+        assert seen
+        assert set(seen) == {before}
+        assert floating_point.controls() == before
+        runs.append((optimizer.xk.tobytes(), optimizer.nfev, optimizer.iteration))
+    assert runs[0] == runs[1]
+
+
+def test_a_dakota_run_starts_in_dakotas_modes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every Dakota run starts at Dakota's x87 word, not only the first in a process (where
+    Dakota lowers it partway through); another backend starts in the caller's modes."""
+    from apex.core import floating_point
+    from apex.integrations.everest import optimizer as module
+
+    if floating_point.controls() is None:
+        pytest.skip("x86-64 Linux's floating-point environment")
+    started: list[tuple[int, int] | None] = []
+
+    class Recording:
+        def __init__(self, config: object, evaluate: object) -> None:
+            pass
+
+        def set_abort_callback(self, callback: object) -> None:
+            pass
+
+        def set_results_callback(self, callback: object) -> None:
+            pass
+
+        def run(self, x: np.ndarray) -> object:
+            started.append(floating_point.controls())
+            return ExitCode.OPTIMIZER_FINISHED
+
+    import ropt.workflow
+    from ropt.enums import ExitCode
+
+    monkeypatch.setattr(ropt.workflow, "BasicOptimizer", Recording)
+    from apex.algorithms.optimization import Problem
+
+    for method in ("dakota/optpp_q_newton", "scipy/slsqp"):
+        problem = Problem(
+            objective=lambda c, r: 0.5 * np.sum(c**2, axis=0), x0=np.array([0.5, -0.5]),
+            lower=np.full(2, -1.0), upper=np.full(2, 1.0), n_realizations=1,
+        )  # fmt: skip
+        optimizers.create("ropt", method=method, maxiter=2, max_batches=2, seed=5).minimize(problem)
+        assert floating_point.controls() == floating_point.DEFAULT_X86_64
+    default = floating_point.DEFAULT_X86_64
+    assert started == [(module.DAKOTA_X87_CONTROL, default[1]), default]

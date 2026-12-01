@@ -243,19 +243,23 @@ def stale_entry_points(repository: Path | None = None) -> list[str]:
             projects.append(tomllib.loads((folder / "pyproject.toml").read_text()))
         except (OSError, tomllib.TOMLDecodeError):
             continue  # a folder above a member (`**`), or unreadable
-    missing = []
+    # What the workspace declares per (group, name), over every package: several packages may
+    # declare one name (an audience two packages share), each with its own target.
+    declared: dict[tuple[str, str], set[str]] = {}
     for project in projects:
-        groups = project.get("project", {}).get("entry-points", {})
-        for group, names in groups.items():
-            installed: dict[str, set[str]] = {}
-            for e in entry_points(group=group):
-                installed.setdefault(e.name, set()).add(e.value.strip())
-            # Missing, or installed with another target, by any distribution (an old one's
-            # metadata may sit next to the new one's): a plugin moved since the install,
-            # whose old module is gone.
-            missing += [f"{group}:{name}" for name, value in names.items()
-                        if installed.get(name, set()) != {str(value).strip()}]  # fmt: skip
-    return missing
+        for group, names in project.get("project", {}).get("entry-points", {}).items():
+            for name, value in names.items():
+                declared.setdefault((group, name), set()).add(str(value).strip())
+    installed: dict[str, dict[str, set[str]]] = {}
+    for group in {g for g, _ in declared}:
+        found = installed.setdefault(group, {})
+        for e in entry_points(group=group):
+            found.setdefault(e.name, set()).add(e.value.strip())
+    # Missing, or installed with another target than the workspace declares, by any
+    # distribution (an old one's metadata may sit next to the new one's): a plugin moved since
+    # the install, whose old module is gone.
+    return [f"{group}:{name}" for (group, name), values in declared.items()
+            if installed[group].get(name, set()) != values]  # fmt: skip
 
 
 def maintenance_context(

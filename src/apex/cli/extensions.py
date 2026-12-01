@@ -20,6 +20,9 @@ CLI_GROUP = "apex.cli"
 #: The full names (``"apex gc hosts"``) of the contributed commands that are private: the
 #: documentation inventory lists them as such.
 PRIVATE: set[str] = set()
+#: The distribution that contributed each command (``"apex NAME": "apex-NAME"``): its
+#: audience is the command's, as a plugin's is its package's.
+ORIGINS: dict[str, str] = {}
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +51,9 @@ def install(groups: Mapping[str, typer.Typer]) -> list[str]:
             continue
         if private:
             PRIVATE.add(full)
+        dist = getattr(entry_point, "dist", None)  # None for entry points made by hand
+        if dist is not None:
+            ORIGINS[full] = dist.name
         added.append(full)
     return added
 

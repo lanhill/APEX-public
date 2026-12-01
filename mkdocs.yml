@@ -80,6 +80,7 @@ nav:
       - guide/plugins/surrogate_designs.md
       - guide/notebooks/prediction.ipynb
       - guide/plugins/case_state_readers.md
+      - guide/cli/runstore.md
   - Reference:
       - reference/agents.md
       - reference/assistant-tools.md

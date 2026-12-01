@@ -6,10 +6,11 @@ PET module : Examples/.../Brugge/ml_model_error.py (``LSTMWellModel.forward``,
              ``get_nn_params``, ``assign_nn_params``) and simulator/eclipse.py
              (``add_me_residual``), the checkout's working copy
 PET commit : 1348861b08314b8b3f3e1ccf886c7c095273e202 (not public)
-Reference  : Luo, X. Model error characterization for ensemble-based history matching
-             through a physics guided long short-term memory network (manuscript,
-             ``lstm_for_mec_CG.tex``); Hochreiter, S. & Schmidhuber, J. (1997). Long
-             short-term memory. Neural Computation, 9(8), 1735-1780.
+Reference  : Luo, X. (2026). Dealing with model errors in ensemble-based history
+             matching through a LSTM-based network. SPE Europe Subsurface Conference,
+             SPE-231898-MS, https://doi.org/10.2118/231898-MS; Hochreiter, S. &
+             Schmidhuber, J. (1997). Long short-term memory. Neural Computation, 9(8),
+             1735-1780.
 Differences: NumPy instead of torch, forward only (history matching updates the
              parameters through the smoother, never by training); the same parameter
              layout and float32 arithmetic (PET-fork forms u (2 (s - 0.5)) from 0-d

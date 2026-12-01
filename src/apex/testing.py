@@ -6,6 +6,9 @@ A package's ``conftest.py`` opts in with ``pytest_plugins = ["apex.testing"]`` (
 
 - isolation: the session's tests use resource pools and a services root of their own, and
   live code (``APEX_RESOURCES``, ``APEX_HOME``, ``APEX_CLI_CODE=live``);
+- the floating-point modes: a test that leaves the thread's x87 control word or MXCSR
+  changed (native code it called) fails, and the next test starts in the modes it found
+  (:func:`_floating_point_modes_kept`);
 - generated cases with exact answers: ``linear_case`` (linear-Gaussian) and ``well_case``;
 - ``private_executor``, a private plugin for tests of what only the owner sees;
 - ``small_deck``, a deck with a history, and ``write_pet_case``, a PET case, for the
@@ -28,6 +31,7 @@ import numpy as np
 import pytest
 from numpy.typing import NDArray
 
+from apex.core import floating_point
 from apex.core.simulation import (
     BlockStates,
     DatedStates,
@@ -39,6 +43,36 @@ from apex.core.simulation import (
 from apex.domain.observations import DataKey
 from apex.domain.surrogate import SnapshotSet
 from apex.simulation.model_error import WellSchedule
+
+
+@pytest.fixture(autouse=True)
+def _floating_point_modes_kept(request: pytest.FixtureRequest) -> Iterator[None]:
+    """Fail a test that leaves the thread's floating-point modes changed, and restore them.
+
+    Native code may leave them changed (Dakota's OPT++ left the x87 control word at 53-bit
+    precision, ``apex.core.floating_point``), and every later decomposition in the worker
+    then differs in its last bits: a byte comparison fails tests that ran later. Checked
+    after the test and its other fixtures (this one is set up first, torn down last); two
+    ``fegetenv`` calls a test. Function-scoped: a change made while modules are imported or
+    collected, or by a module- or session-scoped fixture, is not seen here; and the modes
+    compared are x86-64 Linux's (:func:`apex.core.floating_point.controls`), so elsewhere
+    nothing is checked.
+    """
+    saved = floating_point.environment()
+    before = floating_point.controls()
+    yield
+    after = floating_point.controls()
+    if after != before:
+        floating_point.set_environment(saved)
+        assert before is not None
+        assert after is not None
+        pytest.fail(
+            f"{request.node.nodeid} left the floating-point modes changed: x87 control word "
+            f"{before[0]:#x} -> {after[0]:#x}, MXCSR {before[1]:#x} -> {after[1]:#x} (native "
+            "code it called; restored for the next test). Restore them around that call "
+            "with apex.core.floating_point.preserved()",
+            pytrace=False,
+        )
 
 
 @pytest.fixture(autouse=True, scope="session")

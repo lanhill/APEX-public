@@ -631,6 +631,8 @@ SYSTEM = (
     "states it in its overview and warnings); never infer it from the settings or the "
     "numbers, and when a result says the reason is not recorded, say so. "
     "Keep to any length or form the user asks for (e.g. 'in one sentence'). "
+    "Copy a file name or path from a tool's result character for character (e.g. "
+    "write_report's saved); never retype it from memory. "
     "ERT: methods with engine = 'ert' run ERT's own smoothers (es_mda with weights, "
     "ensemble_smoother) with name and options only; ERT's engine has no strategy or "
     "localization. To compare localization (or analyses) in APEX and ERT, plan ES-MDA "
@@ -2373,6 +2375,7 @@ class ChatAssistant:
         if hasattr(provider, "should_stop"):  # e.g. claude_code: kill the CLI on a stop
             provider.should_stop = stop.is_set
         pending: list[str] = []  # streamed text not written yet
+        names: set[str] = set()  # file names the tools gave, as the user sees them (#307)
 
         def flush() -> None:
             if pending:
@@ -2393,6 +2396,8 @@ class ChatAssistant:
             if access is not None and kind == "tool_result":
                 # Events reach the browser: no server paths, as in the tools' answers (#136).
                 shown = _no_server_paths(shown, self.service.workspace())
+            if kind == "tool_result":
+                names.update(_file_names(shown.get("result")))
             with self._lock:
                 if self._current(chat_id, number):
                     store.add_event(chat_id, kind, shown)
@@ -2457,7 +2462,95 @@ class ChatAssistant:
                       if e.kind == "draft" and e.data.get("draft")]  # fmt: skip
             return _no_answer(outcome.reason or "no valid answer", text, outcome.tool_calls,
                               drafts, timed_out=outcome.timed_out) + note, data  # fmt: skip
-        return outcome.decision.answer + note, data
+        answer, corrected = corrected_file_names(outcome.decision.answer, names)
+        if corrected:
+            # Recorded with the turn: the answer shown is not the model's own text.
+            data["corrected_file_names"] = [{"answer": a, "tool": t} for a, t in corrected]
+        return answer + note, data
+
+
+#: An answer's file name that differs from a tool result's by at most this many characters
+#: (insertions, deletions, substitutions) is taken to be that name retyped wrongly: a model
+#: retyping a long generated name dropped one character of it (issue #307), and the user
+#: could not find the file. Two allows a swapped pair.
+FILE_NAME_CORRECTION_DISTANCE = 2
+#: Shorter names are never corrected: two short names a character apart are as likely to be
+#: two files (``run1.md``, ``run2.md``) as one misquoted.
+FILE_NAME_CORRECTION_MIN_LENGTH = 12
+#: Only a name with a generated part this long (a hash: hexadecimal, digits and letters) is
+#: corrected. Names that differ by a step, seed or variant (``data_mismatch_3.npz`` and
+#: ``_4``, ``study_seed_01.toml`` and ``_02``) are different files, often both real, and a
+#: model writes them out on purpose; a hash it can only copy, and a retyped one is wrong.
+FILE_NAME_CORRECTION_HASH_LENGTH = 8
+_HASH = re.compile(
+    r"(?<![0-9a-f])(?=[0-9a-f]*[a-f])(?=[0-9a-f]*[0-9])"
+    rf"[0-9a-f]{{{FILE_NAME_CORRECTION_HASH_LENGTH},}}(?![0-9a-f])"
+)
+#: A file name or path in text: word characters, ``.~/-``, and an extension (not in a URL).
+_FILE_NAME = re.compile(r"(?<![\w.~/:-])(?!//)[\w.~/-]*\w\.[A-Za-z0-9]{1,6}(?![\w~/-]|\.\w)")
+
+
+def _file_names(value: Any) -> set[str]:  # noqa: ANN401 (JSON)
+    """Return the file names and paths among a tool result's strings, and their base names."""
+    found: set[str] = set()
+    if isinstance(value, str):
+        if _FILE_NAME.fullmatch(value):
+            found |= {value, value.rsplit("/", 1)[-1]}
+    elif isinstance(value, Mapping):
+        for item in value.values():
+            found |= _file_names(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            found |= _file_names(item)
+    return found
+
+
+def _within(a: str, b: str, limit: int) -> bool:
+    """Whether the edit distance of ``a`` and ``b`` is at most ``limit``."""
+    if abs(len(a) - len(b)) > limit:
+        return False
+    previous = list(range(len(b) + 1))
+    for i, x in enumerate(a, 1):
+        current = [i]
+        for j, y in enumerate(b, 1):
+            current.append(min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + (x != y)))
+        if min(current) > limit:
+            return False
+        previous = current
+    return previous[-1] <= limit
+
+
+def corrected_file_names(answer: str, names: set[str]) -> tuple[str, list[tuple[str, str]]]:
+    """Return ``answer`` with file names retyped wrongly replaced by the tools' (issue #307).
+
+    A name in the answer that is not one of ``names`` (the tools' results' file names and
+    paths) but within :data:`FILE_NAME_CORRECTION_DISTANCE` of exactly one of them, with the
+    same extension and a generated part (:data:`FILE_NAME_CORRECTION_HASH_LENGTH`) the
+    answer's name does not hold as it is, is replaced by it; an ambiguous or short name is
+    left as written. Also returns the replacements, ``(as written, the tool's)``. The
+    streamed ``answer_delta`` events keep the model's text; the turn's final answer and its
+    ``corrected_file_names`` are what the user is shown and the record.
+    """
+    corrected: list[tuple[str, str]] = []
+
+    def fix(match: re.Match[str]) -> str:
+        written = match.group(0)
+        if written in names or len(written) < FILE_NAME_CORRECTION_MIN_LENGTH:
+            return written
+        extension = written.rsplit(".", 1)[-1]
+        close = {
+            name for name in names
+            if name.rsplit(".", 1)[-1] == extension
+            and any(h not in written for h in _HASH.findall(name))
+            and _within(written, name, FILE_NAME_CORRECTION_DISTANCE)
+        }  # fmt: skip
+        if len(close) != 1:
+            return written
+        (name,) = close
+        corrected.append((written, name))
+        return name
+
+    return _FILE_NAME.sub(fix, answer), corrected
 
 
 def _unproposed_note(drafts: list[str]) -> str:

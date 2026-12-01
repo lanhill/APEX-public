@@ -137,9 +137,9 @@ name = "ren_npv"
 |---|---|---|---|
 | `disc` | number | 0.0 | As `npv`. |
 | `from_time` | string or null | | As `npv`. |
-| `injectors` | array | | Wells whose injected water (WWIT) costs `wwi`. |
+| `injectors` | array | [] | Wells whose injected water (WWIT) costs `wwi`. |
 | `obj_scaling` | number | 1.0 | As `npv`. |
-| `renewable_injectors` | array | | Wells whose injected water costs `wrenwi` (powered by renewable energy). |
+| `renewable_injectors` | array | [] | Wells whose injected water costs `wrenwi` (powered by renewable energy). |
 | `start` | string | required | As `npv`. |
 | `times` | array | required | As `npv`. |
 | `wgp` | number | 0.0 | As `npv`. |

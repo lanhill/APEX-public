@@ -11,8 +11,9 @@ PET module : Examples/.../Brugge/ml_model_error.py (``ModelErrorProd``:
              and simulator/eclipse.py (``add_me_residual``, ``assign_nn_params``), the
              checkout's working copy
 PET commit : 1348861b08314b8b3f3e1ccf886c7c095273e202 (not public)
-Reference  : Luo, X. Model error characterization for ensemble-based history matching
-             through a physics guided long short-term memory network (manuscript).
+Reference  : Luo, X. (2026). Dealing with model errors in ensemble-based history
+             matching through a LSTM-based network. SPE Europe Subsurface Conference,
+             SPE-231898-MS, https://doi.org/10.2118/231898-MS.
 Differences: ``shut_wells`` chooses between the manuscript's zero residual for a shut well
              (``"zero"``, the default) and PET-fork's behaviour, which never zeroes it
              because its ``forward`` tests the truth of a non-empty list (``"ignore"``;

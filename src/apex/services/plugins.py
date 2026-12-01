@@ -10,6 +10,7 @@ Each option that can hold a string declares what it names (``core.options``);
 options the composition reads itself before it builds the plugin (:data:`COMPOSED`).
 """
 
+import dataclasses
 import inspect
 import json
 import re
@@ -506,20 +507,97 @@ def unavailable_errors(registry: str, name: str) -> list[str]:
     ]
 
 
+def plugin_audience(registry: str, name: str) -> str:
+    """Return who a registered plugin is for (unknown, or registered in code: ``public``).
+
+    ``private`` when the plugin says so (its ``visibility = "private"`` attribute), else
+    the audience of the distribution that provides it (:func:`audience`):
+    ``public``, ``norce``, ``lab`` or ``project:NAME``.
+    """
+    entries = REGISTRIES.get(registry)
+    if entries is None or name not in entries.names():
+        return "public"
+    if getattr(entries.factory(name), "visibility", "public") == "private":
+        return "private"
+    origin = entries.origin(name)
+    return "public" if origin is None else audience(origin)
+
+
 def is_private(registry: str, name: str) -> bool:
     """Whether a registered plugin is private (unknown: no).
 
     Private: its ``visibility = "private"`` attribute, or a distribution whose audience is
-    not public (:func:`audience`). Private plugins stay out of the public
+    not public (:func:`plugin_audience`). Private plugins stay out of the public
     documentation and web-UI guests never see or use them (the user, 2026-10-13).
+    """
+    return plugin_audience(registry, name) != "public"
+
+
+def plugin_doc_page(registry: str, name: str) -> str | None:
+    """Return the page a plugin's family is taught on, if it declares one (else None).
+
+    A plugin class may declare ``doc_page: ClassVar[str]``, a path relative to the
+    documentation folder (``surrogate_models/coordinates.md``). It is a class attribute,
+    not a constructor parameter, so it is never one of the plugin's options; it moves with
+    the plugin, so no central table can drift from it.
     """
     entries = REGISTRIES.get(registry)
     if entries is None or name not in entries.names():
-        return False
-    if getattr(entries.factory(name), "visibility", "public") == "private":
-        return True
-    origin = entries.origin(name)
-    return origin is not None and audience(origin) != "public"
+        return None
+    found = getattr(entries.factory(name), "doc_page", None)
+    return found if isinstance(found, str) and found else None
+
+
+@dataclasses.dataclass(frozen=True)
+class PluginBasis:
+    """The published works a plugin's method is based on (:func:`plugin_basis`).
+
+    Parameters
+    ----------
+    based_on
+        The BibTeX keys of the works, in the order to cite them (keys of the documentation's
+        ``references.bib``).
+    own_method
+        The method as a whole is APEX's own (it may still build on the works).
+    own_parts
+        The parts that are APEX's own when the method itself is published ("" for none).
+    based_on_notes
+        A qualifier per key, cited after the work ("as inspiration"); keys of ``based_on``.
+    """
+
+    based_on: tuple[str, ...] = ()
+    own_method: bool = False
+    own_parts: str = ""
+    based_on_notes: Mapping[str, str] = dataclasses.field(default_factory=dict)
+
+
+def plugin_basis(registry: str, name: str) -> PluginBasis | None:
+    """Return what a plugin's method is based on, if it declares it (else None).
+
+    A plugin class may declare ``based_on: ClassVar[tuple[str, ...]]`` with
+    ``own_method: ClassVar[bool]``, ``own_parts: ClassVar[str]`` and, for a work that needs a
+    qualifier, ``based_on_notes: ClassVar[Mapping[str, str]]``. Like ``doc_page``
+    (:func:`plugin_doc_page`) they are class attributes, never options, and move with the
+    plugin. Only what a class declares itself counts: a preset does not inherit its base's
+    works, so each plugin states its own.
+    """
+    entries = REGISTRIES.get(registry)
+    if entries is None or name not in entries.names():
+        return None
+    factory = entries.factory(name)
+    own: Mapping[str, object] = vars(factory) if isinstance(factory, type) else {}
+    keys = own.get("based_on")
+    if not isinstance(keys, tuple) or not all(isinstance(k, str) for k in keys):
+        return None
+    notes = own.get("based_on_notes") or {}
+    return PluginBasis(
+        based_on=keys,
+        own_method=bool(own.get("own_method", False)),
+        own_parts=str(own.get("own_parts", "") or ""),
+        based_on_notes=(
+            {str(k): str(v) for k, v in notes.items()} if isinstance(notes, Mapping) else {}
+        ),
+    )
 
 
 def all_plugins() -> list[PluginInfo]:

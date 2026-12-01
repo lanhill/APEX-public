@@ -7,7 +7,10 @@ items:
   - cli:apex stop
   - cli:apex validate
   - config:history_match:method
+  - config:service:service
   - plugin:damping_schemes:rlmmac
+  - plugin:gmac_constraint_metrics:log_barrier
+  - plugin:gmac_constraint_metrics:log_channel
   - plugin:gmac_norms:l2sq
   - plugin:gmac_transforms:identity
   - plugin:localizations:adaptive
@@ -20,6 +23,7 @@ items:
   - plugin:methods:gn_enrml
   - plugin:methods:lm_enrml
   - plugin:methods:multilevel_esmda
+  - plugin:surrogate_designs:run
   - plugin:update_strategies:adaptive_rows
   - plugin:update_strategies:approx
   - plugin:update_strategies:ert_adaptive
@@ -44,7 +48,7 @@ This page shows how to choose and configure an update strategy, the `[method.str
 
 - list the available plugins with `apex plugins`,
 - pick a strategy that your method accepts,
-- write a valid TOML section for it,
+- write a valid TOML section for it, including a localization,
 - check the configuration with `apex validate` before you start a run with `apex run`.
 
 The strategies covered are `adaptive_rows`, `approx`, `ert_adaptive`, `ert_esmda`, `ert_localized`, `full`, `gmac`, `hybrid`, `local_analysis`, `local_rlmmac`, `margis`, `rlmmac`, `subspace` and `subspace2`. The `rlmmac` damping scheme is covered at the end, because it shares its name with a strategy.
@@ -140,7 +144,7 @@ The reasons for a "no":
 uv run apex validate config.toml
 ```
 
-   Add `--json` to get the validation as JSON. `--root` sets the services root, the folder that holds your APEX service setup (including `service.toml`). The default is `$APEX_HOME`, else `~/.apex/service`; you only need `--root` if your services live elsewhere:
+   Add `--json` to get the validation as JSON. `--root` sets the services root, the folder that holds your APEX service setup, including `service.toml` (its `[service]` section is separate from the run configuration). The default is `$APEX_HOME`, else `~/.apex/service`; you only need `--root` if your services live elsewhere:
 
 ```bash
 uv run apex validate config.toml --root /path/to/services
@@ -186,7 +190,43 @@ name = "adaptive"
 options = { taper = "soft", threshold = "fixed", cutoff = 0.3 }
 ```
 
-With `threshold = "fixed"`, `cutoff` is the threshold on the absolute correlation, in `(0, 1)`; by default it is `3/sqrt(N)` for `N` members. The localization plugins' own options are listed by `apex plugins`.
+**Options of `adaptive`**
+
+- `threshold`: `"universal"` (default) or `"fixed"`. The universal threshold is estimated per state variable and datum from correlations with a shuffled ensemble, and it grows with the variable's size. With many cells and few members it can keep almost nothing; a fixed threshold does not.
+- `threshold_scale`: number, default `1.0`, positive. A multiplier of the universal threshold; larger keeps fewer correlations. Not with `threshold = "fixed"`.
+- `cutoff`: number in `(0, 1)`, unset by default, which means `3/sqrt(N)` for `N` members (0.3 at 100). The fixed threshold on the absolute correlation. Only with `threshold = "fixed"`.
+- `taper`: `"hard"` (default), `"soft"` or `"sigmoid"`. `"hard"` keeps correlations above the threshold and drops the rest, `"soft"` scales them down smoothly (Gaspari-Cohn), and `"sigmoid"` uses a steep logistic step.
+- `unlocalized`: list of strings, default empty. State variables updated without localization (their taper rows are 1). Use it for variables whose single entries correlate too weakly with the data for the threshold, for example a parameter vector named `nn_params`, which would otherwise be switched off almost entirely.
+- `taper_storage`: `"auto"` (default), `"dense"`, `"packed"` or `"recompute"`. How the taper is kept between updates; memory and time differ, and the results agree up to rounding. `"dense"` keeps the whole `(n_state, n_data)` array. `"packed"` stores a hard taper at one bit per entry (no saving for `soft` and `sigmoid`). `"recompute"` rebuilds the taper's rows for each block at every update, which costs time but little memory. `"auto"` chooses `"packed"` for a `hard` taper and `"recompute"` otherwise.
+- `block_rows`: integer, default `4096`. State rows per block when the taper is built and the gain is formed. `0` forms each whole. Any value works with any `taper_storage`.
+
+For a large state with few members, a fixed threshold, a variable left unlocalized and a memory-friendly taper storage:
+
+```toml
+[method]
+name = "gies"
+
+[method.strategy]
+name = "local_rlmmac"
+
+[method.localization]
+name = "adaptive"
+options = { threshold = "fixed", cutoff = 0.3, unlocalized = ["nn_params"], taper_storage = "packed", block_rows = 2048 }
+```
+
+**Options of `adaptive_per_update`**
+
+- `threshold`, `cutoff`, `taper` and `unlocalized` work as in `adaptive`. With `threshold = "fixed"` the option `threshold_scale` is not accepted. The `hard` taper keeps exactly the correlations with `|rho| > cutoff`; `soft` reaches 0 only at `|rho| = 2 cutoff - 1`, so below 0.5 it keeps a little of every correlation.
+- `threshold_scale`: number, default `1.0`. A multiplier of the universal threshold.
+
+**Options of `distance`**
+
+- `grid`: list of three integers `[nx, ny, nz]`. Each state variable is one grid property in Eclipse order, so every block size must equal `nx * ny * nz`. Required.
+- `positions`: a table from well name to completion cells `[[i, j, k], ...]`, 1-based as in Eclipse decks. Required.
+- `radius`: number, the localization length in cells. Required.
+- `taper`: `"gaspari_cohn"` (default) or `"furrer_bengtsson"`.
+- `anisotropy`: `[ratio, angle in degrees]`, default `[1.0, 0.0]` (isotropic).
+- `unlisted`: `"error"` (default) refuses the run when data belong to a well missing from `positions`, so a misspelt well cannot silently drop its data; `"zero"` leaves the state untouched by them.
 
 ### Options
 
@@ -243,8 +283,13 @@ With `threshold = "fixed"`, `cutoff` is the threshold on the absolute correlatio
 - `form`: `"subspace"` (the paper's algorithm, default) or `"direct"` (`M_D + alpha M_j`, inverted whole).
 - `metric_floor`: number, default `1e-10`. Eigenvalues of the step metric below this fraction of the largest are dropped (subspace form).
 - `metric_energy`: number in `(0, 1)`, unset by default. Keeps only the eigenvalues up to the first whose cumulative share exceeds this fraction. When unset, it is 0.99 if no term is `identity`, and off otherwise.
-- `constraints`: list of tables, unset by default. Soft constraints on the model itself (C-GIES): each pulls the update towards satisfying an inequality or equality. Each table has `function = {name, options}` (the constraint, from the `gmac_constraints` registry), `metric = {name, options}` (from `gmac_constraint_metrics`; the default is `log_barrier` for inequalities and `log_channel` for equalities) and `weight` (`{rule = "trace", w = ...}` or `{rule = "fixed", value = ...}`). When you set `constraints`, the regularisation term defaults to the identity (`code = "100"`). `apex plugins` lists the registered function and metric names.
+- `constraints`: list of tables, unset by default. Soft constraints on the model itself (C-GIES): each pulls the update towards satisfying an inequality or equality. Each table has `function = {name, options}` (the constraint, from the `gmac_constraints` registry), `metric = {name, options}` (from `gmac_constraint_metrics`) and `weight` (`{rule = "trace", w = ...}` or `{rule = "fixed", value = ...}`). When you set `constraints`, the regularisation term defaults to the identity (`code = "100"`). `apex plugins` lists the registered function and metric names.
 - `localize_constraints`: true or false, default `true`. With a localization, the constraint terms are tapered too, each with its own taper. Set it to false to taper only the data terms.
+
+The constraint metrics are:
+
+- `log_barrier`, the default for inequalities: the barrier `D(x) = -sum log(x + a)` with `x = -h >= 0`. Option `a`: number, default `0.1`, the offset.
+- `log_channel`, the default for equalities: the channel `D(x) = sum log(|x| + b)`. Options: `b` (default `0.1`) and `epsilon` (default `0.001`), the offsets; and `curvature`, one of `"absolute_hessian"` (default), `"absolute_trace"` or `"paper"`. `absolute_hessian` uses the Hessian's absolute value with a positive weight; `absolute_trace` uses the negative Hessian with a positive weight (it may become indefinite); `paper` uses the negative Hessian with the paper's negative trace weight, and is the one that uses `epsilon`.
 
 **`hybrid`**
 
@@ -398,15 +443,17 @@ uv run apex validate config.toml
 - **`ert_localized` needs `taper_file`.** It has no default, so the section is invalid without it, and the file's shape must match your state and data.
 - **Different defaults.** `energy` is `0.95` in `gmac`, `local_rlmmac` and `rlmmac`, and `0.98` elsewhere. The ERT strategies use `truncation` with `0.99`.
 - **Small ensembles and `threshold`.** The default `3 / sqrt(N)` is refused below ten members for `adaptive_rows` and `ert_adaptive`.
+- **Universal thresholds on large states.** With many cells and few members, the `adaptive` and `adaptive_per_update` localizations with `threshold = "universal"` can keep almost nothing. Use `threshold = "fixed"` with a `cutoff`, and do not combine it with `threshold_scale`.
 - **`es` and `esmda` refuse `full`.** Use `approx` with them.
 - **`gn_enrml` refuses `rlmmac`, `local_rlmmac` and `gmac`.** It runs at damping 0; use `approx`, `full`, `subspace`, `subspace2` or `margis`.
 - **Localization with `gies`.** Use `local_rlmmac`; `local_analysis` and `adaptive_rows` are refused.
 - **Do not put `localization` among the strategy options.** Use `[method.localization]`.
 - **Two things called `rlmmac`.** `[method.strategy]` and `[method.damping]` with `name = "rlmmac"` have different options.
-- **Types matter.** `block_sizes` is a list of integers such as `[10, 10, 5]`; `weight`, `sensitivities` and `scale_data_anomalies` are TOML booleans; `form` must be exactly `"subspace"` or `"direct"`.
+- **Types matter.** `block_sizes` is a list of integers such as `[10, 10, 5]`; `weight`, `sensitivities` and `scale_data_anomalies` are TOML booleans; `form` must be exactly `"subspace"` or `"direct"`; `taper_storage` must be one of `"auto"`, `"dense"`, `"packed"` or `"recompute"`.
 - **Set only one of `state_scaling` and `state_scaling_file`.**
 
 ## What to read next
 
 - The other plugin pages in the plugins section of this guide, for methods, localizations and damping schemes.
 - The configuration reference, for the full layout of a TOML file.
+- Surrogate builds, which have their own design plugins; the design `run`, for instance, reuses the forecasts a history-matching run already holds, so no simulator runs.

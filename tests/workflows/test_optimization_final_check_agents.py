@@ -100,10 +100,10 @@ def test_the_final_check_facts_are_read_from_the_result() -> None:
     assert c.members_compared == 5
     assert c.members_outside == 1
     assert c.new_simulator_runs == 6
-    assert c.ensemble_simulator is not None
-    assert c.ensemble_simulator.mean == 100.0
-    assert c.ensemble_surrogate is not None
-    assert c.ensemble_surrogate.mean == 101.0
+    assert c.simulator_values is not None
+    assert c.simulator_values.mean == 100.0
+    assert c.surrogate_values is not None
+    assert c.surrogate_values.mean == 101.0
     assert c.optimum_simulator == 1.0
     assert c.optimum_surrogate == 0.99
     assert c.difference_worst == -3.0

@@ -12,7 +12,7 @@ A reservoir simulator is never the true system: unmapped faults, wrong relative 
 - set up the PG-LSTM model-error model for a deck's wells;
 - find the residuals `r` of every saved ensemble.
 
-The method is the manuscript by X. Luo, "Model error characterization for ensemble-based history matching through a physics guided long short-term memory network".
+The method is X. Luo's physics-guided LSTM, published as "Dealing with Model Errors in Ensemble-Based History Matching Through a LSTM-Based Network" (SPE Europe Subsurface Conference, 2026, SPE-231898-MS, [doi:10.2118/231898-MS](https://doi.org/10.2118/231898-MS)).
 
 ## How it works
 

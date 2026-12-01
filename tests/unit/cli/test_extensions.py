@@ -171,6 +171,36 @@ def test_excluded_members_and_nested_globs_are_not_reported_twice(tmp_path: Path
     assert stale_entry_points(tmp_path) == ["apex.audience:new"]
 
 
+def test_one_name_declared_by_several_packages_is_not_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The service warned of an audience on a synced environment (2026-11-30): two packages
+    declared the same audience, each its own target, and the check expected one target per
+    name. Both installed: nothing reported; one of them missing, or a third (stale) target
+    beside them: reported, once."""
+    import importlib.metadata
+    from importlib.metadata import EntryPoint
+
+    from apex.services.daemon import stale_entry_points
+
+    (tmp_path / "pyproject.toml").write_text('[tool.uv.workspace]\nmembers = ["packages/*"]\n')
+    for package, target in (("apex-alpha", "apex_alpha"), ("apex-beta", "apex_beta")):
+        (tmp_path / "packages" / package).mkdir(parents=True)
+        (tmp_path / "packages" / package / "pyproject.toml").write_text(
+            f'[project.entry-points."apex.audience"]\nshared = "{target}"\n'
+        )
+    both = [EntryPoint("shared", "apex_alpha", "apex.audience"),
+            EntryPoint("shared", "apex_beta", "apex.audience")]  # fmt: skip
+    for listed, expected in (
+        (both, []),
+        (both[:1], ["apex.audience:shared"]),
+        ([*both, EntryPoint("shared", "apex_old", "apex.audience")], ["apex.audience:shared"]),
+    ):
+        monkeypatch.setattr(importlib.metadata, "entry_points",
+                            lambda group, found=listed: found)  # fmt: skip
+        assert stale_entry_points(tmp_path) == expected
+
+
 def test_gc_options_go_without_a_contributed_subcommand(monkeypatch: pytest.MonkeyPatch) -> None:
     """The review: ``apex gc --code SUB`` would silently ignore ``--code``; core keeps the
     guard with no package installed (a stand-in subcommand here)."""

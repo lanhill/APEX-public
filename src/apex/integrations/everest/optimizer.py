@@ -61,6 +61,19 @@ How it maps:
   would.
 - **Randomness.** ropt's perturbation seed is drawn from APEX's stream (``[optimization]
   seed``) when the run starts, unless ``seed`` is given.
+- **Floating-point environment.** Dakota's OPT++ leaves the thread's x87 control word at
+  53-bit precision (``apex.core.floating_point``), which changes the last bits of every later
+  LAPACK decomposition in the process. ropt's run is given back the caller's environment
+  when it ends, and APEX's evaluations, accepted steps and stop checks compute in it while
+  ropt runs. Dakota lowers the word only once per process, partway through its first run
+  (measured 2026-12-01: a second run in the process never lowered it again), so a Dakota
+  run starts at Dakota's 53 bits (``DAKOTA_X87_CONTROL``): Dakota's own arithmetic, and
+  ropt's Python between the callbacks, then do not depend on earlier Dakota runs in the
+  process, and a resume (a new process) replays the run it continues. A Dakota run
+  checkpointed by older code (whose evaluations ran at 53 bits, and whose first run in a
+  process began at 64) may be refused on resume, its replay differing from the checkpoint,
+  when its objective reaches x87 code (LAPACK's QR or SVD); a simulated objective's values
+  come from the journal and are unaffected.
 """
 
 from collections.abc import Mapping, Sequence
@@ -79,6 +92,7 @@ from apex.algorithms.optimization.protocols import (
     Problem,
     StateValue,
 )
+from apex.core import floating_point
 from apex.core.errors import WorkflowError
 from apex.core.options import TEXT, mapping
 
@@ -287,15 +301,30 @@ class RoptOptimizer(OptimizerBase):
         def replaying() -> bool:
             return replay is not None and self.iteration < replay[0]
 
+        # A backend may change the thread's floating-point environment (Dakota's OPT++ does):
+        # APEX's callbacks compute in the caller's, and the caller gets it back at the end.
+        apex_env = floating_point.environment()
+
         def should_abort() -> bool:
             # A stop request is honoured before every batch, not only at accepted steps.
             stop = self.stop_check
-            return bool(abort["stop"] or (not replaying() and stop is not None and stop()))
+            with floating_point.within(apex_env):
+                return bool(abort["stop"] or (not replaying() and stop is not None and stop()))
 
-        optimizer = BasicOptimizer(config, self._evaluate)
+        def evaluate(
+            variables: FloatArray, context: "EvaluationBatchContext"
+        ) -> "EvaluationBatchResult":
+            with floating_point.within(apex_env):
+                return self._evaluate(variables, context)
+
+        optimizer = BasicOptimizer(config, evaluate)
         optimizer.set_abort_callback(should_abort)
 
         def improved(results: tuple[Any, ...]) -> None:
+            with floating_point.within(apex_env):
+                accept(results)
+
+        def accept(results: tuple[Any, ...]) -> None:
             nonlocal current
             for item in results:
                 if not isinstance(item, FunctionResults) or abort["stop"]:
@@ -325,7 +354,12 @@ class RoptOptimizer(OptimizerBase):
                         abort["stop"] = True
 
         optimizer.set_results_callback(improved)
-        code = optimizer.run(self.xk)
+        with floating_point.preserved() as saved:
+            if self.method.lower().startswith("dakota/"):
+                # Every Dakota run in Dakota's own modes, not only those after the first.
+                dakota = floating_point.with_x87_control(saved, DAKOTA_X87_CONTROL)
+                floating_point.set_environment(dakota)
+            code = optimizer.run(self.xk)
         if abort["diverged"] is not None or replaying():
             raise WorkflowError(
                 abort["diverged"]
@@ -447,6 +481,10 @@ class RoptOptimizer(OptimizerBase):
         if state.get("seed") is not None:
             self.seed = int(as_float(state["seed"]))
 
+
+#: The x87 control word Dakota's OPT++ sets (53-bit precision; measured 2026-12-01,
+#: ropt-dakota 0.28.0), in which every Dakota run starts (``apex.core.floating_point``).
+DAKOTA_X87_CONTROL = 0x27F
 
 #: Methods refused although a backend offers them: Dakota's genetic algorithms (JEGA) abort
 #: the whole process inside Dakota (measured 2026-10-05, ropt-dakota 0.28.0), which would kill

@@ -96,10 +96,10 @@ Geophysical data (AVO) forecast from the deck's runs.
 `depth` is each cell centre's true vertical depth (m, positive down, from the run's
 INIT). Example::
 
- # Rock above the reservoir with an average density of 2300 kg/m³ gives
- # gradient = 2300 kg/m³ * 9.81 m/s² ≈ 22,600 Pa/m (≈ 1 psi/ft),
- # so a cell at 2000 m has p_ob ≈ 101,325 + 22,600 * 2000 ≈ 45.3 MPa.
- overburden_pressure = { gradient = 22600.0, surface = 101325.0 } # Pa/m, Pa
+    # Rock above the reservoir with an average density of 2300 kg/m³ gives
+    #   gradient = 2300 kg/m³ * 9.81 m/s² ≈ 22,600 Pa/m  (≈ 1 psi/ft),
+    # so a cell at 2000 m has p_ob ≈ 101,325 + 22,600 * 2000 ≈ 45.3 MPa.
+    overburden_pressure = { gradient = 22600.0, surface = 101325.0 }   # Pa/m, Pa
 
 | option | type | default | description |
 |---|---|---|---|

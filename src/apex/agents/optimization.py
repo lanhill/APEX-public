@@ -99,10 +99,12 @@ class FinalCheckFacts(BaseModel):
         default=None, description="Members outside the surrogate's domain, not compared."
     )
     new_simulator_runs: int | None = None
-    ensemble_simulator: EnsembleValues | None = Field(
+    simulator_values: EnsembleValues | None = Field(
         default=None, description="The simulator's values over the compared members."
     )
-    ensemble_surrogate: EnsembleValues | None = None
+    surrogate_values: EnsembleValues | None = Field(
+        default=None, description="The surrogate's values over the compared members."
+    )
     ensemble_relative_mean_difference: float | None = None
     difference_mean: float | None = Field(
         default=None, description="Paired difference surrogate - simulator: its mean."
@@ -377,9 +379,9 @@ def _final_facts(result: dict[str, Any] | None) -> dict[str, Any]:
             members_compared=_number_int(ensemble.get("members_compared")),
             members_outside=_number_int(not_answered.get("outside")),
             new_simulator_runs=_number_int(ensemble.get("new_simulator_runs")),
-            ensemble_simulator=_values(ensemble.get("simulator_compared")
-                                       or ensemble.get("simulator")),
-            ensemble_surrogate=_values(ensemble.get("surrogate")),
+            simulator_values=_values(ensemble.get("simulator_compared")
+                                     or ensemble.get("simulator")),
+            surrogate_values=_values(ensemble.get("surrogate")),
             ensemble_relative_mean_difference=_number(
                 ensemble.get("relative_mean_difference")),
             difference_mean=_number(difference.get("mean")),
@@ -578,8 +580,8 @@ def _final_rules(facts: OptimizationFacts, thresholds: MonitorSection) -> list[F
             f"above {thresholds.optimization_final_bias:g}",
         ))  # fmt: skip
     sim, sur, ratio = (
-        c.ensemble_simulator,
-        c.ensemble_surrogate,
+        c.simulator_values,
+        c.surrogate_values,
         thresholds.optimization_final_spread_ratio,
     )
     if sim is not None and sur is not None:
@@ -932,7 +934,7 @@ def _final_sections(f: OptimizationFacts, fmt: Callable[[float | None], str]) ->
         "|---|---|---|",
         f"| optimum | {fmt(c.optimum_simulator)} | {fmt(c.optimum_surrogate)} |",
     ]
-    sim, sur = c.ensemble_simulator, c.ensemble_surrogate
+    sim, sur = c.simulator_values, c.surrogate_values
     if sim is not None:
         for stat in ("mean", "std", "p10", "p90"):
             rows.append(

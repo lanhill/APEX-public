@@ -14,8 +14,9 @@ PET module : Examples/.../Brugge/ml_model_error.py (``ModelErrorProd``: schedule
              ``initialize_lstm_models``) and simulator/eclipse.py (``add_me_residual``),
              the checkout's working copy
 PET commit : 1348861b08314b8b3f3e1ccf886c7c095273e202 (not public)
-Reference  : Luo, X. Model error characterization for ensemble-based history matching
-             through a physics guided long short-term memory network (manuscript).
+Reference  : Luo, X. (2026). Dealing with model errors in ensemble-based history
+             matching through a LSTM-based network. SPE Europe Subsurface Conference,
+             SPE-231898-MS, https://doi.org/10.2118/231898-MS.
 Differences: the schedule is read with a general record tokenizer (PET-fork splits
              lines at tabs); SOIL is read when the restart has it (PET-fork fails then);
              files are read with resdata instead of PET-fork's ``misc.ecl``.

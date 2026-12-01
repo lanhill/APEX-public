@@ -13,7 +13,7 @@ Per data type and well, the initial and final ensemble forecasts as percentile b
 
 | option | type | default | description |
 |---|---|---|---|
-| `datatypes` | array | | Only these data types (`WOPR:BR-P-1`; default all scalar ones). |
+| `datatypes` | array | [] | Only these data types (`WOPR:BR-P-1`; default all scalar ones). |
 | `observations` | boolean or null | | Draw the observations (default: for `predicted` only). |
 | `source` | string | predicted | `predicted`: the forecasts of the observations; `auxiliary`: the forecasts saved beside them but never assimilated (a model-error correction's residuals, MEC). |
 
@@ -25,8 +25,8 @@ Per gridded state variable and layer: the true, prior, posterior, change and std
 |---|---|---|---|
 | `exponentiate` | array or null | | Variables shown as `exp` of their values (ln-permeabilities; default those whose name contains `perm`, as the reference). The means are of the exponentiated members. |
 | `kinds` | array | ["ref", "prior", "post", "diff", "std_prior", "std_post"] | The maps to draw (default: all six; `ref` needs the true model). |
-| `layers` | array | | 1-based layers (default: all). |
-| `variables` | array | | The variables to draw (default: every one with a grid). |
+| `layers` | array | [] | 1-based layers (default: all). |
+| `variables` | array | [] | The variables to draw (default: every one with a grid). |
 
 ## `field_maps`
 
@@ -34,7 +34,7 @@ Per geophysical field datum and vintage: observed, prior, posterior and mismatch
 
 | option | type | default | description |
 |---|---|---|---|
-| `datatypes` | array | | The field data to draw (default: every one with a map). |
+| `datatypes` | array | [] | The field data to draw (default: every one with a map). |
 | `kinds` | array | ["obs", "prior", "post", "mismatch"] | The maps to draw (default: all four). |
 
 ## `metric_distribution`
@@ -45,7 +45,7 @@ Box and violin plots of a per-member metric over the accepted iterates.
 |---|---|---|---|
 | `font_size` | number | 28.0 | Tick and axis label size. |
 | `kinds` | array | ["violin", "box"] | `violin` and/or `box`, in the order drawn. |
-| `labels` | array | | Its labels to draw (default: every one, `all` last). |
+| `labels` | array | [] | Its labels to draw (default: every one, `all` last). |
 | `metric` | string | required | The recorded metric (`rmse`, `ssim`, `model_change`, `normalized_data_mismatch`, ...). |
 | `prefix` | string | | The file prefix and y-label word (default: the metric): files `<prefix>_<label>_violinplot` and `<prefix>_<label>_boxplot`, y label `<prefix> (<label>)`; a label `TYPE:WELL` is written `TYPE WELL`. |
 

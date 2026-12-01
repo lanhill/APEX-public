@@ -325,7 +325,7 @@ def _final_diagnosis(
             + (f"; optimum_tolerance {c.tolerance:g}" if c.tolerance is not None else ""),
         ))  # fmt: skip
     if "surrogate_spread_mismatch" in report_codes:
-        sim, sur = c.ensemble_simulator, c.ensemble_surrogate
+        sim, sur = c.simulator_values, c.surrogate_values
         causes.append(Cause(
             code="surrogate_spread_mismatch", severity="warning",
             evidence=f"final-ensemble std: surrogate {sur.std if sur else 'n/a'}, simulator "

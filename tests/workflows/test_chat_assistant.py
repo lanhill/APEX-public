@@ -3497,3 +3497,67 @@ def test_the_assistant_says_its_own_choices_are_its_own() -> None:
     optimizer kept its own settings "as you asked", though no setting was asked for."""
     assert "is your choice: say it is yours" in SYSTEM
     assert 'never "as you asked"' in SYSTEM
+
+
+def test_a_file_name_retyped_wrongly_is_corrected_to_the_tools(
+    tmp_path: Path, linear_case: CaseFactory
+) -> None:
+    """issue #307: the first answer gave write_report's saved file name with one character
+    dropped, and a user copying it would not find the file. The answer shows the tool's name,
+    and the turn records the correction."""
+    from apex.agents.providers.stub import StubRequest
+
+    case = linear_case(ensemble_size=20)
+    composition.start(case.config)
+    run_dir = str(case.directory / "runs" / "case")
+    saved: list[str] = []
+
+    def misquote(request: StubRequest) -> str:
+        result = json.loads(request.messages[-1].content)["result"]
+        saved.append(result["saved"])
+        stem, extension = result["saved"].rsplit(".", 1)
+        return _answer(f"Saved at {stem[:-1]}.{extension}. Also see run1.md.")
+
+    stub = StubProvider([
+        Completion(tool_calls=(ToolCall("c1", "write_report", {"run": run_dir}),)),
+        misquote,
+    ])  # fmt: skip
+    assistant = _assistant(tmp_path, stub)
+    chat = assistant.store.create("t")
+
+    answer = assistant.run(chat.id, "Write a report on my run")
+
+    assert answer == f"Saved at {saved[0]}. Also see run1.md."
+    written = saved[0].rsplit(".", 1)[0][:-1] + ".md"
+    assert assistant.store.turns(chat.id)[-1].data["corrected_file_names"] == [
+        {"answer": written, "tool": saved[0]}
+    ]
+
+
+def test_only_a_close_unique_long_name_is_corrected() -> None:
+    from apex.agents.chat import corrected_file_names
+
+    names = {"reports/report_linear_e4b1f1e4b40e.md", "report_linear_e4b1f1e4b40e.md"}
+    # One character dropped, in the base name or the path: corrected.
+    assert corrected_file_names("see report_linear_e4b1f1e4b40.md.", names)[0] == (
+        "see report_linear_e4b1f1e4b40e.md."
+    )
+    assert corrected_file_names("at reports/report_linear_e4b1f1e4b4e.md", names)[0] == (
+        "at reports/report_linear_e4b1f1e4b40e.md"
+    )
+    # Exact names, short names, another extension and distant names are left alone.
+    for text in ("report_linear_e4b1f1e4b40e.md", "run1.md", "report_linear_e4b1f1e4b40.png",
+                 "report_other_123456789abc.md"):  # fmt: skip
+        assert corrected_file_names(text, names) == (text, [])
+    # Two names equally close: ambiguous, left as written.
+    two = {"report_linear_e4b1f1e4b40a.md", "report_linear_e4b1f1e4b40b.md"}
+    assert corrected_file_names("report_linear_e4b1f1e4b40.md", two)[1] == []
+    # Names without a generated part are other files, written on purpose (review of #307):
+    # steps, seeds and variants a character apart are never rewritten.
+    for written, known in (("compare with data_mismatch_4.npz", "data_mismatch_3.npz"),
+                           ("study_seed_02.toml", "study_seed_01.toml"),
+                           ("checkpoints/iter_10.npz", "checkpoints/iter_1.npz")):  # fmt: skip
+        assert corrected_file_names(written, {known}) == (written, [])
+    # A URL's tail is not a file name of the answer.
+    url = "https://doi.org/10.2118/231898-MS and https://example.com/e4b1f1e4b40.md"
+    assert corrected_file_names(url, {"//example.com/e4b1f1e4b40e.md"}) == (url, [])
