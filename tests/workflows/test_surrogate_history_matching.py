@@ -623,10 +623,11 @@ def test_a_surrogate_simulator_holds_cpu_tokens_and_never_drops_members(built: P
 def test_a_plain_run_keeps_its_streams() -> None:
     """``surrogate`` is appended: the other streams of every run are unchanged (§5)."""
     assert STREAM_NAMES[:5] == ("prior", "perturbations", "analysis", "localization", "chop")
-    assert STREAM_NAMES[-1] == "surrogate"
+    assert STREAM_NAMES[5] == "surrogate"
+    assert STREAM_NAMES[6] == "kernel"  # appended after it
     streams = RandomStreams.from_seed(2026)
-    old = np.random.SeedSequence(2026).spawn(5)
-    for name, child in zip(STREAM_NAMES[:5], old, strict=True):
+    old = np.random.SeedSequence(2026).spawn(6)
+    for name, child in zip(STREAM_NAMES[:6], old, strict=True):
         expected = np.random.default_rng(child).bit_generator.state
         assert streams[name].bit_generator.state == expected
 

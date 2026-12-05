@@ -20,6 +20,7 @@ items:
   - plugin:simulators:ert
   - plugin:simulators:linear
   - plugin:simulators:opm_flow
+  - plugin:simulators:pointwise
   - plugin:simulators:toy_reservoir
   - plugin:surrogate_designs:file
   - plugin:surrogate_designs:prior
@@ -28,7 +29,7 @@ items:
 
 # Simulators
 
-A simulator plugin turns the inputs of one member (one realization of the ensemble) into outputs. This page covers the plugins in the `simulators` registry: `eclipse`, `ert`, `linear`, `opm_flow` and `toy_reservoir`. It shows their options and defaults and how to configure one.
+A simulator plugin turns the inputs of one member (one realization of the ensemble) into outputs. This page covers the plugins in the `simulators` registry: `eclipse`, `ert`, `linear`, `opm_flow`, `pointwise` and `toy_reservoir`. It shows their options and defaults and how to configure one.
 
 Some of these names also exist in other registries, where they are different plugins. `ert` is also an executor, `linear` is also a `gmac_constraints` plugin, `file` is a prior generator and a `surrogate_designs` plugin, `state` is a `gmac_transforms` plugin, and `prior` and `run` are `surrogate_designs` plugins. This page covers only the `simulators` registry.
 
@@ -43,7 +44,7 @@ By the end of this page you will be able to:
 
 ## Prerequisites
 
-- An APEX run configuration (TOML) in which you can add a simulator section.
+- An APEX run configuration (TOML). The examples below show the `[simulator]` section, plus the `[prior]` and `[method]` sections where they matter; add the simulator section to your file. `uv run apex validate` tells you what else is missing.
 - For `eclipse`: Eclipse (E100 or E300) and its `eclrun` launcher installed.
 - For `opm_flow`: OPM Flow installed (the executable is called `flow` by default).
 - For `ert`: an ERT case file (`.ert`).
@@ -59,9 +60,10 @@ Run `uv run apex plugins` to list every plugin with its options. Add `--json` fo
 | `ert` | Runs an ERT case's forward model. ERT runs it, through the `ert` executor. |
 | `linear` | Computes `y = f(G x)` for a fixed matrix `G`, where `f` is the identity or `tanh`. |
 | `opm_flow` | Runs OPM Flow for one member in its work directory. |
+| `pointwise` | Computes `y_i = f(x_i)` per datum, where `x_i` is one value: a cell of the state or a fixed input. |
 | `toy_reservoir` | Returns field totals of a toy waterflood, for optimization tests and demos. Its status is `validated`. |
 
-Only `toy_reservoir` reports a status; the other four report none.
+Only `toy_reservoir` reports a status; the others report none.
 
 ## Steps
 
@@ -69,25 +71,25 @@ Only `toy_reservoir` reports a status; the other four report none.
 2. Add a `[simulator]` section to your configuration. Its `name` is the plugin name, and its settings go in a `[simulator.options]` table.
 3. Set every required option for that plugin (listed below). Leave the others at their defaults unless you need to change them.
 4. Use only the options listed for that plugin. Each plugin rejects options it does not define.
-5. Check the file with `uv run apex validate your-config.toml`. This validates the configuration and plans its cost; nothing is simulated. Add `--json` to get the validation as JSON, or `--root` to choose the services root (default: `$APEX_HOME`, else `~/.apex/service`).
+5. Check the file with `uv run apex validate your-config.toml`. This validates the configuration and plans its cost; nothing is simulated. `apex validate` accepts a run, prediction, optimization, study or surrogate build configuration. Add `--json` to get the validation as JSON, or `--root` to choose the services root (default: `$APEX_HOME`, else `~/.apex/service`).
 6. Start the run with `uv run apex run your-config.toml`.
 
 ### Stopping and continuing a run
 
-A run works in analysis steps and can be stopped and continued from its last checkpoint. You pass the run's directory (`RUN_DIR`) to the commands below.
+A run proceeds in analysis steps: one analysis step is one update of the ensemble by the method (an iteration, for an iterative method). After each step the run saves a checkpoint, so it can be stopped and continued. The commands below take the run's directory, written `RUN_DIR`. If you do not know it, `apex summary` also accepts a folder that holds runs and searches it.
 
 - `uv run apex run your-config.toml --max-steps 3` stops after 3 analysis steps; continue later with `uv run apex resume RUN_DIR`.
 - `uv run apex stop RUN_DIR` asks a running run to stop at its next checkpoint.
 - `uv run apex resume RUN_DIR` continues a stopped or interrupted run from its last checkpoint. It also accepts `--max-steps`.
 - `--no-progress` turns off the progress display on standard error (it is on by default) for `apex run` and `apex resume`.
 
-To look at results, use `uv run apex report RUN_DIR` (data mismatch history and performance metrics; add `--plots` to also write figures, `--output` to choose their directory, `--font-size` to set the font size) or `uv run apex summary PATHS` (every metric at every step; `--output` writes the Markdown and a CSV next to it, `--title` sets the title). `PATHS` can be run directories or folders holding runs, which are searched, so you can point `apex summary` at a folder if you do not know the exact run directory.
+To look at results, use `uv run apex report RUN_DIR` (data mismatch history and performance metrics; add `--plots` to also write figures, `--output` to choose their directory, `--font-size` to set the font size) or `uv run apex summary PATHS` (every metric at every step; `--output` writes the Markdown and a CSV next to it, `--title` sets the title). `PATHS` can be run directories or folders holding runs.
 
 ## Options
 
 ### Deck templates
 
-For `eclipse` and `opm_flow`, `deck_template_file` is a [Mako](https://docs.makotemplates.org) template of the `.DATA` deck. In practice it is your normal deck with the parts that APEX or you fill in replaced by Mako expressions. Two things are passed to it:
+For `eclipse` and `opm_flow`, `deck_template_file` is a [Mako](https://docs.makotemplates.org) template of the `.DATA` deck. In practice it is your normal deck with the parts that vary replaced by Mako expressions such as `${case_dir}`. Two things are passed to it:
 
 - `${case_dir}` is the folder named by the option `case_dir` (default: the template's folder). Use it in `INCLUDE` paths so that the deck finds its data files.
 - `template_values` is a table of extra fixed values passed to the template.
@@ -106,7 +108,7 @@ INCLUDE
   '${case_dir}/grid.grdecl' /
 ```
 
-Mako treats a few characters specially. A line that starts with `%` is a control line, and `##` starts a comment; write `%%` to get a literal `%` at the start of a line. `${...}` is substituted, so a deck must not contain a stray `${`.
+`${...}` is substituted, so a deck must not contain a stray `${`.
 
 If the template lives in one folder and the data files in another, set `case_dir` to the data folder:
 
@@ -146,7 +148,7 @@ Required: `deck_template_file`.
 - `timeout_s`: wall-clock limit per run; exceeding it kills the run and fails the member.
 - `keep_files`: keeps the member's deck and outputs. With `false`, everything is deleted after reading except the log, the deck, the `.PRT` and `.ECLEND` reports and the summary files.
 - `licenses`: the number of Eclipse licences available. At most this many members run at once; none means no cap.
-- `upscale`: one grid change with Eclipse's `COARSEN`, applied to every member whatever its id. It is exclusive with `levels`. The deck template then receives `level` 0 and `coarse`, its records.
+- `upscale`: one grid coarsening with Eclipse's `COARSEN`, applied to every member whatever its id. It is a table (the same table a level's `upscale` is, with keys such as `method`, `dim` and `max_trunc`; `uv run apex plugins --json` describes it). It is exclusive with `levels`. The deck template then receives two values: `level`, which is 0, and `coarse`, the `COARSEN` records that APEX makes from your table.
 
 ### `opm_flow`
 
@@ -178,13 +180,16 @@ Required: `deck_template_file`.
 
 ### Fidelity levels
 
-A multilevel ensemble splits its members over several models of different fidelity: a cheap coarse model and the expensive fine model. Each part is a level. The `multilevel_esmda` method (ES-MDA's schedule on such an ensemble) is configured in `[method]` with one table per level, coarsest first. Each level table has `members` (at least 2) and `weight`; the weights are normalised to sum 1, and the members of all levels add up to `[prior] ensemble_size`.
+A multilevel ensemble splits its members over several models of different fidelity: a cheap coarse model and the expensive fine model. Each part is a level. The `multilevel_esmda` method (ES-MDA's schedule on such an ensemble) is configured in `[method]` with one table per level, coarsest first. Each level table has two required keys:
+
+- `members`: how many ensemble members run on this level (at least 2). The members of all levels add up to `[prior] ensemble_size`.
+- `weight`: the level's weight in the hybrid gain, the combined update that uses all levels. Weights are normalised to sum 1. The weight is separate from the member count, so a level with many cheap members can still get a small weight and a level with few expensive members a large one.
 
 A level may also have its own `deck_template_file` or, for `eclipse`, an `upscale` table that coarsens the grid with Eclipse's `COARSEN`. OPM Flow has no `COARSEN`, so a coarse `opm_flow` level needs its own deck. A level that names none of these (no `deck_template_file`, `upscale`, `forward_file` or `matrix`) runs the fine model, that is, the deck in `[simulator.options]`.
 
 APEX passes these levels on to the simulator, so set them in `[method]`, not in `[simulator.options]`.
 
-A complete example with two levels (15 + 5 = 20 members); the `[prior]` reads a stored ensemble with the `file` generator, so the `.npz` needs one array per state variable:
+An example with two levels (15 + 5 = 20 members). Here the 15 coarse members get weight 0.3 and the 5 fine members weight 0.7, so the fine model dominates the update although it has fewer members. The `[prior]` reads a stored ensemble with the `file` generator, so the `.npz` needs one array per state variable:
 
 ```toml
 [prior]
@@ -242,8 +247,8 @@ Terms: the run path is the directory in which ERT runs one member's forward mode
 - `eclbase`: the case's `ECLBASE`, the simulator's case name in the run path (`<IENS>` and `<ITER>` are replaced).
 - `responses`: with `summary`, each realization's summary is read. With `storage`, the batch keeps the case's `OBS_CONFIG` and the responses of every observation type are read from the batch's ERT storage.
 - `results_program`: used with `storage`; it is the program that reads the responses. When APEX builds the configuration from an ERT case (see below), it sets this for you. If you write the options by hand with `responses = "storage"`, set it yourself to `["python", "-m", "apex.integrations.ert.observations"]`. With the default `summary` you do not need it.
-- `step_parameters`: for parameters that are not plain fields written through `fields`, but that ERT's own writers put into the run path: `GEN_KW` groups, surfaces, and fields in other formats or with transforms. The table maps each state variable (or property) to its ERT name. The values are saved in `apex_parameters.npz`.
-- `parameter_step`: the forward-model step that writes those parameters (`APEX_WRITE_PARAMETERS(<CASE>=...)`), put before the case's first `FORWARD_MODEL`. Leave both `step_parameters` and `parameter_step` at none if all your variables go through `fields`.
+- `step_parameters`: for parameters that are not plain fields written through `fields`, but that ERT's own writers put into the run path: `GEN_KW` groups, surfaces, and fields in other formats or with transforms. The table maps each state variable (or property) to its ERT name. APEX saves their values in `apex_parameters.npz`.
+- `parameter_step`: the forward-model step that writes those parameters, of the form `APEX_WRITE_PARAMETERS(<CASE>=...)`. It is put before the case's first `FORWARD_MODEL`. The two options go together: `step_parameters` says which parameters, `parameter_step` is the step that writes them. Leave both at none if all your variables go through `fields`. When you let APEX read the case (next section), it sets both for you.
 - `skip_forward_steps`: the number of the case's first `FORWARD_MODEL` steps to leave out of every batch. These are steps that make `FORWARD_INIT` parameters, run once for the prior.
 
 #### The `ert` simulator and the `ert` executor
@@ -258,16 +263,22 @@ Instead of writing the `ert` options yourself, you can run:
 uv run apex ert history-match my_case.ert
 ```
 
-This history-matches the ERT case with APEX's methods; ERT runs the forward model. The case supplies the fields, observations and steps. Your APEX choices come from the `apex.toml` next to the case, or from a file you pass after the case. That file holds one `[methods.<label>]` section per method to run, with a label of your choice; the options inside a section are those of the method you pick (see the methods plugin page).
+This history-matches the ERT case with APEX's methods; ERT runs the forward model. The case supplies the fields, observations and steps. Your APEX choices come from the `apex.toml` next to the case, or from a file you pass after the case:
 
-Choose this route when you already have a complete ERT case and want APEX's methods on it. Write the `ert` options by hand when you want to keep a configuration for `apex run`, `apex validate` and `apex resume`; `apex validate` checks run configurations, not ERT cases.
+```bash
+uv run apex ert history-match my_case.ert my_choices.toml
+```
+
+That file holds one `[methods.<label>]` section per method to run, with a label of your choice; the options inside a section are those of the method you pick (see the methods plugin page).
+
+Choose this route when you already have a complete ERT case and want APEX's methods on it. Write the `ert` options by hand when you want a configuration for `apex run`, `apex validate` and `apex resume`.
 
 Flags:
 
-- `--methods a,b` runs only the listed `[methods.<label>]` (default: all).
+- `--methods a,b` runs only the listed `[methods.<label>]` (default: all), for example `uv run apex ert history-match my_case.ert --methods a,b`.
 - `--max-steps N` stops after N analysis steps; run the same command again to resume.
 - `--no-progress` hides progress output (`--progress` is the default).
-- `--no-write-back` stops APEX adding the iterates to the case's ERT storage. By default they are added, so you can inspect them in ERT's GUI.
+- `--no-write-back` stops APEX adding the iterates to the case's ERT storage. By default they are added, so you can inspect them in ERT's GUI (`--write-back` is the default).
 
 ### `linear`
 
@@ -307,6 +318,22 @@ The remaining options are test aids; leave them at their defaults for normal use
 - `write_files`: gives each run a work directory and writes `output.txt` there, to test work-directory handling such as `[output] keep_simulations`.
 - `levels`: filled in for multilevel ensembles (see "Fidelity levels"); per level `first`, `size` and optionally its own `G` (`matrix` or `forward_file`). You do not set it yourself.
 
+### `pointwise`
+
+No required options. Each datum is `y_i = f(x_i)`, where `x_i` is one value: either a cell of a state variable or a fixed input.
+
+| Option | Type | Default |
+| --- | --- | --- |
+| `datatype` | string | `y` |
+| `function` | `identity`, `square` or `luo2019` | `square` |
+| `variable` | string or none | none |
+| `points` | list of numbers | `[]` |
+| `points_file` | string (path) or none | none |
+
+- `datatype` is the datatype of the data the plugin returns.
+- `function` chooses `f`: `identity`, `square` (`x^2`) or `luo2019` (`sqrt(|x|^3 + 1)`).
+- `variable` names the state variable whose cells are the inputs. Or, instead of `variable`, give fixed inputs with `points` (a list) or `points_file` (an `.npz` holding `points`).
+
 ### `toy_reservoir`
 
 No required options. All have defaults.
@@ -318,13 +345,16 @@ No required options. All have defaults.
 | `oil_rate` | number | `20.0` |
 | `water_rate` | number | `1.0` |
 
+The plugin returns field totals of a toy waterflood.
+
 - `start` is the simulation's start as an ISO date; `TIME` is the days since.
 - `control` is the name of the controls block, which is the key of the member's state that holds the controls the plugin reads.
-- `oil_rate` and `water_rate` set the totals: both options are described as the yearly oil per square root of pressure, and the water per unit of pressure.
+- `oil_rate` is the yearly oil per square root of pressure, so raising it scales up the oil totals.
+- `water_rate` is the water per unit of pressure, so raising it scales up the water totals.
 
 ## Worked example
 
-The `toy_reservoir` plugin is the quickest to try because it needs no external program. This section changes the oil rate and keeps the other defaults:
+The `toy_reservoir` plugin is the quickest to try because it needs no external program. This section changes the oil rate from 20.0 to 25.0, which raises the oil totals, and keeps the other defaults:
 
 ```toml
 [simulator]
@@ -348,6 +378,18 @@ variables = ["a", "b"]
 outputs = [["1", "oil"], ["2", "oil"]]
 matrix = [[1.0, 0.0], [0.5, 2.0]]
 nonlinearity = "none"
+```
+
+A `pointwise` simulator that squares every cell of the state variable `x`:
+
+```toml
+[simulator]
+name = "pointwise"
+
+[simulator.options]
+datatype = "y"
+function = "square"
+variable = "x"
 ```
 
 For Eclipse, set the required deck template and, if needed, the version and timeout:
@@ -389,7 +431,7 @@ keyword = "PORO"
 file = "poro.grdecl"
 ```
 
-These examples show only the simulator section; the rest of your run configuration goes in the same file. After editing, run:
+These examples show only the simulator section (plus `[prior]` and `[method]` in the multilevel example); the rest of your run configuration goes in the same file. After editing, run:
 
 ```bash
 uv run apex validate your-config.toml
@@ -404,10 +446,10 @@ uv run apex run your-config.toml
 ## Pitfalls
 
 - **Wrong section layout.** The plugin name goes in `name` under `[simulator]`, and its settings go under `[simulator.options]`. Do not write a section named after the plugin.
-- **Missing required options.** `eclipse` and `opm_flow` need `deck_template_file`; `ert` needs `case_file`, `fields` and `eclbase`; `linear` needs `outputs` and `variables`, and in practice `matrix` or `forward_file`.
+- **Missing required options.** `eclipse` and `opm_flow` need `deck_template_file`; `ert` needs `case_file`, `fields` and `eclbase`; `linear` needs `outputs` and `variables`, and in practice `matrix` or `forward_file`. `pointwise` needs either `variable` or fixed inputs (`points` or `points_file`).
 - **Unknown options.** Every simulator rejects options it does not define. Do not carry an `eclipse` option such as `version` over to `opm_flow`.
 - **`upscale` on `opm_flow`.** It is refused; give a coarse level its own deck instead.
-- **Fixed choices.** `version` accepts only `e100` or `e300`. `nonlinearity` accepts only `none` or `tanh`. `responses` accepts only `summary` or `storage`.
+- **Fixed choices.** `version` accepts only `e100` or `e300`. `nonlinearity` accepts only `none` or `tanh`. `responses` accepts only `summary` or `storage`. `function` accepts only `identity`, `square` or `luo2019`.
 - **`storage` without a reader.** With `responses = "storage"` written by hand, set `results_program` as described above.
 - **Timeouts.** `timeout_s` defaults to `3600.0` seconds for `eclipse` and `opm_flow`. Raise it for long runs.
 - **Disk use.** `keep_files` defaults to `true`, so member files are kept. Set it to `false` if you do not need them.

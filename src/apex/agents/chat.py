@@ -194,6 +194,11 @@ class PlanArguments(BaseModel):
         "never when the user named the arms).",
     )
     replicates: int | None = Field(default=None, ge=1)
+    replicates_only: bool = Field(
+        default=False,
+        description="True only when the user asked to repeat one configuration over seeds "
+        "(its spread), not to compare anything: a study of one arm is otherwise refused.",
+    )
     alternative_to: str | None = Field(
         default=None,
         description="A draft of this chat whose design warnings this plan addresses (#288): "
@@ -568,6 +573,18 @@ class _Turn:
     provider: Callable[[], LLMProvider] | None = None
 
 
+@dataclass(frozen=True)
+class _OpenCard:
+    """A pending card of an earlier turn, as the closing line names it (#309)."""
+
+    draft: str
+    study: str | None
+    #: The simulator runs of the draft as it is now (as launching it counts them), if known.
+    runs: int | None
+    #: The draft was deleted: the card can no longer launch.
+    gone: bool = False
+
+
 #: The assistant's turn when the user stops it (the web UI's Stop).
 STOPPED_ANSWER = "Stopped. Nothing more was done for that request; ask again when you want."
 #: Closes an answer that saved drafts it did not propose: a card is shown only for a draft
@@ -577,6 +594,16 @@ STOPPED_ANSWER = "Stopped. Nothing more was done for that request; ask again whe
 UNPROPOSED = (
     "Saved without a launch card: {drafts}, in this chat's drafts folder. A card appears "
     "only for a draft that is proposed; ask for it if you want to launch one."
+)
+#: A turn's events that make earlier open cards worth naming (#309 review: not on a turn
+#: that neither proposes a card nor writes a draft).
+_CARD_OR_DRAFT_EVENTS = frozenset({"proposal", "proposal_reused", "draft", "draft_revised"})
+#: Closes an answer that leaves earlier cards open without a word about them (#309: asked
+#: to keep compute modest, the assistant proposed two cheaper studies and said "two cards",
+#: while the first, 1,600-run study was still pending and could be launched by mistake).
+STILL_OPEN = (
+    "Still open from earlier: {cards}. Discard {pronoun} from {where} if you no longer "
+    "want {pronoun}."
 )
 
 
@@ -645,11 +672,18 @@ SYSTEM = (
     "design needs, and revise a refused plan from its error. A request to plan or compare "
     "history-matching methods always ends in a plan_study call before you ask anything "
     "(unless a rule here says to ask first: a 'runs' cap that could mean either unit, an "
-    "optimization's economics, a multi-objective choice): when the requested method is "
+    "optimization's economics, a multi-objective choice, two sides that are one "
+    "configuration): when the requested method is "
     "the case's own algorithm, still plan it, as that method against its variants (the "
-    "case's localization or strategy against none or another) or as seed replicates of the "
-    "case, and say which you chose and why; offer the other design afterwards, never "
-    "instead of planning. plan_study and revise_draft "
+    "case's localization or strategy against none or another) or, when the user asked "
+    "for seed replicates, as seed replicates of the case (replicates_only), and say which "
+    "you chose and why; offer the other design afterwards, never instead of planning. "
+    "But when the user names the same setting on both sides, equal to the case's (e.g. "
+    "'ES-MDA with approx against approx alone' on a case that runs ES-MDA with approx), "
+    "say so and ask which difference the user meant (e.g. a one-step ES against ES-MDA, "
+    "or approx against another strategy) before planning: the case alone as one arm "
+    "compares nothing (#308). A request naming only the case's own method stays under "
+    "the rule before: plan it against its variants. plan_study and revise_draft "
     "return held_fixed, differs and seeds from the study's cells: say which settings are "
     "shared and which differ from those, never from memory, and point out any difference "
     "beyond the one the user asked for. Asked for a study's random seeds, quote that "
@@ -687,6 +721,10 @@ SYSTEM = (
     "To show the user a draft or a card that exists already, read it back (read_draft) and "
     "name its card; plan_study and propose_action again only when the user asks for a "
     "change or a tool's next step says so. "
+    "When you propose a card, or write or revise a draft, while cards of earlier answers "
+    "are still open, account for every open card: name each earlier one (by its draft's "
+    "file name) as still open and launchable, or say the user may discard it; count them "
+    "all (never say 'two cards' when three are open). "
     "When the user asks you to set up or propose a study, call propose_action in that "
     "answer once its draft keeps to the rules below (never too small by your own "
     "judgement, which an inherited setting you state as a limit does not make it, nor a "
@@ -884,6 +922,82 @@ class ChatAssistant:
         folder = user / "drafts" / chat_id
         return space.relative(folder), folder
 
+    def _refused(self, chat_id: str, access: "Access | None", config: BaseModel) -> list[str]:
+        """Return what a web-UI user's draft names that they may not use."""
+        if access is None:
+            return []
+        from apex.services.access import PathRules
+
+        service = self.service
+        _, folder = self.drafts(chat_id)  # <user>/drafts/<chat>
+        paths = PathRules(access, service.workspace(), folder.parents[1],
+                          service.store.entries())  # fmt: skip
+        return access.refused_names(config, paths)
+
+    def _draft_cost(
+        self, chat_id: str, access: "Access | None", spec_path: Path
+    ) -> tuple[int | None, list[str]]:
+        """Return a draft's simulator runs as launching it would count them, or its errors."""
+        service = self.service
+        if is_optimization_config(spec_path):
+            checked = service.validate_optimization(spec_path)
+            if not checked.valid:
+                return None, checked.errors
+            if access is not None:  # a revised draft stays within their list
+                from apex.services.optimization import load_optimization_config
+
+                loaded = load_optimization_config(spec_path)
+                hidden = _optimization_hidden(access, loaded)
+                if hidden:
+                    return None, [f"plugins not available: {', '.join(hidden)}"]
+                if problems := self._refused(chat_id, access, loaded):
+                    return None, problems
+            return (checked.optimization.max_simulator_runs
+                    if checked.optimization else None), []  # fmt: skip
+        if _is_run_config(spec_path):  # a run's revised configuration (draft_run)
+            checked = service.validate(spec_path)
+            if not checked.valid:
+                return None, checked.errors
+            if access is not None:
+                resolved = service.resolve(spec_path)
+                hidden = access.hidden_plugins(resolved)
+                if hidden:
+                    return None, [f"plugins not available: {', '.join(hidden)}"]
+                if problems := self._refused(chat_id, access, resolved):
+                    return None, problems
+            return (checked.plan.max_simulator_runs if checked.plan else None), []
+        if access is not None and (hidden_case := _hidden_case(service, access, spec_path)):
+            return None, [hidden_case]  # as at launch, before anything reads the cases
+        optimizing = service.checked_optimization_study(spec_path)
+        if optimizing is not None:
+            from apex.services.optimization_study import plan_optimization_study
+
+            planned = plan_optimization_study(service, *optimizing)
+            if planned.errors:
+                return None, planned.errors
+            if access is not None:  # a revised study is checked cell by cell too
+                for cell in planned.cells:
+                    if hidden := _optimization_hidden(access, cell.config):
+                        return None, [f"plugins not available: {', '.join(hidden)}"]
+                    if problems := self._refused(chat_id, access, cell.config):
+                        return None, problems
+            return planned.max_simulator_runs, []
+        validation = service.validate_study(spec_path)
+        if not validation.valid:
+            return None, validation.errors
+        if access is not None:
+            from apex.services.study import load_study
+
+            for cell in _cells(service, load_study(spec_path, service.workspace())):
+                if hidden := access.hidden_plugins(cell.config):
+                    return None, [f"plugins not available: {', '.join(hidden)}"]
+                if problems := self._refused(chat_id, access, cell.config):
+                    return None, problems
+        runs = [p.max_simulator_runs for p in validation.plans]
+        if any(r is None for r in runs):
+            return None, []
+        return sum(r or 0 for r in runs), []
+
     def planning_tools(self, chat_id: str, access: "Access | None") -> list[LocalTool]:
         """Return phase 2's tools: plan and revise drafts, and propose launching them."""
         service, store = self.service, self.store
@@ -896,75 +1010,10 @@ class ChatAssistant:
             return path
 
         def refused(config: BaseModel) -> list[str]:
-            """Return what a web-UI user's draft names that they may not use."""
-            if access is None:
-                return []
-            from apex.services.access import PathRules
-
-            _, folder = self.drafts(chat_id)  # <user>/drafts/<chat>
-            paths = PathRules(access, service.workspace(), folder.parents[1],
-                              service.store.entries())  # fmt: skip
-            return access.refused_names(config, paths)
+            return self._refused(chat_id, access, config)
 
         def cost(spec_path: Path) -> tuple[int | None, list[str]]:
-            if is_optimization_config(spec_path):
-                checked = service.validate_optimization(spec_path)
-                if not checked.valid:
-                    return None, checked.errors
-                if access is not None:  # a revised draft stays within their list
-                    from apex.services.optimization import load_optimization_config
-
-                    loaded = load_optimization_config(spec_path)
-                    hidden = _optimization_hidden(access, loaded)
-                    if hidden:
-                        return None, [f"plugins not available: {', '.join(hidden)}"]
-                    if problems := refused(loaded):
-                        return None, problems
-                return (checked.optimization.max_simulator_runs
-                        if checked.optimization else None), []  # fmt: skip
-            if _is_run_config(spec_path):  # a run's revised configuration (draft_run)
-                checked = service.validate(spec_path)
-                if not checked.valid:
-                    return None, checked.errors
-                if access is not None:
-                    resolved = service.resolve(spec_path)
-                    hidden = access.hidden_plugins(resolved)
-                    if hidden:
-                        return None, [f"plugins not available: {', '.join(hidden)}"]
-                    if problems := refused(resolved):
-                        return None, problems
-                return (checked.plan.max_simulator_runs if checked.plan else None), []
-            if access is not None and (hidden_case := _hidden_case(service, access, spec_path)):
-                return None, [hidden_case]  # as at launch, before anything reads the cases
-            optimizing = service.checked_optimization_study(spec_path)
-            if optimizing is not None:
-                from apex.services.optimization_study import plan_optimization_study
-
-                planned = plan_optimization_study(service, *optimizing)
-                if planned.errors:
-                    return None, planned.errors
-                if access is not None:  # a revised study is checked cell by cell too
-                    for cell in planned.cells:
-                        if hidden := _optimization_hidden(access, cell.config):
-                            return None, [f"plugins not available: {', '.join(hidden)}"]
-                        if problems := refused(cell.config):
-                            return None, problems
-                return planned.max_simulator_runs, []
-            validation = service.validate_study(spec_path)
-            if not validation.valid:
-                return None, validation.errors
-            if access is not None:
-                from apex.services.study import load_study
-
-                for cell in _cells(service, load_study(spec_path, service.workspace())):
-                    if hidden := access.hidden_plugins(cell.config):
-                        return None, [f"plugins not available: {', '.join(hidden)}"]
-                    if problems := refused(cell.config):
-                        return None, problems
-            runs = [p.max_simulator_runs for p in validation.plans]
-            if any(r is None for r in runs):
-                return None, []
-            return sum(r or 0 for r in runs), []
+            return self._draft_cost(chat_id, access, spec_path)
 
         def canonical(draft: str) -> str:
             """Return a draft of this chat as the chat names it (#288 review).
@@ -1162,6 +1211,29 @@ class ChatAssistant:
             comparison = _comparison(cells, _history_matching(study_plan),
                                      spec.study.budget.max_simulator_runs,
                                      _replicate_cost(service, spec, cells))  # fmt: skip
+            arms = max(len(proposal.methods), 1) * len(proposal.variants)
+            if compares_nothing(arms, comparison, cells) and not args.replicates_only:
+                # #308: a study whose arms do not differ compares nothing; the model proposed
+                # one (the case alone, 500 runs of replicates) when both sides the user named
+                # were the case's configuration. After the planner's checks, so their more
+                # specific refusals come first; the rules' own reason (the case already
+                # localized, or one variant all the budget holds) is passed on.
+                why = (f" The planner's rules gave this design: {proposal.hypothesis}."
+                       if not (args.variants or args.methods) else "")  # fmt: skip
+                raise ValueError(
+                    ("this study has one arm" if arms == 1 else "this study's arms do not differ")
+                    + ", so nothing is compared."
+                    + why
+                    + " If the request is "
+                    "to compare the case's own algorithm, plan it against its variants (the "
+                    "case's localization or strategy against none or another) within the "
+                    "budget. If the two sides the user named are the same configuration, "
+                    "say so and ask which difference they meant (e.g. a one-step ES against "
+                    "ES-MDA, or the approx strategy against another); do not propose this "
+                    "study. A single run of one configuration is draft_run's; only if the "
+                    "user asked to repeat one configuration over seeds, plan it with "
+                    "replicates_only"
+                )
             if access is not None:
                 for config in [c.config for c in cells]:
                     hidden = access.hidden_plugins(config)
@@ -2284,15 +2356,68 @@ class ChatAssistant:
             elif event.kind in ("proposal", "proposal_reused"):  # #296: on an open card
                 shown[draft] = event.n
         space = self.service.workspace()
+        carded = set()  # drafts with an open card (#309 review: they have a launch card)
+        for card in self.store.proposals(chat_id):
+            if card.state == "pending":
+                try:
+                    carded.add(space.file(card.draft).resolve())
+                except (ApexError, KeyError, ValueError, OSError):
+                    continue
         found = []
         for draft, n in changed.items():
             if shown.get(draft, -1) >= n:
                 continue
             try:
-                if space.file(draft).exists():
+                path = space.file(draft)
+                if path.exists() and path.resolve() not in carded:
                     found.append(draft)
             except (ApexError, KeyError, ValueError, OSError):
                 continue
+        return found
+
+    def _earlier_open_cards(
+        self, chat_id: str, first: int, turn: "_Turn", access: "Access | None"
+    ) -> list[_OpenCard]:
+        """Return the cards still pending from earlier turns (#309).
+
+        Only in a turn that proposed a card (or pointed to one again) or wrote or revised a
+        draft: an unrelated question gets no reminder. Cards this turn proposed or pointed
+        to again (``proposal_reused``) are the answer's own; a stopped turn names none. Each
+        card's runs are counted from its draft as it is now, as its launch would read it.
+        """
+        with self._lock:
+            if turn.stop.is_set() or not self._current(chat_id, turn.number):
+                return []
+        events = self.store.events(chat_id, first)
+        if not any(e.kind in _CARD_OR_DRAFT_EVENTS for e in events):
+            return []
+        own = {e.data.get("n") for e in events if e.kind in ("proposal", "proposal_reused")}
+        space = self.service.workspace()
+        found = []
+        for card in self.store.proposals(chat_id):
+            if card.state != "pending" or card.n in own:
+                continue
+            try:
+                path = space.file(card.draft)
+                if not path.exists():
+                    found.append(_OpenCard(card.draft, None, None, gone=True))
+                    continue
+            except (ApexError, KeyError, ValueError, OSError):
+                found.append(_OpenCard(card.draft, None, None, gone=True))
+                continue
+            study = None
+            try:
+                with path.open("rb") as handle:
+                    section = tomllib.load(handle).get("study")
+                if isinstance(section, dict) and isinstance(section.get("name"), str):
+                    study = section["name"]
+            except (OSError, tomllib.TOMLDecodeError):
+                pass  # named by its draft's file name alone
+            try:
+                runs, errors = self._draft_cost(chat_id, access, path)
+            except (ApexError, KeyError, ValueError, OSError, tomllib.TOMLDecodeError):
+                runs, errors = None, ["not costed"]
+            found.append(_OpenCard(card.draft, study, None if errors else runs))
         return found
 
     def _check(self, chat_id: str, text: str) -> None:
@@ -2445,6 +2570,7 @@ class ChatAssistant:
         note = _unproposed_note(unproposed)
         if unproposed:
             data["unproposed"] = unproposed
+        open_cards = self._earlier_open_cards(chat_id, first, turn, access)
         if outcome.fell_back:
             data["reason"] = outcome.reason
             if outcome.unavailable:
@@ -2460,13 +2586,25 @@ class ChatAssistant:
             # was done for the request so far (G6d, 2026-10-05: not a list of commands).
             drafts = [str(e.data.get("draft")) for e in store.events(chat_id)
                       if e.kind == "draft" and e.data.get("draft")]  # fmt: skip
+            # No text of the model's: every earlier open card is named (#309 review; the
+            # fallback's own wording lists drafts and quotes the request, not the cards).
+            still = self._still_open("", open_cards, data)
             return _no_answer(outcome.reason or "no valid answer", text, outcome.tool_calls,
-                              drafts, timed_out=outcome.timed_out) + note, data  # fmt: skip
+                              drafts, timed_out=outcome.timed_out) + note + still, data  # fmt: skip
         answer, corrected = corrected_file_names(outcome.decision.answer, names)
         if corrected:
             # Recorded with the turn: the answer shown is not the model's own text.
             data["corrected_file_names"] = [{"answer": a, "tool": t} for a, t in corrected]
-        return answer + note, data
+        # Mentions are looked for in the model's own text, never in the notes (#309 review).
+        return answer + note + self._still_open(answer, open_cards, data), data
+
+    @staticmethod
+    def _still_open(answer: str, cards: list[_OpenCard], data: dict[str, Any]) -> str:
+        """Return the closing line for earlier open cards, and record them in ``data``."""
+        line = _still_open_note(answer, cards)
+        if line:
+            data["still_open"] = [c.draft for c in cards if not _mentions_card(answer, c)]
+        return line
 
 
 #: An answer's file name that differs from a tool result's by at most this many characters
@@ -2561,6 +2699,48 @@ def _unproposed_note(drafts: list[str]) -> str:
     if not drafts:
         return ""
     return "\n\n" + UNPROPOSED.format(drafts=", ".join(f"`{d.rsplit('/', 1)[-1]}`" for d in drafts))
+
+
+def _mentions_card(text: str, card: _OpenCard) -> bool:
+    """Whether the model's ``text`` names ``card`` (#309).
+
+    By its draft's file name (with or without ``.toml``), or by its study name when that
+    cannot be an ordinary word: it has an underscore, or the text quotes it in backticks. A
+    run count is no mention: a new card may cost the same.
+    """
+    base = card.draft.rsplit("/", 1)[-1]
+    names = {base, base.rsplit(".", 1)[0]}
+    if card.study and "_" in card.study:
+        names.add(card.study)
+    if card.study and f"`{card.study}`" in text:
+        return True
+    return any(re.search(rf"(?<![\w.-]){re.escape(n)}(?![\w-])", text) for n in names)
+
+
+def _still_open_note(answer: str, cards: Sequence[_OpenCard]) -> str:
+    """Return the line naming earlier open cards the answer does not mention (#309).
+
+    Empty when the model's text mentions every one (``_mentions_card``).
+    """
+    unnamed = [c for c in cards if not _mentions_card(answer, c)]
+    if not unnamed:
+        return ""
+    shown = []
+    for card in unnamed:
+        name = f"`{card.draft.rsplit('/', 1)[-1]}`"
+        if card.gone:
+            shown.append(f"{name} (its draft was deleted, so the card cannot launch; discard it)")
+            continue
+        runs = (f"{card.runs:,} simulator runs" if card.runs is not None
+                else "it launches the draft as it is now")  # fmt: skip
+        shown.append(f"the study {card.study} ({name}, {runs})" if card.study
+                     else f"{name} ({runs})")  # fmt: skip
+    one = len(unnamed) == 1
+    return "\n\n" + STILL_OPEN.format(
+        cards="; ".join(shown),
+        pronoun="it" if one else "them",
+        where="its card" if one else "their cards",
+    )
 
 
 def _case_kind(run_dir: Path) -> dict[str, Any]:
@@ -3615,6 +3795,20 @@ def _fit_revision(
         )
     why += ". State this, offer what fits; the user decides"
     return kept, why
+
+
+def compares_nothing(arms: int, comparison: Mapping[str, Any], cells: Sequence[Any]) -> bool:
+    """Return whether a study's arms compare nothing (#308).
+
+    One arm, or arms whose configurations differ in no setting and that all run on one
+    engine: an ERT engine cell runs the case's own configuration, so APEX's
+    method against ERT's differs only by ``cell.engine``, which ``differs`` does not show.
+    """
+    if arms == 1:
+        return True
+    if len({getattr(cell, "engine", None) for cell in cells}) > 1:
+        return False
+    return not any(comparison.get("differs", {}).values())
 
 
 def _comparison(

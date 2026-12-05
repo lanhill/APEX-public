@@ -147,6 +147,16 @@ def validate_history_match(
     return Validation(valid=True, plan=planned)
 
 
+#: ``[observations] noise_free``: what noise-free data with error variances change.
+NOISE_FREE_WARNING = (
+    "the observations are noise-free ([observations] noise_free = true): their variances "
+    "describe no error the data carry, so the normalized data mismatch at the truth is "
+    "about 0 instead of about 1, and cross-validation and the monitor's overfitting rule "
+    "assume noise the data lack; apex.services.synthetic.add_observation_noise adds one "
+    "seeded draw of the data errors"
+)
+
+
 def plan(config: HistoryMatchConfig, run: "composition.Run", store: RunStore | None) -> RunPlan:
     """Return the cost of a built run (see :class:`~apex.domain.services.RunPlan`)."""
     warnings: list[str] = []
@@ -163,6 +173,8 @@ def plan(config: HistoryMatchConfig, run: "composition.Run", store: RunStore | N
     # and no other wrapper holds an RLMMACUpdate; a new one should be checked here too.
     if getattr(getattr(run.method, "strategy", None), "scale_data_anomalies", True) is False:
         warnings.append(UNSCALED_DATA_ANOMALIES_WARNING)
+    if config.observations.noise_free:
+        warnings.append(NOISE_FREE_WARNING)
     workflow = run.workflow
     data = {"history_matching": workflow.observations.n_data}
     data.update({role: o.n_data for role, o in workflow.held_out_observations.items()})

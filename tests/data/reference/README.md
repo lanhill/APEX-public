@@ -11,6 +11,8 @@ Regression and parity tests compare against the files in this directory. Never e
 
 The model error characterization cases in `pet/`, `mec_lstm_forward` and `mec_brugge_features`, come from PET-fork's `Examples/.../Brugge/ml_model_error.py`. That file is not in the exported pet-source, and the published runs used the checkout's working copy, which has uncommitted changes. So `generate.py` imports it from `$PET_FORK_CHECKOUT` (default `../PET-fork`), stubs `torchviz`, runs in `.venv-pet-fork` (torch 2.14 CPU), and records the file's SHA-256 as `in_module_sha256`. `mec_brugge_features` also reads that checkout's Eclipse run `model_error/BRUGGE_REF_FAULTS` and schedule `include/Hist`. Regenerate with `env -u PYTHONPATH -u DISPLAY .venv-pet-fork/bin/python tools/pet_reference/generate.py mec_lstm_forward mec_brugge_features`.
 
+`mec_gru_forward` (pg_lstm's `cell = "gru"`, the MEC revision's GRU baseline) is torch's own `nn.GRU` forward of one well's network with per-report-time linear heads, the sigmoid and the scale: `tools/model_error_reference/generate_gru.py`, torch 2.14.1+cpu, seed 2026, run in a torch environment outside APEX's (`env -u PYTHONPATH <torch env>/bin/python tools/model_error_reference/generate_gru.py`).
+
 For any other reference file, add a row stating the tool, its version or commit, and the seed used.
 
 ## Reference environments

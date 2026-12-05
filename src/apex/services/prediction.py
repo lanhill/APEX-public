@@ -38,12 +38,16 @@ from apex.core.simulation import (
     extrapolates,
 )
 from apex.domain.config import HistoryMatchConfig, PluginSection
-from apex.domain.observations import ObservationSet
+from apex.domain.observations import DataKey, ObservationSet
 from apex.domain.prediction import PredictionConfig, PredictionControlsSection, PredictionResult
 from apex.domain.state import StateLayout, StateVariable
 from apex.services import composition
 from apex.simulation.deck import DECK_SIMULATORS, case_folder, restart_schedule
-from apex.simulation.model_error import RESIDUAL_PREFIX, ModelErrorSimulator
+from apex.simulation.model_error import (
+    RESIDUAL_PREFIX,
+    ModelErrorSimulator,
+    without_model_error,
+)
 from apex.storage import provenance
 from apex.storage.forecast_state import write_forecast_state
 from apex.storage.inputs import read_observation_section
@@ -256,12 +260,19 @@ def _stored(
     iteration: int,
     keys_rows: tuple[ObservationSet, dict[str, Any]],
     coarse: frozenset[int] = frozenset(),
+    physics_only: bool = False,
 ) -> StoredForecast:
     """Return the run's forecast of an iterate at its scalar data (all roles).
 
     Members in ``coarse`` (a multilevel run's coarse levels) are left out: the
     run forecast them with a coarse model, the prediction runs every member on the fine
-    one, so their history cannot be reproduced.
+    one, so their history cannot be reproduced. With ``physics_only`` the forecasts are
+    g alone: the stored ``g + r`` less the stored residuals ``r``.
+
+    Raises
+    ------
+    ConfigError
+        With ``physics_only``, if the iterate holds no residuals.
     """
     observations, role_rows = keys_rows
     iterate = results.iterate(iteration)
@@ -272,6 +283,8 @@ def _stored(
     if full is not None:
         iterate = full
     predicted = composition.all_roles(iterate, role_rows, observations.n_data)
+    if physics_only:
+        predicted = predicted - _residuals(iterate, observations, iteration)
     scalar = [i for i, key in enumerate(observations.keys) if key.index is None]
     variances = np.ascontiguousarray(np.asarray(observations.variances, dtype=np.float64))
     keep = np.array(
@@ -294,6 +307,39 @@ def _stored(
         # The observation errors, for a surrogate prediction's gate.
         variances[scalar],
     )
+
+
+def _residuals(iterate: Any, observations: ObservationSet, iteration: int) -> np.ndarray:  # noqa: ANN401 (an Iterate)
+    """Return the stored residuals ``r`` at the observations' keys, ``(n_data, n_members)``.
+
+    A key no network corrects has 0 (its forecast was g).
+
+    Raises
+    ------
+    ConfigError
+        If the iterate holds no residuals.
+    """
+    if iterate.auxiliary_predicted is None or not iterate.auxiliary_keys:
+        raise ConfigError(
+            f"iterate {iteration} holds no model-error residuals (auxiliary_predicted; a "
+            "surrogate run keeps them only for its simulator's full_<k> forecasts), so a "
+            "physics_only history check cannot take them off the stored forecasts; set "
+            "check_history = false to forecast it without the check"
+        )
+    rows = {key: i for i, key in enumerate(iterate.auxiliary_keys)}
+    residual = np.zeros((observations.n_data, iterate.auxiliary_predicted.shape[1]))
+    matched = 0
+    for i, key in enumerate(observations.keys):
+        row = rows.get(str(DataKey(key.time, RESIDUAL_PREFIX + key.datatype, key.index)))
+        if row is not None:
+            residual[i] = iterate.auxiliary_predicted[row]
+            matched += 1
+    if not matched:
+        raise ConfigError(
+            f"iterate {iteration}'s model-error residuals match none of the run's data keys, "
+            "so the physics_only history check cannot take them off"
+        )
+    return residual
 
 
 def _ensembles(
@@ -329,7 +375,14 @@ def _ensembles(
                 name,
                 results.layout.stack(dict(iterate.state)),
                 iterate.member_ids,
-                _stored(results, iteration, keys_rows, coarse),
+                _stored(
+                    results,
+                    iteration,
+                    keys_rows,
+                    coarse,
+                    # Only the history check reads the stored forecasts' g.
+                    physics_only=config.prediction.physics_only and config.prediction.check_history,
+                ),
             )
         )
     return ensembles, truth
@@ -583,6 +636,10 @@ def _predict(
                 # The run's forecasts were g + r, and so are the
                 # prediction's (a model-error run has no parameterizations: refused).
                 simulator = ModelErrorSimulator(simulator, model_error)
+            elif section.physics_only and run_config.model_error is not None:
+                # G alone, the model's parameters kept from the deck.
+                name = composition.model_error_state_variable(run_config.model_error)
+                simulator = without_model_error(simulator, name)
             executor = executors.create(execution.name, **execution.options)
             composition.check_executor(executor, simulator)
             composition.refuse_remote_state_inputs(executor, model_error)
@@ -672,6 +729,11 @@ def _predict(
                 | forecast
             }
         )
+        | (
+            {"physics_only": {"model_error": run_config.model_error.name}}
+            if section.physics_only and run_config.model_error is not None
+            else {}
+        )
         # The scenario every member was given, after its parameterizations (release
         # tester H35: it was only in config.json).
         | ({"controls": {k: v.tolist() for k, v in controls.items()}} if controls else {})
@@ -732,7 +794,19 @@ def _forecasting_model_error(
     """
     section = run.model_error
     if section is None:
+        if config.prediction.physics_only:
+            raise ConfigError(
+                "[prediction] physics_only forecasts a model-error run's members without the "
+                f"residual, but {config.prediction.run_dir} ran without [model_error]"
+            )
         return None
+    if config.prediction.physics_only:
+        if config.surrogate is not None:
+            raise ConfigError(
+                "[prediction] physics_only with [surrogate] is not supported: forecast g with "
+                "the simulator, or drop physics_only"
+            )
+        return None  # g alone: the run's model is not built
     # The class says whether it forecasts: a model that does not is refused before it is
     # built (and its files read), with the reason (the review).
     try:
@@ -889,7 +963,8 @@ def _refuse_for_model(
         options`` (they would change nothing).
     """
     section = config.prediction
-    if model is not None:
+    if model is not None or (section.physics_only and run.model_error is not None):
+        # The truth's data came from another model, physics-only or not.
         _refuse_model_error_requests(config)
     if model is not None and extrapolates(model):
         if "truth" in section.ensembles:

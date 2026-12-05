@@ -31,6 +31,7 @@ items:
   - cli:apex submit
   - cli:apex summary
   - config:history_match:prior
+  - config:optimization:optimization
   - config:optimization_study:study
   - config:prediction:prediction
   - config:service:service
@@ -40,10 +41,16 @@ items:
   - plugin:metrics:model_change
   - plugin:metrics:normalized_data_mismatch
   - plugin:optimizers:enopt
+  - plugin:priors:file
+  - plugin:priors:gaussian
+  - plugin:priors:gaussian_field
+  - plugin:priors:geostatspy_sgsim
   - plugin:response_objectives:npv
   - plugin:simulators:eclipse
   - plugin:simulators:ert
   - plugin:simulators:opm_flow
+  - plugin:surrogate_designs:file
+  - plugin:surrogate_designs:prior
   - plugin:surrogate_designs:run
 ---
 
@@ -55,14 +62,14 @@ By the end of this lesson you will know what each `apex agent` command does and 
 
 The agent commands are `apex agent ask`, `apex agent monitor`, `apex agent diagnose`, `apex agent plot`, `apex agent report`, `apex agent plan`, `apex agent draft-optimization`, `apex agent geomodel`, `apex agent providers`, and the converters `apex agent convert create`, `apex agent convert from`, `apex agent convert from-pet`, `apex agent convert import`, `apex agent convert observe`, `apex agent convert skills`, `apex agent convert to` and `apex agent convert to-pet`.
 
-The lesson also shows these configuration sections: `study:study` (the `[study]` section of a study), `optimization_study:study` (`[study]` with `kind = "optimization"`), `prediction:prediction` (`[prediction]`), `history_match:prior` (`[prior]`) and `service:service` (`[service]`).
+The lesson also shows these configuration sections: `[study]` (and `[study]` with `kind = "optimization"`), `[prediction]`, `[prior]`, `[optimization]` and `[service]`.
 
 ## Prerequisites
 
 - A working `apex` installation. Type every command from the APEX folder as `uv run apex ...`.
 - A services root. By default this is `$APEX_HOME`, otherwise `~/.apex/service`. `service.toml` lives there. Most agent commands accept `--root` to point somewhere else (see the note under Step 2).
 - For the commands that consult a model: a provider and a model. Unless you pass `--provider` and `--model`, APEX uses the `provider` and `model` options in the `[agents.llm]` section of your configuration.
-- For the commands that look at a run: a run directory, a run id or a job id. You get a run by starting one with `uv run apex run CONFIG`, or in the background with `uv run apex submit CONFIG`.
+- For the commands that look at a run: a **target**, which is a run directory, a run id or a job id. The path of the run's directory (the one you would give to `apex resume`) always works. You get a run by starting one with `uv run apex run CONFIG`, or in the background with `uv run apex submit CONFIG`. If you have lost track of a run, ask the agent: `uv run apex agent ask "Which runs have finished?"`.
 
 ## Step 1: See which providers exist
 
@@ -109,24 +116,24 @@ The `question` argument is required. The agent may use APEX's tools to answer. T
 uv run apex agent monitor RUN_ID --no-llm
 ```
 
-`apex agent monitor` checks the health of a run, an optimization or a surrogate build. It applies rules and adds a model's judgement (with `--no-llm`, only the rules). The `target` is a run directory, a run id or a job id; the path of the run's directory (the one you would give to `apex resume`) always works.
+`apex agent monitor` checks the health of a run, an optimization or a surrogate build. It applies rules and adds a model's judgement (with `--no-llm`, only the rules). Give it a target (see the Prerequisites). It prints its assessment in the terminal: whether the job looks healthy and, for a running iterative run, whether stopping is recommended.
 
-Read the result as an assessment of whether the job looks healthy. For a running iterative run, it also says whether stopping is recommended.
+An *iterative run* is a job that goes on in steps and is scored as it goes: a history-matching run (one analysis step after another) or an optimization (one iteration after another). A finished job has nothing left to stop.
 
 What to do next:
 
 - If the job looks healthy, let it finish.
 - If it does not, run `apex agent diagnose` (Step 5) to learn what to change.
-- If it recommends a stop, stop the run (see below). Change the configuration if needed, then continue with `apex resume` or start again with `apex run`.
+- If it recommends a stop, stop the run with `--act` or with `apex stop`, both described below. Change the configuration if needed, then continue with `apex resume` or start again with `apex run`.
 
 Options:
 
 - `--watch` checks again whenever a new forecast is scored, until the job ends. `--interval` sets the seconds between looks (default 60) and only matters together with `--watch`. `--no-watch` turns watching off (the default).
-- `--act` offers to stop the job when the check recommends a stop. This applies to running iterative runs only, and you are asked to confirm first. `--no-act` turns it off (the default).
+- `--act` makes the monitor offer to stop the job when it recommends a stop. It applies to running iterative runs only, and you are asked to confirm first. `--no-act` turns it off (the default).
 - `--no-llm` gives a rules-only check.
 - `--json` prints the result as JSON, which is handy for scripts.
 
-You can also stop a run yourself with `apex stop RUN_DIR`. It stops at the next checkpoint, and `apex resume RUN_DIR` continues it later:
+You can also stop a run yourself, at any time, with `apex stop RUN_DIR`. It stops at the next checkpoint, and `apex resume RUN_DIR` continues it later:
 
 ```bash
 uv run apex stop RUN_DIR
@@ -141,7 +148,7 @@ uv run apex resume RUN_DIR
 uv run apex agent diagnose RUN_ID --no-llm
 ```
 
-`apex agent diagnose` explains what went wrong in a run and what to change. It is advisory: it changes nothing. It takes the same `target` as `monitor`, and supports `--no-llm`, `--json` and the model options.
+`apex agent diagnose` explains what went wrong in a run and what to change. It is advisory: it changes nothing. It takes the same target as `monitor`, and supports `--no-llm`, `--json` and the model options.
 
 To act on the advice, edit the run's configuration as suggested and start the run again with `apex run CONFIG`. Treat the advice as a suggestion to check, not a final verdict.
 
@@ -159,7 +166,7 @@ uv run apex agent plot RUN_ID --preset brugge_classic
 
 Figures go to `RUN/report/plots` unless you set `--output`. `--no-llm` gives a rules-only run.
 
-The `brugge_classic` preset is the classic figure set of an ensemble history-matching study. Its options are `histogram_variable` (the state variable of the `nn_hist/` figures; default `nn_params`), `normalized` (also draw `normalized_data_mismatch`; default false) and `model_change` (also draw `model_change`; default false). The `model_change` figure comes from the `model_change` metric, which scores the change of each member's parameters since the ensemble it was updated from. The `normalized_data_mismatch` metric is `mean(((d_obs - y_j) / sigma)^2)` against the observed values.
+The `brugge_classic` preset is the classic figure set of an ensemble history-matching study, in its folders. Its options are `histogram_variable` (the state variable of the `nn_hist/` figures; default `nn_params`), `normalized` (also draw `normalized_data_mismatch`; default false) and `model_change` (also draw `model_change`; default false). The `model_change` figure comes from the `model_change` metric, which scores the change of each member's parameters since the ensemble it was updated from. The `normalized_data_mismatch` metric is `mean(((d_obs - y_j) / sigma)^2)` against the observed values.
 
 Two related commands print results without a model. `apex report RUN_DIR` prints the data mismatch history and performance metrics of a run or a prediction. With `--plots` it also writes the figures (PNG and PDF) to `--output` (default `RUN_DIR/report`); `--no-plots` turns that off (the default), and `--font-size` sets the font in points (default 12.0). `apex summary PATHS...` summarises every metric at every step of one or more runs (or folders holding runs); `--output` writes the Markdown (and a CSV next to it) instead of printing, and `--title` sets the title (default `Results summary`).
 
@@ -176,15 +183,11 @@ uv run apex agent report RUN_ID --out report.md --no-llm
 
 `apex agent report` writes a narrative report, in Markdown, of a run, an optimization, a surrogate build or a study.
 
-- Give a `target` (a run, optimization or surrogate build directory, a run id or a job id) to report on one of those, or `--study` to report on a study instead. Both are optional on the command line, but you need one of them.
+- Give exactly one of: a `target` (a run, optimization or surrogate build directory, a run id or a job id), or `--study` to report on a study instead. Both are optional on the command line, but you need one of them.
 - `--out` says where to write the Markdown.
 - `--no-llm` gives a rules-only report.
 
-To report on a study, write the study first (Step 8) and then point `--study` at it:
-
-```bash
-uv run apex agent report --study study.toml --out study_report.md --no-llm
-```
+The report on a study is shown at the end of Step 8, once a study file exists.
 
 ## Step 8: Plan and run studies
 
@@ -192,7 +195,7 @@ uv run apex agent report --study study.toml --out study_report.md --no-llm
 uv run apex agent plan case.toml --goal "Find out which parameters the history constrains" --no-llm
 ```
 
-`apex agent plan` proposes a study for a case and a goal. It submits the study only if you confirm.
+`apex agent plan` proposes a study for a case and a goal. It writes the proposed study as a study file (TOML) and submits it only if you confirm.
 
 - `config` (required) is the case: a history-matching or optimization configuration.
 - `--goal` (required) states what the experiment should find out.
@@ -201,6 +204,10 @@ uv run apex agent plan case.toml --goal "Find out which parameters the history c
 - `--submit` submits the study after you confirm, through APEX's tools. `--no-submit` turns it off (the default).
 - `--approval-token` submits with a token that `apex approve` approved after an earlier `--submit` was left pending. It implies `--submit`.
 - `--no-llm` and `--json` are also available.
+
+**After a plan without `--submit`:** open the study file it wrote (beside the case unless you set `--out`) and review it. When you are happy, run it with `apex study run` (below), or run `apex agent plan` again with `--submit`.
+
+**Which route to take.** `apex agent plan --submit` plans and submits in one go, asking you to confirm. `apex study run STUDY` submits a study file that already exists, whether `plan` wrote it or you wrote it by hand. Use the first to go from a goal to a submitted study; use the second when you have reviewed or edited the file.
 
 ### The approval sequence
 
@@ -222,7 +229,7 @@ uv run apex agent plan case.toml --goal "Find out which parameters the history c
 
 - `--kind`: `run`, `prediction`, `optimization` or `surrogate` (default: by the file).
 - `--max-steps`: stop after this many steps (iterations of an optimization, member runs of a surrogate build).
-- `--code`: `live`, `frozen` (the last commit; for a resume, the run's own) or a commit. Default: `cli_code` in `[jobs]`, which is `frozen`.
+- `--code`: which APEX code the job runs. `live` uses the code as it is in your working copy right now, including uncommitted edits. `frozen` uses the last commit, so editing files while the job is queued does not change it (for a resume, the run's own code). A commit pins that exact commit. The default is `cli_code` in the `[jobs]` section of `service.toml`, which is `frozen`. Choose `live` only when you are testing a change you have not committed.
 - `--priority`: `high`, `normal` or `low`. Default `normal`.
 - `--yes`: approve a large job without asking.
 - `--approval-token`: a token approved with `apex approve`.
@@ -238,7 +245,7 @@ uv run apex submit case.toml --priority low --wait
 
 A surrogate build can use the `run` surrogate design, which takes the forecasts a history-matching run already holds (its `run_dir`), so no simulator runs.
 
-`apex study run STUDY` validates and submits a study file; its runs go on in the background. It accepts `--yes`, `--wait` / `--no-wait`, `--max-concurrent-jobs` (default: `service.toml`, else 2), `--priority` (default `normal`), `--approval-token`, `--code` and `--root`.
+`apex study run STUDY` validates and submits a study file; its runs go on in the background. It accepts `--yes`, `--wait` / `--no-wait`, `--max-concurrent-jobs` (default: `service.toml`, else 2), `--priority` (default `normal`), `--approval-token`, `--code` (as for `apex submit`) and `--root`.
 
 ```bash
 uv run apex study run study.toml --wait
@@ -283,6 +290,12 @@ name = "base"
 [[study.variants]]
 name = "short"
 patch = { method = { max_iterations = 5 } }
+```
+
+With a study file in hand, you can report on it:
+
+```bash
+uv run apex agent report --study study.toml --out study_report.md --no-llm
 ```
 
 An optimization study is the same `[study]` section with `kind = "optimization"`. Its cases are optimization configurations, its `metrics` are such as `objective:final`, `objective:best`, `evaluations:all` and `iterations:all`, and its `methods` are complete `[optimizer]` sections.
@@ -332,7 +345,7 @@ times = "report"
 uv run apex predict prediction.toml
 ```
 
-By default the forecast is written in `<run_dir>/predictions/<name>`. `check_history` (default true) makes the command fail unless the forecast reproduces the run's stored forecasts over the history period. `percentile_convention` is `percentile` (p10 is the 10th percentile) or `exceedance` (SPE-PRMS labels).
+By default the forecast is written in `<run_dir>/predictions/<name>`; `output_dir` changes that. `check_history` (default true) makes the command fail unless the forecast reproduces the run's stored forecasts over the history period. `percentile_convention` is `percentile` (p10 is the 10th percentile) or `exceedance` (SPE-PRMS labels). `times` is `report` (every report time) or a list of ISO dates. Other options are `scores` (forecast scores against the truth, in synthetic cases with `truth`), `seed`, `truth_is_simulator` and `physics_only` (both for runs with a model-error model).
 
 ## Step 9: Convert cases with `apex agent convert`
 
@@ -352,7 +365,7 @@ uv run apex agent convert skills
 - `apex agent convert create --out OUTPUT` creates a synthetic case: deck, truth, prior and observations from one truth run. `--request` describes the case in words (default: a five-spot), `--name` names it, `--skill` sets the simulator's skill (default `opm_flow`), and `--observe` / `--no-observe` runs the truth once now to make the observations (default on). `--yes` runs the truth without asking.
 - `apex agent convert observe CASE` runs a created case's truth once and writes its observations, for a case `convert create` wrote with `--no-observe`. `--yes` runs it without asking.
 
-Both `--option NAME=VALUE` (repeatable) on `to`, `from` and `import` set a converter skill's own options; `apex agent convert skills` lists each skill's. `create` and `import` also take `--no-llm` and the model options. If you have no deck of your own, `apex agent convert create` is the way to get one to practise on.
+`--option NAME=VALUE` (repeatable) on `to`, `from` and `import` sets a converter skill's own options; `apex agent convert skills` lists each skill's. `create` and `import` also take `--no-llm` and the model options. If you have no deck of your own, `apex agent convert create` is the way to get one to practise on.
 
 ```bash
 uv run apex agent convert create --out synthetic_case --no-llm --yes
@@ -391,7 +404,7 @@ uv run apex agent geomodel config.toml --request "Smooth permeability with a lon
 - `--data` is hard data to estimate from and condition to: a CSV of `i,j,k,property,value` (1-based cells; values in the deck's units; for the property `facies`, codes).
 - `--no-llm` gives rules only, and the model options apply.
 
-The result is a `[prior]` section: a `generator` that applies to every state variable unless `[prior.variables.<name>]` overrides it. Generators are `gaussian` (independent normals), `file` (a stored `.npz`), `gaussian_field` (variogram and Cholesky, PET's sampler) and `geostatspy_sgsim`. `ensemble_size` (at least 2) is optional when every variable is read from a file. Realisations are clipped to the state bounds.
+The result is a `[prior]` section: a `generator` that applies to every state variable unless `[prior.variables.<name>]` overrides it. Generators are `gaussian` (independent normals), `file` (a stored `.npz`), `gaussian_field` (variogram and Cholesky, PET's sampler) and `geostatspy_sgsim`. `ensemble_size` (at least 2) is optional when every variable is read from a file. Realisations are clipped to the state bounds. A `gaussian_field` needs its `grid` (`[nx, ny, nz]`, whose product equals the variable's size):
 
 ```toml
 [prior]
@@ -400,6 +413,11 @@ generator = "gaussian"
 
 [prior.variables.permx]
 name = "gaussian_field"
+
+[prior.variables.permx.options]
+grid = [10, 10, 3]
+variogram = "spherical"
+major_range = 8.0
 ```
 
 ## Step 11: Draft an optimization with `apex agent draft-optimization`
@@ -418,26 +436,34 @@ name = "gaussian_field"
 - `--wwi`: cost per unit of injected water.
 - `--disc`: yearly discount rate, as a fraction (0.08 is 8 %).
 - `--wgp`: gas price. By default gas is not priced.
-- `--obj-scaling`: divides the NPV (net present value). The default, -1e6, expresses the NPV in millions and makes the optimizer maximise it.
+- `--obj-scaling`: divides the NPV (net present value). The optimizer minimises its objective, so a negative scaling turns the NPV into something to maximise. The default, -1e6, expresses the NPV in millions and maximises it.
 
 **Controls and model.**
 
 - `--producer-control`: put producers on `bhp` or `oil_rate`. Default: `bhp`.
-- `--producer-bhp`: the producers' pressure bounds as `LOW,HIGH`, used with bhp control, in your deck's pressure unit. Check that unit in your deck before choosing bounds.
+- `--producer-bhp`: the producers' pressure bounds as `LOW,HIGH`, used with bhp control. Give them in the pressure unit of your deck's unit system, and read the deck's well pressures to choose sensible limits.
 - `--control-periods`: the number of periods the forecast is split into. Default: 4.
-- `--run`: the history-matching run whose posterior is the model (id, name or path). The posterior holds the model realisations that agree with the history after matching. Without it, the case's latest finished run is used; with none, the draft is refused.
+- `--run`: the history-matching run whose posterior is the model (id, name or path). The posterior holds the model realisations that agree with the history after matching.
 - `--members`: how many posterior members are used. Default: 10.
-- `--optimizer`: the optimizer plugin. Default: `enopt`, which steps along an ensemble estimate of the gradient.
+- `--optimizer`: the optimizer plugin. Default: `enopt`, ensemble optimization, which steps along an ensemble estimate of the gradient.
 
 **Output.** `--name` names the draft (default `<run>_npv`), `--out` sets the folder (default: beside the case), and `--json` prints the result as JSON.
 
-Open the draft in its folder and review the economics and bounds. Then pass the draft's optimization configuration (the `.toml` it wrote there) to `apex optimize`:
+List the folder to find the optimization configuration (a `.toml`) the draft wrote, review the economics and bounds in it, then pass it to `apex optimize`:
 
 ```bash
 uv run apex optimize OPTIMIZATION_CONFIG --max-iterations 5
 ```
 
-`apex optimize` minimises an objective with one of PET's optimizers (EnOpt, GenOpt, SmcOpt and others). `--max-iterations` stops after that many accepted iterations; `--resume DIR` continues an optimization run in a directory; `--progress` / `--no-progress` controls progress output (default on).
+`apex optimize` minimises an objective with one of PET's optimizers (EnOpt, GenOpt, SmcOpt and others). `--max-iterations` stops after that many accepted iterations; `--resume DIR` continues an optimization run in a directory; `--progress` / `--no-progress` controls progress output (default on). The run directory is the `output_dir` of the configuration's `[optimization]` section; by default it is `runs/<name>` next to the configuration, so that is the `DIR` for `--resume`:
+
+```toml
+[optimization]
+name = "hm_run_npv"
+seed = 1
+output_dir = "runs/hm_run_npv"
+final_ensemble = false
+```
 
 ## Worked example
 
@@ -473,7 +499,7 @@ Suppose a history-matching run `hm_run` has finished and you want to review it, 
    uv run apex agent report hm_run --out hm_run_report.md --no-llm
    ```
 
-6. Draft an optimization using the run's posterior. Here the history is assumed to end before 2032, and the pressure bounds 100,250 are assumed to suit the deck's pressure unit; adjust both:
+6. Draft an optimization using the run's posterior, written into a folder `drafts`. Here the history is assumed to end before 2032, and the pressure bounds 100,250 are assumed to suit the deck's pressure unit; adjust both:
 
    ```bash
    uv run apex agent draft-optimization case/config.toml \
@@ -481,18 +507,16 @@ Suppose a history-matching run `hm_run` has finished and you want to review it, 
      --wop 70 --wwp 5 --wwi 2 --disc 0.08 \
      --run hm_run --members 10 \
      --producer-control bhp --producer-bhp 100,250 \
-     --name hm_run_npv
+     --name hm_run_npv --out drafts
    ```
 
-   The draft is written beside the case, because `--out` is not given.
-
-7. Review the draft, then run a short first try of its optimization configuration:
+7. Look in `drafts` for the `.toml` the draft wrote, review it, then run a short first try of it:
 
    ```bash
-   uv run apex optimize OPTIMIZATION_CONFIG --max-iterations 3
+   uv run apex optimize drafts/OPTIMIZATION_CONFIG --max-iterations 3
    ```
 
-   Continue it later with `uv run apex optimize --resume DIR`.
+   Replace `OPTIMIZATION_CONFIG` with the file's name. Continue it later with `uv run apex optimize --resume DIR`, where `DIR` is the optimization's run directory (the `output_dir` of its `[optimization]` section).
 
 Every agent command above ran with `--no-llm` or without a model, so nothing left your machine. Drop `--no-llm` to get the model's judgement; then the model receives facts from your runs (see Step 2).
 
@@ -506,7 +530,7 @@ Every agent command above ran with `--no-llm` or without a model, so nothing lef
 - **Using `--producer-bhp` with `oil_rate` control.** The bounds are for bhp control.
 - **Expecting `apex agent plan` to submit by itself.** It submits only after you confirm, and only with `--submit` or `--approval-token`.
 - **Looking for a token that never came.** A token exists only when the submission needed approval; otherwise the first `--submit` already started the study.
-- **Using `--act` outside its scope.** It only offers to stop running iterative runs, and asks you first.
+- **Using `--act` outside its scope.** It only offers to stop running iterative runs, and asks you first. To stop a run on your own initiative, use `apex stop`.
 - **Treating the advice as final.** `apex agent diagnose` is advisory.
 - **Using `--interval` alone.** It only matters together with `--watch`.
 - **Running `apex agent report` with no target.** Give a `target` or `--study`.

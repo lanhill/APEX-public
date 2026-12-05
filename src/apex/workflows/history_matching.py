@@ -34,10 +34,12 @@ forecast. Without ``[surrogate]`` none of this runs: the loop is the one above.
 """
 
 import dataclasses
+import datetime as dt
 import hashlib
 import json
 import logging
 import os
+import socket
 import time
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
@@ -70,9 +72,11 @@ from apex.core.progress import (
     ProgressReporter,
 )
 from apex.core.simulation import (
+    INITIALIZATION_FILE,
     PRIOR_FIT_FILE,
     DataTransform,
     Executor,
+    InitializedModel,
     MemberFailure,
     MemberInput,
     ModelErrorModel,
@@ -114,8 +118,17 @@ DATA_MISMATCH = "data_mismatch"
 #: Names of the independent random streams spawned from the run seed. New names are only
 #: ever appended: spawned children depend on their position, so existing streams (and
 #: results) do not change. ``surrogate``: the members a check runs by the
-#: simulator, and refits.
-STREAM_NAMES = ("prior", "perturbations", "analysis", "localization", "chop", "surrogate")
+#: simulator, and refits. ``kernel``: an initialized model-error model's draws
+#: (centres, scales, anchors), once, after the iteration-0 forecast.
+STREAM_NAMES = (
+    "prior",
+    "perturbations",
+    "analysis",
+    "localization",
+    "chop",
+    "surrogate",
+    "kernel",
+)
 
 #: Member id used for the forecast of the ensemble-mean state.
 MEAN_MODEL_ID = -1
@@ -217,7 +230,9 @@ class HistoryMatchingWorkflow:
     model_error
         The run's model-error model. One whose residuals come from the member's
         state (``StateInputModel``, revision 8) is fitted to the prior once, before the
-        first forecast, and the fit written to the run's ``model_error_prior_fit.npz``.
+        first forecast, and the fit written to the run's ``model_error_prior_fit.npz``. One
+        initialized from the iteration-0 forecast (``InitializedModel``) replaces
+        its parameters' prior rows after that forecast (:meth:`_initialize_model_error`).
 
     A simulator with ``auxiliary_keys(keys)`` (a model-error simulator's residuals) is
     asked for those keys after the observations'; their values are saved with each saved
@@ -329,6 +344,10 @@ class HistoryMatchingWorkflow:
         self._last_raw: NDArray[np.float64] | None = None
         self.surrogate = surrogate
         self.model_error = model_error
+        # iteration 0's forecast, re-evaluated in memory after an initialized
+        # model-error model's initialization, handed to the algorithm's request for it.
+        self._initial_forecast: Forecast | None = None
+        self._announced = False
         if surrogate is not None and self._transformed_remotely:
             # Composition refuses it first ("Refused"); kept here for other callers.
             raise ValueError(
@@ -419,12 +438,18 @@ class HistoryMatchingWorkflow:
             self._save_truth()
             self._save_split()
             self._fit_model_error_prior(prior)
-            step = algorithm.start(self._setup(prior))
+            if self._initializes():
+                step = self._initialize_model_error(algorithm, prior)
+            else:
+                step = algorithm.start(self._setup(prior))
             # The prior forecast is not counted: max_steps = 2 gives iterations 0, 1, 2.
             completed = 0
             sequence = 0
         else:
             saved = self._load()
+            if self._initializes():
+                # The initialization written after iteration 0, never redone.
+                self._install_initialization()
             if isinstance(self.model_error, StateInputModel):
                 # The fit written at the start, never refitted.
                 try:
@@ -453,9 +478,10 @@ class HistoryMatchingWorkflow:
             completed = step.iteration - 1
         self._save_artifacts(step)
         self._announce_diagnostics()
-        self.progress.run_started(
-            algorithm=type(algorithm).__name__, progress=_progress_of(algorithm)
-        )
+        if not self._announced:
+            self.progress.run_started(
+                algorithm=type(algorithm).__name__, progress=_progress_of(algorithm)
+            )
         while step.requests and not self._cv_stopped:
             if step.checkpoint and max_steps is not None and step.iteration > completed + max_steps:
                 # Recorded so that a report can say why the run stopped (#259); an event
@@ -644,6 +670,10 @@ class HistoryMatchingWorkflow:
         """Forecast one request; a ``required`` one (the mean model) must fully succeed."""
         if request.required and request.with_sensitivities:
             raise ValueError("a required (mean-model) forecast does not return sensitivities")
+        if self._initial_forecast is not None and request.iteration == 0 and not request.required:
+            # Made and re-evaluated in memory by _initialize_model_error.
+            forecast, self._initial_forecast = self._initial_forecast, None
+            return forecast
         if self.surrogate is not None and request.with_sensitivities:
             raise WorkflowError(
                 "the adjoint update needs the simulator's gradients; it is refused with a surrogate"
@@ -2276,6 +2306,221 @@ class HistoryMatchingWorkflow:
             extra={"event": "model_error_prior_fit", "arrays": sorted(arrays)},
         )
 
+    def _initializes(self) -> bool:
+        """Whether the run's model-error model is initialized after iteration 0."""
+        model = self.model_error
+        return isinstance(model, InitializedModel) and bool(model.initializes)
+
+    def _install_initialization(self) -> None:
+        """Install the run's initialization file in the model (a resume).
+
+        Raises
+        ------
+        WorkflowError
+            If the run has no initialization file (it never initializes on resume).
+        """
+        model = self.model_error
+        assert isinstance(model, InitializedModel)
+        path = self.run_dir.path / INITIALIZATION_FILE
+        if not path.is_file():
+            raise WorkflowError(
+                f"the model-error model's initialization ({path.name}) is missing; a resume "
+                "never initializes again: start the run again"
+            )
+        with np.load(path, allow_pickle=False) as stored:
+            model.use_initialization(
+                {k: np.array(stored[k]) for k in stored.files if not k.startswith("_")}
+            )
+
+    def _initialize_model_error(
+        self, algorithm: EnsembleAlgorithm, prior: NDArray[np.float64]
+    ) -> Step:
+        """Start the algorithm on the prior with its model-error rows initialized.
+
+        1. The algorithm starts on the prior with the model's rows set to 0, and its
+           iteration-0 forecast runs (the model's residuals are then 0: ``g``), asking also
+           for the model's initialization keys (its inputs).
+        2. The model is initialized from that forecast (no simulator run) with the
+           ``kernel`` stream; its arrays, the initial rows and a record (wall clock, host,
+           the stream's seed, sha256 of the arrays and rows) go to the run's
+           ``model_error_initialization.npz``, written before the first checkpoint.
+        3. The streams the start drew from are rewound and the algorithm starts again on
+           the prior with the initialized rows (the same draws: the same perturbations),
+           its iteration-0 forecast re-evaluated in memory, ``g + r``: what it then
+           computes from the prior (a localization's correlations, a mean model's forecast)
+           sees the initialized rows.
+
+        Raises
+        ------
+        WorkflowError
+            If the run transforms its data, forecasts with a surrogate, or the algorithm's
+            first step is not one forecast of the prior (it cannot be re-evaluated).
+        """
+        model = self.model_error
+        assert isinstance(model, InitializedModel)
+        if self.transforms or self._transformed_remotely or self.surrogate is not None:
+            raise WorkflowError(
+                "a model-error model initialized after iteration 0 needs the "
+                "untransformed forecast, forecast by the simulator: no [[data_transforms]] "
+                "and no [surrogate]"
+            )
+        # A fresh start: a file left by an earlier start in this folder (stopped before its
+        # first checkpoint) must not reach the workers' models during the forecast below.
+        (self.run_dir.path / INITIALIZATION_FILE).unlink(missing_ok=True)
+        rows = self._variable_rows(model.state_variable)
+        drawn = keep(prior[rows])
+        zeroed = prior.copy()
+        zeroed[rows] = 0.0
+        rewind = {k: v for k, v in self.streams.state().items() if k != "kernel"}
+        step = algorithm.start(self._setup(keep(zeroed)))
+        request = self._only_prior_request(step, zeroed)
+        # Iteration 0 is forecast here, before the driver's loop: announce the run first.
+        self.progress.run_started(
+            algorithm=type(algorithm).__name__, progress=_progress_of(algorithm)
+        )
+        self._announced = True
+        init_keys = tuple(model.initialization_keys(self.raw_observations.keys))
+        outputs = self._run_members(
+            request.state, request.member_ids, 0, "ensemble",
+            auxiliary_keys=(*self.auxiliary_keys, *init_keys),
+        )  # fmt: skip
+        extra = self._last_auxiliary
+        ok, simulated, _, _ = self._forecast(request.state, request.member_ids, 0, outputs=outputs)
+        n_aux = len(self.auxiliary_keys)
+        assert extra is not None
+        inputs = keep(extra[n_aux:])
+        began, clock = time.monotonic(), dt.datetime.now(dt.UTC).isoformat()
+        assimilated = list(self.observations.keys)
+        rng = self.streams["kernel"]
+        seed_seq = rng.bit_generator.seed_seq
+        ids = [int(i) for i in request.member_ids[ok]]
+        try:
+            result = model.initialize(
+                self.raw_observations, assimilated, simulated, inputs, keep(drawn, ok), rng, ids
+            )
+        except ValueError as error:
+            raise WorkflowError(
+                f"the model-error model's initialization failed: {error}"
+            ) from error
+        parameters = np.asarray(result.parameters, dtype=np.float64)
+        bad = np.argwhere(~np.isfinite(parameters))
+        if bad.size:
+            row, column = (int(v) for v in bad[0])
+            raise WorkflowError(
+                f"the model-error model's initial parameters are not finite: row {row} of "
+                f"{model.state_variable} in member {ids[column]} ({len(bad)} values)"
+            )
+        if parameters.shape != (rows.stop - rows.start, int(ok.sum())):
+            raise WorkflowError(
+                f"the model-error model's initialization gave {parameters.shape} parameters "
+                f"for {rows.stop - rows.start} rows and {int(ok.sum())} members"
+            )
+        initial = np.zeros((rows.stop - rows.start, prior.shape[1]))
+        initial[:, ok] = parameters
+        start = prior.copy()
+        start[rows] = initial
+        start = keep(start)
+        arrays = {k: np.asarray(v) for k, v in result.arrays.items()}
+        record = {
+            **dict(result.record),
+            "wall_clock_s": round(time.monotonic() - began, 3),
+            "started": clock,
+            "host": socket.gethostname(),
+            "seed": {
+                "entropy": str(getattr(seed_seq, "entropy", "")),
+                "spawn_key": [int(k) for k in getattr(seed_seq, "spawn_key", ())],
+            },
+            "sha256": {
+                **{name: _sha256(value) for name, value in sorted(arrays.items())},
+                "parameters": _sha256(initial),
+            },
+            "members": int(ok.sum()),
+            "parameter_rows": rows.stop - rows.start,
+        }
+        self._write_initialization(arrays, initial, record)
+        model.use_initialization(arrays)
+        # Iteration 0 re-evaluated in memory: g + r at the observations, r at the residual
+        # keys the record saves.
+        residuals = model.initialized_residuals(
+            self.raw_observations, simulated, inputs, parameters,
+            [*self.raw_observations.keys, *self.auxiliary_keys],
+        )  # fmt: skip
+        n_obs = self.raw_observations.n_data
+        predicted = keep(simulated + residuals[:n_obs])
+        self._last_auxiliary = keep(residuals[n_obs:]) if n_aux else None
+        self.streams.restore(rewind)
+        step = algorithm.start(self._setup(start))
+        again = self._only_prior_request(step, start)
+        if not np.array_equal(again.member_ids, request.member_ids):
+            raise WorkflowError("the algorithm's second start asked for other members")
+        if self._held_out:
+            self._pending_held_out[0] = (
+                request.member_ids[ok],
+                {role: keep(predicted[r]) for role, (r, _) in self._held_out.items()},
+            )
+        if self._last_auxiliary is not None:
+            self._pending_auxiliary[0] = (request.member_ids[ok], self._last_auxiliary)
+        self._initial_forecast = Forecast(ok, self._assimilated(predicted))
+        logger.info(
+            "model error: initialized after iteration 0 (%s)",
+            INITIALIZATION_FILE,
+            extra={"event": "model_error_initialized", "record": record},
+        )
+        return step
+
+    def _variable_rows(self, name: str) -> slice:
+        start = 0
+        for variable in self.layout.variables:
+            if variable.name == name:
+                return slice(start, start + variable.size)
+            start += variable.size
+        raise WorkflowError(f"the model-error model's state variable {name!r} is not in the state")
+
+    @staticmethod
+    def _only_prior_request(step: Step, prior: NDArray[np.float64]) -> ForecastRequest:
+        """Return the step's one forecast of ``prior``, or refuse the method."""
+        requests = list(step.requests)
+        if (
+            len(requests) != 1
+            or requests[0].iteration != 0
+            or requests[0].required
+            or requests[0].with_sensitivities
+            or not np.array_equal(requests[0].state, prior)
+        ):
+            raise WorkflowError(
+                "a model-error model initialized after iteration 0 needs a method "
+                "whose first step forecasts the prior alone, which it re-evaluates in memory; "
+                "this method's does not"
+            )
+        return requests[0]
+
+    def _write_initialization(
+        self,
+        arrays: Mapping[str, NDArray[Any]],
+        parameters: NDArray[np.float64],
+        record: Mapping[str, Any],
+    ) -> None:
+        """Write ``model_error_initialization.npz`` atomically (and its record as JSON)."""
+        odd = sorted(k for k, v in arrays.items() if v.dtype.kind not in "biuf")
+        if odd or any(k.startswith("_") for k in arrays):
+            raise WorkflowError(f"the model-error model's initialization has odd arrays {odd}")
+        path = self.run_dir.path / INITIALIZATION_FILE
+        partial = path.with_name(path.name + ".partial")
+        text = json.dumps(record, sort_keys=True, default=float)
+        with partial.open("wb") as handle:
+            stored: dict[str, NDArray[Any]] = {
+                **arrays,
+                "_parameters": parameters,
+                "_record": np.array(text),
+            }
+            np.savez(handle, **stored)  # type: ignore[arg-type]
+            handle.flush()
+            os.fsync(handle.fileno())  # resume's bit-identity rests on this file
+        partial.replace(path)
+        (self.run_dir.checkpoints / "model_error_initialization.json").write_text(
+            json.dumps(record, indent=2, sort_keys=True, default=float) + "\n"
+        )
+
     def _save_split(self) -> None:
         """Write ``checkpoints/data_split.json`` and log the roles (runs with a split)."""
         if self.split is None:
@@ -2656,3 +2901,11 @@ def _saved_data_mismatch(saved: Mapping[str, Any]) -> float:
         if key in saved:
             return float(saved[key])
     raise WorkflowError("state.json holds no accepted data mismatch (data_mismatch or misfit)")
+
+
+def _sha256(array: NDArray[Any]) -> str:
+    """Return the SHA-256 of an array's dtype, shape and C-ordered bytes."""
+    digest = hashlib.sha256()
+    digest.update(f"{array.dtype.str}{array.shape}".encode())
+    digest.update(np.ascontiguousarray(array).tobytes())
+    return digest.hexdigest()

@@ -104,6 +104,16 @@ class PredictionSection(_Strict):
         "simulator alone. Without it, 'truth' is refused: a model error means the data came "
         "from another model, which the simulator does not reproduce.",
     )
+    physics_only: bool = Field(
+        default=False,
+        # Left out of the dump while False: a prediction's config and fingerprint stay those
+        # of predictions made before the option.
+        exclude_if=lambda value: not value,
+        description="A run with a model-error model: forecast its members with the simulator "
+        "alone, g(m) without the residual r (the physics-only forecast "
+        "of the posterior's m, which tells whether m itself improved). The history check "
+        "compares with the run's stored forecasts less its stored residuals.",
+    )
     seed: int | None = Field(
         default=None,
         ge=0,

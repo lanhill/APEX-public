@@ -5,7 +5,7 @@ generated: reference
 
 # Simulators: reference
 
-Every one of these 5 items, with its options, as APEX's code defines them. Written from the code; the user guide teaches their use.
+Every one of these 6 items, with its options, as APEX's code defines them. Written from the code; the user guide teaches their use.
 
 ## `eclipse`
 
@@ -105,6 +105,25 @@ name = "opm_flow"
 | `timeout_s` | number | 3600.0 | Wall-clock limit per run; exceeding it fails the member. |
 | `transient_patterns` | array | [] | Extra case-insensitive regular expressions: a failed run whose log matches one is transient, and the executor retries it (on top of the built-in licence and file-system patterns, `apex.simulation.deck.TRANSIENT_PATTERNS`). |
 | `upscale` | object or null | | Refused: OPM Flow has no `COARSEN` (the Eclipse simulator's option). |
+
+## `pointwise`
+
+`y_i = f(x_i)` per datum, `x_i` one value: a cell of the state or a fixed input.
+
+Select it with:
+
+```toml
+[simulator]
+name = "pointwise"
+```
+
+| option | type | default | description |
+|---|---|---|---|
+| `datatype` | string | y | The data's datatype. |
+| `function` | string | square | `"identity"`, `"square"` (`x^2`, paper 1's `g`) or `"luo2019"` (<code>sqrt(&#124;x&#124;^3 + 1)</code>, paper 1's `f`). |
+| `points` | array | [] | Fixed inputs (a list, or an `.npz` holding `points`). |
+| `points_file` | string or null | | Fixed inputs (a list, or an `.npz` holding `points`). |
+| `variable` | string or null | | The state variable whose cells are the inputs; or |
 
 ## `toy_reservoir`
 

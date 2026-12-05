@@ -44,9 +44,11 @@ from apex.core.simulation import (
     BlockStates,
     BlockStateSimulator,
     CaseFileSimulator,
+    DatumInputModel,
     ExtrapolatingModel,
     MemberInput,
     MemberSeries,
+    ModelErrorInputs,
     ModelErrorModel,
     SeriesRequest,
     Simulator,
@@ -318,7 +320,17 @@ class CaseFiles:
 
     def wbhp(self, well: str, step: int) -> float:
         """Return the well's bottom-hole pressure at report step ``step``."""
-        key = f"WBHP:{well}"
+        return self.well_vector("WBHP", well, step)
+
+    def well_vector(self, keyword: str, well: str, step: int) -> float:
+        """Return a well's summary vector ``keyword`` at report step ``step``.
+
+        Raises
+        ------
+        SimulationError
+            If the summary has no such vector.
+        """
+        key = f"{keyword}:{well}"
         if not self.summary.has_key(key):
             raise SimulationError(f"summary {self.case.name} has no {key}")
         if key not in self._vectors:
@@ -646,7 +658,17 @@ class ModelErrorSimulator:
         # simulation, so it wraps any simulator: g from it, r from the state.
         self.state_inputs = isinstance(model, StateInputModel)
         self._prior_installed = False
-        if self.state_inputs:
+        # a model whose residuals come from the simulator's per-datum input rows
+        # (kernel_rbf's inputs = "state") wraps a simulator that gives them.
+        self.datum_inputs = isinstance(model, DatumInputModel) and bool(model.uses_datum_inputs)
+        if self.datum_inputs:
+            if not isinstance(inner, ModelErrorInputs):
+                raise ValueError(
+                    f"{type(model).__name__} reads each datum's input row from the simulator "
+                    f"(datum_inputs), which {type(inner).__name__} does not give"
+                )
+            self.proxy = False
+        elif self.state_inputs:
             if extrapolates(model):
                 raise ValueError(
                     f"{type(model).__name__} reads the member's state and extrapolates its "
@@ -711,9 +733,10 @@ class ModelErrorSimulator:
     def needs_work_dir(self) -> bool:
         """A deck's runs write files in a work directory; a surrogate's predictions none.
 
-        With a state-input model (revision 8), whatever the wrapped simulator needs.
+        With a state-input model (revision 8) or one reading the simulator's per-datum
+        inputs, whatever the wrapped simulator needs.
         """
-        if self.state_inputs:
+        if self.state_inputs or self.datum_inputs:
             return bool(getattr(self.inner, "needs_work_dir", True))
         return not self.proxy
 
@@ -833,6 +856,8 @@ class ModelErrorSimulator:
         # replace(), not a new MemberInput: the member keeps where it runs.
         physical = replace(member, state={k: v for k, v in member.state.items() if k != name})
         data_rows = [i for i, k in enumerate(keys) if not k.datatype.startswith(RESIDUAL_PREFIX)]
+        if self.datum_inputs:
+            return self._run_datum(physical, theta, keys, data_rows)
         if self.state_inputs:
             return self._run_state(physical, theta, keys, data_rows)
         if self.proxy:
@@ -875,6 +900,40 @@ class ModelErrorSimulator:
         if data_rows:
             g = np.asarray(self.inner.run(physical, [keys[i] for i in data_rows]), dtype=float)
             values[data_rows] += g
+        return values
+
+    def _run_datum(
+        self,
+        physical: MemberInput,
+        theta: NDArray[np.float64],
+        keys: Sequence[DataKey],
+        data_rows: list[int],
+    ) -> NDArray[np.float64]:
+        """``g`` from the wrapped simulator, ``r`` from its per-datum inputs."""
+        model = cast(DatumInputModel, self.model)
+        inner = cast(ModelErrorInputs, self.inner)
+        data_keys = [keys[i] for i in data_rows]
+        g = (
+            np.asarray(self.inner.run(physical, data_keys), dtype=np.float64)
+            if data_rows
+            else np.zeros(0)
+        )
+        input_keys = model.datum_input_keys(keys)
+        rows = (
+            np.asarray(inner.datum_inputs(physical, input_keys), dtype=np.float64)
+            if input_keys
+            else np.zeros((0, 0))
+        )
+        simulated = dict(zip(data_keys, g.tolist(), strict=True))
+        values = np.array(
+            model.datum_residuals(keys, input_keys, rows, simulated, theta), dtype=np.float64
+        )
+        if values.shape != (len(keys),):
+            raise SimulationError(
+                f"{type(model).__name__}.datum_residuals returned {values.shape} for "
+                f"{len(keys)} keys"
+            )
+        values[data_rows] += g
         return values
 
     def _ensure_prior_fit(self) -> None:
@@ -943,3 +1002,52 @@ class ModelErrorSimulator:
                     f"{differ[0][1]}, run {differ[0][2]}"
                 )
         self._dates_checked = True
+
+
+class WithoutModelError:
+    """A simulator given members whose model-error parameters are left out of their state.
+
+    A ``physics_only`` prediction of a model-error run forecasts
+    ``g(m)`` with the run's simulator alone; the members' state still holds the model's
+    parameters (``nn_params``), which a deck must not see, as
+    :class:`ModelErrorSimulator` leaves them out. Everything else is the simulator's own.
+    """
+
+    def __init__(self, simulator: object, state_variable: str) -> None:
+        self.simulator = simulator
+        self.state_variable = state_variable
+
+    def __getattr__(self, name: str) -> object:
+        # Not for "simulator" itself: an unpickled instance has no attributes yet. Not the
+        # case-file capability either (simulate, read, clean): it would hand the deck the
+        # member's whole state, nn_params included (the review); only run (and run_series)
+        # leave them out.
+        if name in ("simulator", "state_variable", "simulate", "read", "clean"):
+            raise AttributeError(name)
+        return getattr(self.simulator, name)
+
+    def _physical(self, member: MemberInput) -> MemberInput:
+        # replace(), not a new MemberInput: the member keeps where it runs.
+        return replace(
+            member, state={k: v for k, v in member.state.items() if k != self.state_variable}
+        )
+
+    def run(self, member: MemberInput, keys: Sequence[DataKey]) -> NDArray[np.float64]:
+        """Return ``g(m)`` at ``keys``."""
+        return np.asarray(self.simulator.run(self._physical(member), keys))  # type: ignore[attr-defined]
+
+
+class SeriesWithoutModelError(WithoutModelError):
+    """:class:`WithoutModelError` of a simulator that gives whole series (``run_series``)."""
+
+    def run_series(self, member: MemberInput, request: SeriesRequest) -> MemberSeries:
+        """Return the member's series of ``g(m)``."""
+        series: MemberSeries = self.simulator.run_series(self._physical(member), request)  # type: ignore[attr-defined]
+        return series
+
+
+def without_model_error(simulator: object, state_variable: str) -> WithoutModelError:
+    """Wrap ``simulator`` so its members' ``state_variable`` is left out (physics only)."""
+    if hasattr(simulator, "run_series"):
+        return SeriesWithoutModelError(simulator, state_variable)
+    return WithoutModelError(simulator, state_variable)

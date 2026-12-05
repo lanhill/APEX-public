@@ -72,6 +72,7 @@ Options of the run's model-error model for the forecast past the history (only t
 | `output_dir` | string or null | | Default: <run_dir>/predictions/<name>. |
 | `outputs` | | required | |
 | `percentile_convention` | string | percentile | 'percentile': p10 is the 10th percentile; 'exceedance': SPE-PRMS labels (P90 is the value exceeded with 90 % probability, the 10th percentile). |
+| `physics_only` | boolean | false | A run with a model-error model: forecast its members with the simulator alone, g(m) without the residual r (the physics-only forecast of the posterior's m, which tells whether m itself improved). The history check compares with the run's stored forecasts less its stored residuals. |
 | `run_dir` | string | required | The history-matching run to forecast from. |
 | `scores` | array | | Forecast scores against the truth (synthetic cases, with 'truth'). |
 | `seed` | integer or null | | The seed of the prediction's own draws: a model-error model that extrapolates its parameters past the history. Default: derived from the run's seed and the prediction's name. Refused when nothing in the prediction draws. |

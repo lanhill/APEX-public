@@ -2,7 +2,7 @@
 
 0006 (priors), 0007 (data transforms), 0012
 (time series for predictions), 0037 (joint priors, parameterizations), 0058 (model-error
-models) and 0061 (geophysical field data).
+models), 0061 (geophysical field data) and 0081 (initialized model-error models).
 
 A :class:`Simulator` runs one ensemble member; an :class:`Executor` decides where and how
 many members run at once. Both must be picklable so that executors can ship them to
@@ -677,6 +677,20 @@ class BlockStates(Protocol):
 
 
 @runtime_checkable
+class WellVectorStates(Protocol):
+    """Block states that also read a well's summary vectors.
+
+    An optional capability: ``pg_lstm`` with ``inputs = "own"`` reads the well's own
+    simulated outputs (``WOPR``, ``WWCT``, ``WBHP``, ...) as its network's inputs. A deck
+    run's files have it (``CaseFiles``); other block states do not, and are refused.
+    """
+
+    def well_vector(self, keyword: str, well: str, step: int) -> float:
+        """Return a well's summary vector ``keyword`` at a 1-based report step."""
+        ...
+
+
+@runtime_checkable
 class DatedStates(Protocol):
     """A member's states addressed by report date: what a surrogate gives.
 
@@ -780,6 +794,150 @@ class BlockStateModel(Protocol):
         self, states: BlockStates, theta: NDArray[np.float64], keys: Sequence[DataKey]
     ) -> NDArray[np.float64]:
         """Return r at ``keys`` (0 where it does not apply) for one member's states."""
+        ...
+
+
+#: The run's file holding an :class:`InitializedModel`'s initialization (decision 5).
+INITIALIZATION_FILE = "model_error_initialization.npz"
+
+
+@dataclass(frozen=True)
+class ModelInitialization:
+    """What an :class:`InitializedModel` fixes after the iteration-0 forecast.
+
+    Attributes
+    ----------
+    parameters
+        The initial parameters of the successful members, ``(n_params, n_ok)``: they
+        replace the state variable's prior rows.
+    arrays
+        What every build of the model needs to evaluate its residuals (centres,
+        standardization, ...), numeric arrays only, installed by
+        :meth:`InitializedModel.use_initialization`.
+    record
+        A JSON-serialisable description (statistics, choices made) for the run's records.
+    """
+
+    parameters: NDArray[np.float64]
+    arrays: Mapping[str, NDArray[np.generic]]
+    record: Mapping[str, object] = field(default_factory=dict)
+
+
+@runtime_checkable
+class InitializedModel(Protocol):
+    """A model-error model initialized from the iteration-0 forecast (decision 5).
+
+    Its centres, standardization and initial parameters need the iteration-0 forecast's
+    inputs and residuals, which do not exist when the prior is drawn. The history-matching
+    workflow therefore:
+
+    1. forecasts iteration 0 with the state variable's prior rows set to 0 (the model's
+       residuals must then be 0, so the forecast is ``g``), asking also for
+       :meth:`initialization_keys`, answered by the effective simulator like the residual
+       keys;
+    2. calls :meth:`initialize` (no simulator run) and replaces the prior rows with its
+       parameters, writes its arrays and record to the run's :data:`INITIALIZATION_FILE`
+       and installs them (:meth:`use_initialization`);
+    3. re-evaluates iteration 0's forecast in memory, ``g + r`` with
+       :meth:`initialized_residuals`, and starts the algorithm on the replaced prior, so
+       that a localization's prior correlations and any mean-model forecast see them.
+
+    Every other build of the model (a worker, a resume) reads the file, from the path
+    composition sets as the model's attribute ``initialization_file``; a resume never
+    initializes again. ``initializes`` declares it (a model may for some options only).
+    Draws come from ``rng``, the run's ``kernel`` stream.
+    """
+
+    state_variable: str
+
+    @property
+    def initializes(self) -> bool:
+        """Whether the workflow must initialize the model after the iteration-0 forecast."""
+        ...
+
+    def initialization_keys(self, keys: Sequence[DataKey]) -> list[DataKey]:
+        """Return the extra keys the iteration-0 forecast answers (the inputs), in order."""
+        ...
+
+    def initialize(
+        self,
+        observations: ObservationSet,
+        assimilated: Sequence[DataKey],
+        simulated: NDArray[np.float64],
+        inputs: NDArray[np.float64],
+        prior: NDArray[np.float64],
+        rng: np.random.Generator,
+        member_ids: Sequence[int] = (),
+    ) -> ModelInitialization:
+        """Initialize from the iteration-0 forecast of the successful members.
+
+        ``simulated`` is ``g`` at the observations' keys ``(n_obs, n_ok)``, ``inputs`` the
+        values at :meth:`initialization_keys` ``(n_init, n_ok)``, ``prior`` the drawn prior's
+        rows of the state variable ``(n_params, n_ok)``; ``assimilated`` the keys the run
+        assimilates; ``member_ids`` the columns' members (for messages). A ``ValueError``
+        refuses the run with its message.
+        """
+        ...
+
+    def use_initialization(self, arrays: Mapping[str, NDArray[np.generic]]) -> None:
+        """Install arrays :meth:`initialize` returned (or the run's file holds)."""
+        ...
+
+    def initialized_residuals(
+        self,
+        observations: ObservationSet,
+        simulated: NDArray[np.float64],
+        inputs: NDArray[np.float64],
+        parameters: NDArray[np.float64],
+        keys: Sequence[DataKey],
+    ) -> NDArray[np.float64]:
+        """Return r at ``keys`` (data keys or residual keys) in memory, ``(len(keys), n_ok)``."""
+        ...
+
+
+@runtime_checkable
+class ModelErrorInputs(Protocol):
+    """A simulator that gives each datum's model-error input row (decision 3).
+
+    A model-error model with ``inputs = "state"`` (``kernel_rbf``) reads them: an analytic
+    simulator's per-datum input, e.g. the cell value a pointwise datum depends on. Rows are
+    the member's, at ``keys`` (data keys), ``(len(keys), n_inputs)``.
+    """
+
+    def datum_inputs(self, member: MemberInput, keys: Sequence[DataKey]) -> NDArray[np.float64]:
+        """Return each key's input row for the member, ``(len(keys), n_inputs)``."""
+        ...
+
+
+@runtime_checkable
+class DatumInputModel(Protocol):
+    """A model-error model whose residuals come from :class:`ModelErrorInputs`.
+
+    ``uses_datum_inputs`` declares it. The effective simulator gives the model the inner
+    simulator's input rows at :meth:`datum_input_keys` and its values ``g`` at the data
+    keys it requested.
+    """
+
+    state_variable: str
+
+    @property
+    def uses_datum_inputs(self) -> bool:
+        """Whether the model reads the simulator's per-datum input rows."""
+        ...
+
+    def datum_input_keys(self, keys: Sequence[DataKey]) -> list[DataKey]:
+        """Return the data keys whose input rows the residuals at ``keys`` need."""
+        ...
+
+    def datum_residuals(
+        self,
+        keys: Sequence[DataKey],
+        input_keys: Sequence[DataKey],
+        inputs: NDArray[np.float64],
+        simulated: Mapping[DataKey, float],
+        theta: NDArray[np.float64],
+    ) -> NDArray[np.float64]:
+        """Return r at ``keys`` (0 where it does not apply), and the inputs at input keys."""
         ...
 
 

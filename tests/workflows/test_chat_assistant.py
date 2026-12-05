@@ -23,7 +23,14 @@ pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient
 
 from apex.agents.catalogue import CORE_AGENTS
-from apex.agents.chat import READ_TOOLS, SYSTEM, UNPROPOSED, ChatAssistant, public_agents
+from apex.agents.chat import (
+    READ_TOOLS,
+    STILL_OPEN,
+    SYSTEM,
+    UNPROPOSED,
+    ChatAssistant,
+    public_agents,
+)
 from apex.agents.loop import AgentLoop, Fallback, LocalTool
 from apex.agents.providers.stub import StubProvider
 from apex.agents.trace import CallRecorder
@@ -452,7 +459,8 @@ def test_a_draft_the_model_does_not_propose_gets_no_card_and_is_named(
     stub = StubProvider([
         Completion(tool_calls=(ToolCall("c1", "plan_study", {
             "case": "alpha/config.toml", "goal": "baseline only", "budget": 200,
-            "name": "no_card", "variants": variants, "replicates": 1}),)),
+            "name": "no_card", "variants": variants, "replicates": 1,
+            "replicates_only": True}),)),
         _answer("This plan does not answer your request, so I am not proposing it."),
     ])  # fmt: skip
     _, service, store, assistant = _planning(tmp_path, linear_case, stub)
@@ -492,7 +500,8 @@ def test_a_draft_saved_before_a_fallback_answer_is_named_in_it(
     stub = StubProvider([
         Completion(tool_calls=(ToolCall("c1", "plan_study", {
             "case": "alpha/config.toml", "goal": "baseline only", "budget": 200,
-            "name": "fell_back", "variants": variants, "replicates": 1}),)),
+            "name": "fell_back", "variants": variants, "replicates": 1,
+            "replicates_only": True}),)),
     ])  # fmt: skip
     _, _, store, assistant = _planning(tmp_path, linear_case, stub)
     chat = store.create("plan")
@@ -518,7 +527,8 @@ def test_a_timed_out_model_is_said_in_plain_words_and_the_draft_still_named(
     stub = StubProvider([
         Completion(tool_calls=(ToolCall("c1", "plan_study", {
             "case": "alpha/config.toml", "goal": "baseline only", "budget": 200,
-            "name": "slow", "variants": variants, "replicates": 1}),)),
+            "name": "slow", "variants": variants, "replicates": 1,
+            "replicates_only": True}),)),
         LLMTimeout("claude_code: no answer in 120 s (2 attempt(s))"),
         LLMTimeout("claude_code: no answer in 120 s (2 attempt(s))"),  # asked again (#284)
     ])  # fmt: skip
@@ -593,7 +603,8 @@ def test_a_stopped_turn_names_none_of_its_drafts(tmp_path: Path, linear_case: Ca
     plan = {t.name: t for t in assistant.planning_tools(chat.id, None)}["plan_study"]
     variants = [{"name": "baseline", "patch": {}, "rationale": "as configured"}]
     plan.handler(plan.arguments(case="alpha/config.toml", goal="baseline only", budget=200,
-                                name="stopped", variants=variants, replicates=1))  # fmt: skip
+                                name="stopped", variants=variants, replicates=1,
+                                replicates_only=True))  # fmt: skip
     stopped = threading.Event()
     stopped.set()
     assistant._running[chat.id] = 7
@@ -616,7 +627,8 @@ def test_a_draft_the_model_proposed_gets_no_second_card(
     stub = StubProvider([
         Completion(tool_calls=(ToolCall("c1", "plan_study", {
             "case": "alpha/config.toml", "goal": "baseline only", "budget": 200,
-            "name": "one_card", "variants": variants, "replicates": 1}),)),
+            "name": "one_card", "variants": variants, "replicates": 1,
+            "replicates_only": True}),)),
         Completion(tool_calls=(ToolCall("c2", "propose_action", {
             "draft": "PLACEHOLDER", "summary": "Launch the baseline study."}),)),
         _answer("Planned and proposed."),
@@ -644,7 +656,9 @@ def test_a_proposal_is_launched_or_discarded_by_the_user_over_http(
     chat = store.create("plan")
     tools = {t.name: t for t in assistant.planning_tools(chat.id, None)}
     plan = tools["plan_study"]
-    result = plan.handler(plan.arguments(case="alpha/config.toml", goal="compare", budget=100))
+    result = plan.handler(
+        plan.arguments(case="alpha/config.toml", goal="compare", budget=100, replicates_only=True)
+    )
     draft = result["draft"]
     revise = tools["revise_draft"]
     with pytest.raises(ValueError, match="not a valid draft"):
@@ -714,9 +728,9 @@ def test_ui_users_see_their_own_drafts_and_plan_only_if_listed(
     access = Access(load_access(service.root), service.jobs.all_records())
     tools = {t.name: t for t in assistant._planning(theirs["id"], access)}
     plan = tools["plan_study"]
-    draft = plan.handler(plan.arguments(case="alpha/config.toml", goal="compare", budget=100))[
-        "draft"
-    ]
+    draft = plan.handler(
+        plan.arguments(case="alpha/config.toml", goal="compare", budget=100, replicates_only=True)
+    )["draft"]
 
     listing = [e["path"] for e in http.get("/v1/files", headers=ui).json()]
     assert draft.startswith(f"UI/guests/guest/drafts/{theirs['id']}/")
@@ -908,7 +922,9 @@ def test_the_chat_hears_when_the_study_it_launched_ends(
     assistant = ChatAssistant(service, store, None)
     chat = store.create("Compare localizations")
     plan = {t.name: t for t in assistant.planning_tools(chat.id, None)}["plan_study"]
-    draft = plan.handler(plan.arguments(case="alpha/config.toml", goal="compare", budget=100))
+    draft = plan.handler(
+        plan.arguments(case="alpha/config.toml", goal="compare", budget=100, replicates_only=True)
+    )
     propose = {t.name: t for t in assistant.planning_tools(chat.id, None)}["propose_action"]
     n = propose.handler(propose.arguments(draft=draft["draft"], summary="launch it"))["proposal"]
     job = service.submit_study(tmp_path / draft["draft"])
@@ -971,7 +987,9 @@ def test_a_launch_recorded_after_the_study_ended_still_tells_the_chat_once(
     _, service, store, assistant = _planning(tmp_path, linear_case, None)
     chat = store.create("Compare localizations")
     plan = {t.name: t for t in assistant.planning_tools(chat.id, None)}["plan_study"]
-    draft = plan.handler(plan.arguments(case="alpha/config.toml", goal="compare", budget=100))
+    draft = plan.handler(
+        plan.arguments(case="alpha/config.toml", goal="compare", budget=100, replicates_only=True)
+    )
     propose = {t.name: t for t in assistant.planning_tools(chat.id, None)}["propose_action"]
     n = propose.handler(propose.arguments(draft=draft["draft"], summary="launch it"))["proposal"]
     job = service.submit_study(tmp_path / draft["draft"])
@@ -1322,9 +1340,9 @@ def test_the_assistant_reads_its_draft_and_one_schema_section(
     chat = store.create("plan")
     tools = {t.name: t for t in assistant.planning_tools(chat.id, None)}
     plan = tools["plan_study"]
-    draft = plan.handler(plan.arguments(case="alpha/config.toml", goal="compare", budget=100))[
-        "draft"
-    ]
+    draft = plan.handler(
+        plan.arguments(case="alpha/config.toml", goal="compare", budget=100, replicates_only=True)
+    )["draft"]
 
     read = tools["read_draft"]
     text = read.handler(read.arguments(draft=draft))
@@ -1361,7 +1379,9 @@ def test_a_draft_read_back_keeps_its_inherited_settings_and_says_when_it_needs_a
     tools = {t.name: t for t in assistant.planning_tools(chat.id, None)}
     plan, read = tools["plan_study"], tools["read_draft"]
 
-    small = plan.handler(plan.arguments(case="alpha/config.toml", goal="compare", budget=100))
+    small = plan.handler(
+        plan.arguments(case="alpha/config.toml", goal="compare", budget=100, replicates_only=True)
+    )
     limits = service.approvals.settings
     assert small["approval"]["limits"] == {
         "runs": limits.max_runs,
@@ -1371,7 +1391,8 @@ def test_a_draft_read_back_keeps_its_inherited_settings_and_says_when_it_needs_a
 
     variants = [{"name": f"v{k}", "patch": {}, "rationale": "a repeat"} for k in range(3)]
     large = plan.handler(plan.arguments(case="alpha/config.toml", goal="compare", budget=5000,
-                                        name="many", variants=variants, replicates=7))  # fmt: skip
+                                        name="many", variants=variants, replicates=7,
+                                        replicates_only=True))  # fmt: skip
     assert large["approval"]["runs"] == 21  # 3 variants x 7 replicates, over 20 runs
     assert large["approval"]["needed"] is True
     assert "approval" in large["approval"]["note"]
@@ -1433,7 +1454,9 @@ def test_a_drafts_approval_counts_its_predictions_as_the_service_does(
     chat = store.create("plan")
     tools = {t.name: t for t in assistant.planning_tools(chat.id, None)}
     plan, read, revise = tools["plan_study"], tools["read_draft"], tools["revise_draft"]
-    planned = plan.handler(plan.arguments(case="alpha/config.toml", goal="compare", budget=100))
+    planned = plan.handler(
+        plan.arguments(case="alpha/config.toml", goal="compare", budget=100, replicates_only=True)
+    )
     assert (planned["cost"], planned["approval"]["needed"]) == (100, False)
 
     text = read.handler(read.arguments(draft=planned["draft"]))["text"]
@@ -2484,7 +2507,7 @@ def test_a_card_proposes_the_chats_latest_draft_of_its_kind(
         variants = [{"name": f"baseline_{name}", "patch": {}, "rationale": "as configured"}]
         draft: str = tools["plan_study"].handler(tools["plan_study"].arguments(
             case="alpha/config.toml", goal="a baseline", budget=5000, name=name,
-            variants=variants))["draft"]  # fmt: skip
+            variants=variants, replicates_only=True))["draft"]  # fmt: skip
         return draft
 
     def propose(draft: str) -> dict[str, Any]:
@@ -2680,7 +2703,7 @@ def test_named_methods_reads_multiword_names_and_a_wrappers_inner_counts(
     planned = plan.handler(plan.arguments(
         case="gies5/config.toml", goal="CHOP on GIES", budget=5000,
         methods={"chop": {"name": "chop", "max_iterations": 2}},
-        variants=[{"name": "plain", "rationale": "as configured"}],
+        variants=[{"name": "plain", "rationale": "as configured"}], replicates_only=True,
     ))  # fmt: skip
     assert set(planned["methods"]) == {"chop"}
 
@@ -2702,7 +2725,7 @@ def test_the_same_study_under_another_name_keeps_its_one_open_card(
         variants = [{"name": variant, "patch": {}, "rationale": "as configured"}]
         draft: str = tools["plan_study"].handler(tools["plan_study"].arguments(
             case="alpha/config.toml", goal=goal, budget=5000, name=name,
-            variants=variants))["draft"]  # fmt: skip
+            variants=variants, replicates_only=True))["draft"]  # fmt: skip
         return draft
 
     def propose(draft: str) -> dict[str, Any]:
@@ -2745,7 +2768,8 @@ def test_a_failed_revision_leaves_no_file_behind(
     revise, read = tools["revise_draft"], tools["read_draft"]
     planned = tools["plan_study"].handler(tools["plan_study"].arguments(
         case="alpha/config.toml", goal="a baseline", budget=5000, name="kept",
-        variants=[{"name": "baseline", "patch": {}, "rationale": "as configured"}]))  # fmt: skip
+        variants=[{"name": "baseline", "patch": {}, "rationale": "as configured"}],
+        replicates_only=True))  # fmt: skip
     text = read.handler(read.arguments(draft=planned["draft"]))["text"]
     shown, folder = assistant.drafts(chat.id)
     copy = f"{shown}/my_copy_study.toml"
@@ -2894,7 +2918,7 @@ def test_arms_that_need_a_missing_extra_are_named_so_the_others_are_kept(
     def call(methods: dict[str, Any]) -> dict[str, Any]:
         result: dict[str, Any] = plan.handler(plan.arguments(
             case="alpha/config.toml", goal="adaptive localization in APEX and ERT",
-            budget=5000, methods=methods,
+            budget=5000, methods=methods, replicates_only=True,
             variants=[{"name": "plain", "rationale": "as configured"}]))  # fmt: skip
         return result
 
@@ -3561,3 +3585,338 @@ def test_only_a_close_unique_long_name_is_corrected() -> None:
     # A URL's tail is not a file name of the answer.
     url = "https://doi.org/10.2118/231898-MS and https://example.com/e4b1f1e4b40.md"
     assert corrected_file_names(url, {"//example.com/e4b1f1e4b40e.md"}) == (url, [])
+
+
+def test_a_study_of_the_case_alone_is_refused_unless_replicates_were_asked_for(
+    tmp_path: Path, linear_case: CaseFactory
+) -> None:
+    """Issue #308 (2026-12-01): asked to compare "ES-MDA with approx against approx alone"
+    on a case that runs exactly that, the assistant proposed one arm of 5 replicates (500
+    runs) comparing nothing. plan_study refuses the case alone as the only arm, saying to
+    ask the user which difference was meant, unless replicates were asked for."""
+    _, _, store, assistant = _planning(tmp_path, linear_case, None)
+    chat = store.create("plan")
+    plan = {t.name: t for t in assistant.planning_tools(chat.id, None)}["plan_study"]
+    alone = [{"name": "baseline", "patch": {}, "rationale": "as configured"}]
+    with pytest.raises(ValueError, match=r"one arm, so nothing is compared.*ask which"):
+        plan.handler(plan.arguments(case="alpha/config.toml", goal="approx against approx",
+                                    budget=5000, variants=alone, replicates=5))  # fmt: skip
+    planned = plan.handler(plan.arguments(case="alpha/config.toml", goal="its spread",
+                                          budget=5000, variants=alone, replicates=5,
+                                          replicates_only=True))  # fmt: skip
+    assert planned["draft"]
+    assert "the case alone as one arm compares nothing (#308)" in SYSTEM
+    assert "A request naming only the case's own method stays under" in SYSTEM
+    twins = [{"name": "a", "patch": {}, "rationale": "as configured"},
+             {"name": "b", "patch": {}, "rationale": "the same again"}]  # fmt: skip
+    with pytest.raises(ValueError, match="arms do not differ"):
+        plan.handler(plan.arguments(case="alpha/config.toml", goal="a against b",
+                                    budget=5000, variants=twins))  # fmt: skip
+    # The rules' lone baseline (one variant is all the budget holds) says why.
+    with pytest.raises(ValueError, match="planner's rules gave this design"):
+        plan.handler(plan.arguments(case="alpha/config.toml", goal="compare", budget=100))
+
+
+def test_a_stub_model_told_the_study_compares_nothing_asks_the_user(
+    tmp_path: Path, linear_case: CaseFactory
+) -> None:
+    """#308 through the loop: the refusal reaches the model, which then asks instead of
+    proposing, so no card goes up."""
+    alone = [{"name": "baseline", "patch": {}, "rationale": "as configured"}]
+    stub = StubProvider([
+        Completion(tool_calls=(ToolCall("c1", "plan_study", {
+            "case": "alpha/config.toml", "goal": "approx against approx alone",
+            "budget": 5000, "name": "same", "variants": alone, "replicates": 5}),)),
+        _answer("Both sides are the same configuration: which difference did you mean?"),
+    ])  # fmt: skip
+    _, _, store, assistant = _planning(tmp_path, linear_case, stub)
+    chat = store.create("plan")
+
+    answer = assistant.run(chat.id, "Compare ES-MDA with approx against approx alone")
+
+    assert "which difference" in answer
+    assert store.proposals(chat.id) == []
+    refusal = [
+        m
+        for m in stub.requests[-1].messages
+        if "compares nothing" in str(m) or "only arm is the case" in str(m)
+    ]
+    assert refusal
+
+
+def test_arms_on_another_engine_compare_something_though_their_configurations_match() -> None:
+    """The #308 review: an ERT engine cell runs the case's own configuration, so
+    APEX's method against ERT's differs only by the cell's engine; that is a comparison."""
+    from types import SimpleNamespace
+
+    from apex.agents.chat import compares_nothing
+
+    same: dict[str, dict[str, dict[str, int]]] = {"differs": {"apex": {}, "ert": {}}}
+    apex_cell, ert_cell = SimpleNamespace(engine=None), SimpleNamespace(engine="ert")
+    assert not compares_nothing(2, same, [apex_cell, ert_cell])
+    assert compares_nothing(2, same, [apex_cell, SimpleNamespace(engine=None)])
+    assert compares_nothing(1, same, [ert_cell])
+    assert not compares_nothing(2, {"differs": {"a": {"k": 1}, "b": {"k": 2}}}, [apex_cell])
+
+
+def _plan_call(call: str, name: str, replicates: int) -> Completion:
+    variants = [{"name": f"v_{name}", "patch": {}, "rationale": "as configured"}]
+    return Completion(tool_calls=(ToolCall(call, "plan_study", {
+        "case": "alpha/config.toml", "goal": f"study {name}", "budget": 5000, "name": name,
+        "variants": variants, "replicates": replicates, "replicates_only": True}),))  # fmt: skip
+
+
+def _propose_call(call: str, draft: str) -> Completion:
+    return Completion(tool_calls=(ToolCall(call, "propose_action", {
+        "draft": draft, "summary": "Launch it."}),))  # fmt: skip
+
+
+def _open_card(
+    tmp_path: Path, linear_case: CaseFactory, *names: tuple[str, int]
+) -> tuple[ChatStore, ChatAssistant, StubProvider, str, str]:
+    """#309: a first turn proposing a card per ``(name, replicates)`` (100 runs each)."""
+    stub = StubProvider([])
+    _, _, store, assistant = _planning(tmp_path, linear_case, stub)
+    chat = store.create("plan")
+    shown, _ = assistant.drafts(chat.id)
+    replies: list[Completion | str] = []
+    for i, (name, replicates) in enumerate(names):
+        replies += [_plan_call(f"a{i}", name, replicates),
+                    _propose_call(f"b{i}", f"{shown}/study_{name}.toml")]  # fmt: skip
+    stub.replies = [*replies, _answer("Card proposed.")]
+    assert assistant.run(chat.id, "Plan a large study on alpha") == "Card proposed."
+    return store, assistant, stub, chat.id, shown
+
+
+def _still(cards: str, one: bool = True) -> str:
+    return "\n\n" + STILL_OPEN.format(
+        cards=cards, pronoun="it" if one else "them", where="its card" if one else "their cards"
+    )
+
+
+def _two_cheaper(shown: str, answer: str) -> list[Completion | str]:
+    return [
+        _plan_call("c3", "small", 1), _propose_call("c4", f"{shown}/study_small.toml"),
+        _plan_call("c5", "medium", 2), _propose_call("c6", f"{shown}/study_medium.toml"),
+        _answer(answer),
+    ]  # fmt: skip
+
+
+def test_an_answer_names_an_earlier_card_still_open(
+    tmp_path: Path, linear_case: CaseFactory
+) -> None:
+    """Issue #309: the assistant put up two cheaper cards and said "two cards", while the
+    first, costlier study's card was still pending and could be launched by mistake."""
+    store, assistant, stub, chat_id, shown = _open_card(tmp_path, linear_case, ("big", 3))
+    said = "I've put two cards in the chat: 100 and 200 runs."
+    stub.replies = [*stub.replies, *_two_cheaper(shown, said)]
+
+    answer = assistant.run(chat_id, "Keep compute modest; tell me before anything launches")
+
+    cards = store.proposals(chat_id)
+    assert (cards[0].draft, cards[0].state) == (f"{shown}/study_big.toml", "pending")
+    assert [p.state for p in cards] == ["pending"] * 3
+    assert answer == said + _still("the study big (`study_big.toml`, 300 simulator runs)")
+    assert store.turns(chat_id)[-1].content == answer
+    assert store.turns(chat_id)[-1].data["still_open"] == [f"{shown}/study_big.toml"]
+    # An unrelated later turn (no card, no draft) gets no reminder (the review of #309).
+    stub.replies = [*stub.replies, _answer("You're welcome.")]
+    assert assistant.run(chat_id, "Thanks") == "You're welcome."
+
+
+def test_two_earlier_cards_are_named_together(tmp_path: Path, linear_case: CaseFactory) -> None:
+    _, assistant, stub, chat_id, shown = _open_card(tmp_path, linear_case, ("big", 3), ("huge", 4))
+    stub.replies = [
+        *stub.replies,
+        _plan_call("c3", "small", 1),
+        _propose_call("c4", f"{shown}/study_small.toml"),
+        _answer("One card."),
+    ]
+
+    answer = assistant.run(chat_id, "Something smaller")
+
+    assert answer == "One card." + _still(
+        "the study big (`study_big.toml`, 300 simulator runs); "
+        "the study huge (`study_huge.toml`, 400 simulator runs)",
+        one=False,
+    )
+
+
+@pytest.mark.parametrize(
+    "said",
+    ["Card study_big.toml stays open.", "Card study_big stays open.", "And `big` stays."],
+)
+def test_an_answer_that_names_the_earlier_card_gets_no_line(
+    tmp_path: Path, linear_case: CaseFactory, said: str
+) -> None:
+    _, assistant, stub, chat_id, shown = _open_card(tmp_path, linear_case, ("big", 3))
+    stub.replies = [*stub.replies, *_two_cheaper(shown, said)]
+    assert assistant.run(chat_id, "Smaller") == said
+
+
+@pytest.mark.parametrize(
+    "said", ["The 300-run card is the big one.", "Two cards: 300 runs at most."]
+)
+def test_a_coincidental_count_or_common_word_is_no_mention(
+    tmp_path: Path, linear_case: CaseFactory, said: str
+) -> None:
+    """The review of #309: a run count, or a study name that is an ordinary word, is no
+    mention (a new card may cost the same, and "big" is any big study)."""
+    _, assistant, stub, chat_id, shown = _open_card(tmp_path, linear_case, ("big", 3))
+    stub.replies = [*stub.replies, *_two_cheaper(shown, said)]
+    answer = assistant.run(chat_id, "Smaller")
+    assert answer == said + _still("the study big (`study_big.toml`, 300 simulator runs)")
+
+
+def test_a_fallback_answer_names_the_earlier_card(tmp_path: Path, linear_case: CaseFactory) -> None:
+    """The review of #309: the fallback's wording (its drafts and the request) is not the
+    model's text, so it never counts as a mention."""
+    store, assistant, stub, chat_id, _ = _open_card(tmp_path, linear_case, ("big", 3))
+    stub.replies = [
+        *stub.replies,
+        _plan_call("c3", "small", 1),
+    ]  # then no valid answer: the fallback
+
+    answer = assistant.run(chat_id, "Something like study_big but smaller")
+
+    assert store.turns(chat_id)[-1].data["decided_by"] == "fallback"
+    assert "study_big.toml" in answer.split("\n\nStill open")[0]  # the fallback lists it
+    assert answer.endswith(_still("the study big (`study_big.toml`, 300 simulator runs)"))
+
+
+def test_a_revised_earlier_draft_is_counted_as_it_is_now(
+    tmp_path: Path, linear_case: CaseFactory
+) -> None:
+    """The review of #309: the card launches the draft as revised: its runs are counted
+    from the file now, and it is not called a draft without a launch card."""
+    _, assistant, stub, chat_id, shown = _open_card(tmp_path, linear_case, ("big", 3))
+    draft = f"{shown}/study_big.toml"
+    text = (tmp_path / draft).read_text().replace("replicates = 3", "replicates = 5")
+    stub.replies = [
+        *stub.replies,
+        Completion(tool_calls=(ToolCall("c3", "revise_draft", {"draft": draft, "text": text}),)),
+        _answer("Revised."),
+    ]  # fmt: skip
+
+    answer = assistant.run(chat_id, "Five replicates")
+
+    assert answer == "Revised." + _still("the study big (`study_big.toml`, 500 simulator runs)")
+    assert "Saved without a launch card" not in answer
+
+
+def test_an_earlier_card_whose_draft_was_deleted_says_so(
+    tmp_path: Path, linear_case: CaseFactory
+) -> None:
+    _, assistant, stub, chat_id, shown = _open_card(tmp_path, linear_case, ("big", 3))
+    (tmp_path / f"{shown}/study_big.toml").unlink()
+    stub.replies = [*stub.replies, *_two_cheaper(shown, "Two cards.")]
+
+    answer = assistant.run(chat_id, "Smaller")
+
+    assert answer == "Two cards." + _still(
+        "`study_big.toml` (its draft was deleted, so the card cannot launch; discard it)"
+    )
+
+
+def test_a_card_pointed_to_again_is_this_turns_own(
+    tmp_path: Path, linear_case: CaseFactory
+) -> None:
+    """A study planned again under another name is the earlier card (#296): the answer
+    points to that card, so no reminder of it."""
+    store, assistant, stub, chat_id, shown = _open_card(tmp_path, linear_case, ("big", 3))
+    variants = [{"name": "v_big", "patch": {}, "rationale": "as configured"}]
+    stub.replies = [
+        *stub.replies,
+        Completion(tool_calls=(ToolCall("c3", "plan_study", {
+            "case": "alpha/config.toml", "goal": "study big again", "budget": 5000,
+            "name": "big_again", "variants": variants, "replicates": 3,
+            "replicates_only": True}),)),
+        _propose_call("c4", f"{shown}/study_big_again.toml"),
+        _answer("That is the open card."),
+    ]  # fmt: skip
+
+    answer = assistant.run(chat_id, "Show me the study")
+
+    assert [e.kind for e in store.events(chat_id)].count("proposal_reused") == 1
+    assert answer == "That is the open card."
+
+
+@pytest.mark.parametrize("state", ["replaced", "discarded", "launched"])
+def test_an_earlier_card_no_longer_pending_gets_no_line(
+    tmp_path: Path, linear_case: CaseFactory, state: str
+) -> None:
+    store, assistant, stub, chat_id, shown = _open_card(tmp_path, linear_case, ("big", 3))
+    big = f"{shown}/study_big.toml"
+    if state == "replaced":  # this turn proposes the same draft again: its card replaced
+        stub.replies = [*stub.replies, _propose_call("c1", big), _answer("Nothing new.")]
+    else:
+        store.settle(chat_id, 0, state, job="j1" if state == "launched" else None)
+        stub.replies = [*stub.replies, _plan_call("c1", "small", 1),
+                        _propose_call("c2", f"{shown}/study_small.toml"),
+                        _answer("Nothing new.")]  # fmt: skip
+
+    answer = assistant.run(chat_id, "Anything else?")
+
+    assert answer == "Nothing new."
+    assert store.proposals(chat_id)[0].state == state
+
+
+def test_cards_of_this_turn_alone_get_no_line(tmp_path: Path, linear_case: CaseFactory) -> None:
+    stub = StubProvider([])
+    _, _, store, assistant = _planning(tmp_path, linear_case, stub)
+    chat = store.create("plan")
+    shown, _ = assistant.drafts(chat.id)
+    stub.replies = [*stub.replies, *_two_cheaper(shown, "I've put two cards in the chat.")]
+
+    answer = assistant.run(chat.id, "Plan two studies on alpha")
+
+    assert answer == "I've put two cards in the chat."
+    assert [p.state for p in store.proposals(chat.id)] == ["pending", "pending"]
+
+
+def test_an_earlier_run_card_is_named_by_its_file_and_a_stopped_turn_names_none(
+    tmp_path: Path, linear_case: CaseFactory
+) -> None:
+    import threading
+
+    from apex.agents.chat import _Turn
+
+    stub = StubProvider([])
+    _, _, store, assistant = _planning(tmp_path, linear_case, stub)
+    chat = store.create("runs")
+    stub.replies = [
+        *stub.replies,
+        Completion(tool_calls=(ToolCall("c1", "draft_run", {
+            "case": "alpha/config.toml", "patch": {"run": {"name": "one"}}}),)),
+        _answer("Drafted."),
+    ]  # fmt: skip
+    assistant.run(chat.id, "Draft a run")
+    [event] = [e for e in store.events(chat.id) if e.kind == "draft"]
+    run = str(event.data["draft"])
+    tools = {t.name: t for t in assistant.planning_tools(chat.id, None)}
+    tools["propose_action"].handler(tools["propose_action"].arguments(draft=run, summary="Go."))
+    runs = store.proposals(chat.id)[0].data["cost"]
+    stub.replies = [
+        *stub.replies,
+        Completion(tool_calls=(ToolCall("c2", "draft_run", {
+            "case": "alpha/config.toml", "patch": {"run": {"name": "two"}}}),)),
+        _answer("Another draft."),
+    ]  # fmt: skip
+
+    answer = assistant.run(chat.id, "Draft another run")
+
+    name = run.rsplit("/", 1)[-1]
+    assert f"\n\n{STILL_OPEN.split('{')[0]}`{name}` ({runs:,} simulator runs)." in answer
+    # A stopped turn names none.
+    assistant._running[chat.id] = 7
+    stopped = threading.Event()
+    stopped.set()
+    second = [e.n for e in store.events(chat.id) if e.kind == "draft"][-1]  # the 2nd turn's
+    assert assistant._earlier_open_cards(chat.id, second, _Turn(7, stopped, []), None) == []
+    running = _Turn(7, threading.Event(), [])
+    assert [c.draft for c in assistant._earlier_open_cards(chat.id, second, running, None)] == [run]
+
+
+def test_the_prompt_asks_to_account_for_every_open_card() -> None:
+    assert "account for every open card" in SYSTEM
+    assert "never say 'two cards' when three are open" in SYSTEM

@@ -17,8 +17,8 @@ Differences: NumPy instead of torch, forward only (history matching updates the
              tensors before rounding to float32, a difference of at most ~1 ulp).
 
 For one well with ``I`` input features, ``O`` outputs and ``L`` report times, the network is
-one LSTM layer of hidden size ``H`` with ``c_0 = h_0 = 0`` (manuscript Eqs. forget gate to
-hidden state)::
+one LSTM layer of hidden size ``H`` with ``c_0 = h_0 = 0`` (the gates as in Hochreiter &
+Schmidhuber 1997, torch's form; the method, Luo 2026)::
 
     i_t = sigma(W_i x_t + b_ii + U_i h_{t-1} + b_hi)      (input gate)
     f_t = sigma(W_f x_t + b_if + U_f h_{t-1} + b_hf)      (forget gate)
@@ -33,14 +33,36 @@ The parameter vector ``theta`` is torch's ``named_parameters`` order: ``weight_i
 with the gates stacked (i, f, g, o), ``weight_hh`` (4H, H), ``bias_ih`` (4H), ``bias_hh``
 (4H), then ``fc_t.weight`` (O, H) and ``fc_t.bias`` (O) for t = 0..L-1, each flattened in
 row-major (C) order.
+
+With ``cell = "gru"`` (the MEC revision's baseline, comment C6) the recurrent layer is a GRU
+(Cho et al. 2014, torch's ``nn.GRU`` form) with ``h_0 = 0``::
+
+    r_t = sigma(W_r x_t + b_ir + U_r h_{t-1} + b_hr)      (reset gate)
+    z_t = sigma(W_z x_t + b_iz + U_z h_{t-1} + b_hz)      (update gate)
+    n_t = tanh (W_n x_t + b_in + r_t * (U_n h_{t-1} + b_hn))
+    h_t = (1 - z_t) * n_t + z_t * h_{t-1}
+
+with ``weight_ih`` (3H, I), ``weight_hh`` (3H, H), ``bias_ih`` (3H), ``bias_hh`` (3H) stacked
+(r, z, n), and the same output layers: ``3H(I + H) + 6H + L(OH + O)`` parameters. Checked
+against torch's ``nn.GRU`` (``tests/data/reference/mec_gru_forward.npz``).
+
+Cho, K., van Merriënboer, B., Gulcehre, C., Bahdanau, D., Bougares, F., Schwenk, H. &
+Bengio, Y. (2014). Learning phrase representations using RNN encoder-decoder for statistical
+machine translation. EMNLP 2014, 1724-1734.
 """
 
 from dataclasses import dataclass
+from typing import Literal
 
 import numpy as np
 from numpy.typing import NDArray
 
-__all__ = ["WellNetwork", "well_residuals"]
+__all__ = ["Cell", "WellNetwork", "well_residuals"]
+
+#: The recurrent layer: ``"lstm"`` (the PG-LSTM) or ``"gru"``.
+Cell = Literal["lstm", "gru"]
+#: Gates per cell: the rows of ``weight_ih`` are ``gates * H``.
+_GATES = {"lstm": 4, "gru": 3}
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,24 +79,35 @@ class WellNetwork:
         Output data types, ``O``.
     n_steps
         Report times, ``L``.
+    cell
+        The recurrent layer, ``"lstm"`` (default) or ``"gru"``.
     """
 
     input_size: int
     hidden_size: int
     output_size: int
     n_steps: int
+    cell: Cell = "lstm"
 
     def __post_init__(self) -> None:
-        """Validate the sizes."""
+        """Validate the sizes and the cell."""
         for name in ("input_size", "hidden_size", "output_size", "n_steps"):
             if getattr(self, name) < 1:
                 raise ValueError(f"{name} must be positive, got {getattr(self, name)}")
+        if self.cell not in _GATES:
+            raise ValueError(f"cell must be 'lstm' or 'gru', got {self.cell!r}")
+
+    @property
+    def recurrent_params(self) -> int:
+        """Parameters of the recurrent layer: ``G H (I + H) + 2 G H``, ``G`` its gates."""
+        g, h = _GATES[self.cell], self.hidden_size
+        return g * h * (self.input_size + h) + 2 * g * h
 
     @property
     def n_params(self) -> int:
-        """Number of parameters: ``4H(I + H) + 8H + L(OH + O)``."""
-        h, i, o = self.hidden_size, self.input_size, self.output_size
-        return 4 * h * (i + h) + 8 * h + self.n_steps * (o * h + o)
+        """Number of parameters: the recurrent layer's plus ``L(OH + O)``."""
+        h, o = self.hidden_size, self.output_size
+        return self.recurrent_params + self.n_steps * (o * h + o)
 
     def unpack(self, theta: NDArray[np.floating]) -> dict[str, NDArray[np.float32]]:
         """Split ``theta`` ``(n_params,)`` into the named float32 arrays (torch's layout)."""
@@ -84,11 +117,12 @@ class WellNetwork:
         # torch copies the float64 vector into float32 parameters (load_state_dict).
         flat = theta.astype(np.float32)
         h, i, o = self.hidden_size, self.input_size, self.output_size
+        g = _GATES[self.cell]
         shapes = [
-            ("weight_ih", (4 * h, i)),
-            ("weight_hh", (4 * h, h)),
-            ("bias_ih", (4 * h,)),
-            ("bias_hh", (4 * h,)),
+            ("weight_ih", (g * h, i)),
+            ("weight_hh", (g * h, h)),
+            ("bias_ih", (g * h,)),
+            ("bias_hh", (g * h,)),
         ]
         for t in range(self.n_steps):
             shapes += [(f"fc_{t}.weight", (o, h)), (f"fc_{t}.bias", (o,))]
@@ -162,15 +196,23 @@ def well_residuals(
         h = np.zeros(h_size, dtype=np.float32)
         c = np.zeros(h_size, dtype=np.float32)
         # The input projections of every step at once, as torch does.
-        projected = x[:, :, j] @ p["weight_ih"].T + p["bias_ih"]  # (L, 4H)
+        projected = x[:, :, j] @ p["weight_ih"].T + p["bias_ih"]  # (L, G H)
         for t in range(n_steps):
-            gates = projected[t] + (p["weight_hh"] @ h + p["bias_hh"])
-            i_gate = _sigmoid(gates[:h_size])
-            f_gate = _sigmoid(gates[h_size : 2 * h_size])
-            g_gate = np.tanh(gates[2 * h_size : 3 * h_size])
-            o_gate = _sigmoid(gates[3 * h_size :])
-            c = f_gate * c + i_gate * g_gate
-            h = o_gate * np.tanh(c)
+            if network.cell == "gru":
+                # torch's nn.GRU: the reset gate scales the hidden part of n (b_hn inside).
+                hidden = p["weight_hh"] @ h + p["bias_hh"]
+                r_gate = _sigmoid(projected[t, :h_size] + hidden[:h_size])
+                z_gate = _sigmoid(projected[t, h_size : 2 * h_size] + hidden[h_size : 2 * h_size])
+                n_gate = np.tanh(projected[t, 2 * h_size :] + r_gate * hidden[2 * h_size :])
+                h = (np.float32(1) - z_gate) * n_gate + z_gate * h
+            else:
+                gates = projected[t] + (p["weight_hh"] @ h + p["bias_hh"])
+                i_gate = _sigmoid(gates[:h_size])
+                f_gate = _sigmoid(gates[h_size : 2 * h_size])
+                g_gate = np.tanh(gates[2 * h_size : 3 * h_size])
+                o_gate = _sigmoid(gates[3 * h_size :])
+                c = f_gate * c + i_gate * g_gate
+                h = o_gate * np.tanh(c)
             s = _sigmoid(p[f"fc_{t}.weight"] @ h + p[f"fc_{t}.bias"])
             # The "Scale" function: u (2 s - 1), in (-u, u); torch computes 2 (s - 0.5).
             r = scale * (np.float32(2) * (s - np.float32(0.5)))

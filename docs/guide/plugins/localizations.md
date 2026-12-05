@@ -3,6 +3,7 @@ audience: public
 items:
   - cli:apex plugins
   - cli:apex predict
+  - cli:apex report
   - cli:apex resume
   - cli:apex run
   - cli:apex schema
@@ -52,14 +53,14 @@ By the end of this page you will be able to:
 
 ## Prerequisites
 
-- An APEX run configuration file in TOML (the file you pass to `apex run`). Localization goes in its `[method]` section (`history_match:method` in the configuration reference). The snippets on this page show only the `[method]` part: merge them into your complete configuration, keeping its other sections.
+- An APEX run configuration file in TOML (the file you pass to `apex run`). Localization goes in its `[method]` section. The snippets on this page show only the `[method]` part: merge them into your complete configuration, keeping its other sections.
 - For `distance` and `distance_entries`, your grid dimensions `nx`, `ny` and `nz`. Cell positions are 1-based, as in Eclipse decks.
 
 APEX supplies `block_sizes` to all six plugins. It also supplies `variable_names` to `adaptive`, `adaptive_prior`, `adaptive_per_update` and `distance_entries` (not to `adaptive_projected` or `distance`). Do not set these in your configuration. All six plugins reject options they do not know, so a misspelled option name is an error and is not silently ignored.
 
 ### Where state variable names come from
 
-Options such as `unlocalized` (adaptive plugins) and `parameter` (`distance_entries` entries) take state variable names. These are the names of the state variables of your own setup, that is, the parameters your history match updates. Spell them exactly as your setup does; a name that matches nothing localizes nothing.
+Options such as `unlocalized` and `frozen` (adaptive plugins) and `parameter` (`distance_entries` entries) take state variable names. These are the variables declared in the `[state]` section of your own run configuration, that is, the parameters your history match updates. Spell them exactly as that section does; a name that matches nothing localizes nothing.
 
 ## Choosing a plugin
 
@@ -74,7 +75,7 @@ The four adaptive plugins have no positions to set: you choose a taper and a thr
 | `distance` | distance-based localization around well locations (`dist_loc`) | one radius and taper for a set of named wells |
 | `distance_entries` | upstream PET's distance localization (`distance_loc`), one entry per data and variable | you want per-entry control of centre, reach, shape and target |
 
-Rule of thumb between the two `autoadaloc` plugins: `adaptive_per_update` has a `threshold_scale`; `adaptive_projected` has none. Start with `adaptive_per_update` unless you must match PET.
+Between the two `autoadaloc` plugins: `adaptive_per_update` has a `threshold_scale`; `adaptive_projected` has none. Start with `adaptive_per_update` unless you must match PET.
 
 A run has one localization, chosen in `[method.localization]`: `name` is the plugin, and its options go in `[method.localization.options]`. It is passed to the update strategy, so `[method.strategy]` must name a strategy that receives a localization: `approx`, `rlmmac`, `local_analysis` and `local_rlmmac` do. `adaptive_rows` is not passed one, so do not combine it with `[method.localization]`. The snippets below use `approx` with `lm_enrml`; the iterative methods `gn_enrml` and `gies` take a strategy in the same way (`gies` runs local analysis with `local_rlmmac`).
 
@@ -89,7 +90,7 @@ The adaptive plugins are correlation-based localization, from:
 - X. Luo, T. Bhakta and G. Nævdal (2018). Correlation-based adaptive localization with applications to ensemble-based 4D-seismic history matching. *SPE Journal* 23(2), 396–427. [doi:10.2118/185936-PA](https://doi.org/10.2118/185936-PA)
 - X. Luo and T. Bhakta (2020). Automatic and adaptive localization for ensemble-based history matching. *Journal of Petroleum Science and Engineering* 184, 106559. [doi:10.1016/j.petrol.2019.106559](https://doi.org/10.1016/j.petrol.2019.106559)
 
-`adaptive` and `adaptive_prior` share seven optional options:
+`adaptive` and `adaptive_prior` share nine optional options:
 
 | Option | Type | Default | Allowed values |
 |---|---|---|---|
@@ -100,10 +101,16 @@ The adaptive plugins are correlation-based localization, from:
 | `unlocalized` | list of strings | empty | names of state variables updated without localization |
 | `taper_storage` | string | `"auto"` | `"auto"`, `"dense"`, `"packed"`, `"recompute"` |
 | `block_rows` | integer | `4096` | state rows per block; `0` forms each whole |
+| `tapered_rows` | table of integers or unset | unset | a parity option, see below |
+| `frozen` | list of strings | empty | names of state variables that are never updated |
 
-`adaptive_per_update` has the first five of these (no `taper_storage`, no `block_rows`).
+`adaptive_per_update` has exactly five options: `threshold_scale`, `taper`, `threshold`, `cutoff` and `unlocalized`. They mean the same as in the table above, including `threshold = "fixed"` with `cutoff` (and no `threshold_scale`). It has no `taper_storage`, `block_rows`, `tapered_rows` or `frozen`.
 
 Use `unlocalized` for state variables whose individual values correlate too weakly with the data for any threshold, such as the parameters of a model-error neural model (`nn_params`). Otherwise the threshold can switch them all off: in one case only 0.0025 % of such correlations were kept.
+
+`frozen` is the opposite: the listed variables keep their prior draw while the others are updated (their taper rows are 0). It cannot be combined with `unlocalized` or `tapered_rows` for the same variable, nor be set for every variable.
+
+`tapered_rows` is only for a study that replicates the Brugge MEC runs of the method's author: per variable, it gives the number of first rows the taper covers, for example `tapered_rows = { nn_params = 60048 }`. Leave it unset otherwise.
 
 ### Choosing the threshold
 
@@ -118,18 +125,24 @@ Use `"universal"` when you want the threshold to follow the size of each variabl
 
 ### Choosing the taper
 
-With the default `"hard"` taper, exactly the correlations above the threshold are kept (`|rho| > cutoff`). `"soft"` scales them down smoothly with Gaspari-Cohn, and `"sigmoid"` uses a steep logistic step. For `adaptive_per_update` with a fixed threshold, the `soft` taper reaches 0 only at `|rho| = 2 cutoff - 1`, so with a cutoff below 0.5 it keeps a little of every correlation. Start with `"hard"`, then change one option at a time and compare the results.
+With the default `"hard"` taper, exactly the correlations above the threshold are kept (`|rho| > cutoff`). `"soft"` scales them down smoothly with Gaspari-Cohn, and `"sigmoid"` uses a steep logistic step.
+
+For `adaptive_per_update` with a fixed threshold, the `soft` taper reaches 0 only at `|rho| = 2 cutoff - 1`. With `cutoff = 0.4` that is `|rho| = -0.2`, which no correlation can reach, so every correlation keeps some weight. With `cutoff = 0.6` it is `|rho| = 0.2`, so correlations at or below 0.2 get weight 0. Hence below a cutoff of 0.5 the soft taper keeps a little of every correlation.
+
+Start with `"hard"`, then change one option at a time and compare the results.
 
 ### Taper storage (`adaptive` and `adaptive_prior`)
 
-`taper_storage` and `block_rows` change memory and time, not the result: results agree with `"dense"` up to rounding (about 1e-15 relative).
+`taper_storage` and `block_rows` change memory and time, not the result: results agree with `"dense"` up to rounding (about 1e-15 relative). Here `n_state` is the number of state rows (all cells of all state variables) and `n_data` the number of data.
 
 - `"dense"`: the whole `(n_state, n_data)` taper, built at once (the original; the build needs about three such arrays);
 - `"packed"`: built a block of rows at a time, one bit per entry for a `hard` taper (no saving for `soft` and `sigmoid`);
 - `"recompute"`: keeps only the prior's normalised state and data and each variable's threshold, and rebuilds the rows of each block at every update (one more product of the size of the gain per update);
 - `"auto"` (default): `"packed"` for a `hard` taper, `"recompute"` otherwise.
 
-`block_rows` is the number of state rows per block when the taper is built and the gain is formed and tapered (default 4096, about 0.3 GB per temporary against 8,736 data). Any value works with any storage. The original computation is `taper_storage = "dense"` with `block_rows = 0`; runs started before these options existed resume with it. Resume a run in the same mode it started in. Leave both at their defaults unless memory is a problem.
+`block_rows` is the number of state rows per block when the taper is built and the gain is formed and tapered (default 4096, about 0.3 GB per temporary against 8,736 data). Any value works with any storage. The original computation is `taper_storage = "dense"` with `block_rows = 0`; runs started before these options existed resume with it. Resume a run in the same mode it started in.
+
+Rule: leave both at their defaults. If a run runs out of memory, try `taper_storage = "recompute"` (least memory, more time), or a smaller `block_rows`.
 
 ### Steps
 
@@ -252,7 +265,7 @@ A kernel is a weighting around a centre cell. Each entry in `entries` defines on
 
 - `gaspari_cohn` and `furrer_bengtsson` are defined by a centre `position` and a `radius`.
 - `import` takes the weights from a file of your own (`taper_file`), one value per grid cell, instead of from a centre and radius.
-- `region` is not covered on this page; use one of the other three kernels.
+- `region` is accepted by the plugin but is not taught here; use one of the other three kernels. `apex schema history_match` prints what the configuration accepts.
 
 The `radius` is the kernel's length in cells, not in metres. Treat the radii in the examples as illustrations and try values of your own.
 
@@ -287,7 +300,7 @@ Always set `taper` in every entry, because it has no default. Then set:
 
 Choose `r` so that `k - r` and `k + r` stay inside the grid.
 
-`data`, `time` and `parameter` must match the data types, times and state variable names used in your own setup, spelled exactly (see the note on state variable names above). Unless you know the exact time name, leave `time` at `"*"`. For example, `parameter = "pressure"` applies an entry only to a state variable called `pressure`, if your setup has one.
+`data` and `parameter` must match the data types and state variable names of your own setup, spelled exactly (see the note on state variable names above). For example, `parameter = "pressure"` applies an entry only to a state variable called `pressure`, if your setup has one. Narrowing an entry by `time` is not covered on this page: leave `time` at `"*"`.
 
 ### Anisotropy
 
@@ -302,12 +315,12 @@ Start with `angle = 0` to see the effect of the ratio alone, then add a rotation
 1. Add `[method.localization]` with `name = "distance_entries"`, and set `grid` in `[method.localization.options]`.
 2. Add one `[[method.localization.options.entries]]` table for each rule.
 3. In each entry, choose the `taper`, then give `position` and `radius`.
-4. Narrow the entry with `data`, `time` and `parameter` if it should not apply to everything.
+4. Narrow the entry with `data` and `parameter` if it should not apply to everything.
 5. Optionally add `z_range` and `anisotropy`.
 
 ### The `import` kernel
 
-With `taper = "import"`, the weights come from `taper_file`, so write only `taper` and `taper_file`, plus any of `data`, `time` and `parameter`. Leave `position` and `radius` out.
+With `taper = "import"`, the weights come from `taper_file`, so write only `taper` and `taper_file`, plus any of `data` and `parameter`. Leave `position` and `radius` out.
 
 The file is `.npy` or `.npz` with one value per grid cell: either flat in Eclipse order or shaped `(nx, ny, nz)`. The shaped form is easier to get right. The path is relative to the folder containing the configuration file, not to the directory where you start `apex run`.
 
@@ -340,7 +353,7 @@ taper_file = "taper.npy"
 
 ## Worked example
 
-A 40 × 40 × 10 grid with one kernel centred in cell `[20, 20, 5]`. The kernel has a radius of 8 cells and extends two layers above and below layer 5 (layers 3 to 7). The `j` component of the offset is divided by 2, so the reach along `j` is doubled. `data`, `time` and `parameter` keep their default `"*"`, so the entry applies to everything.
+A 40 × 40 × 10 grid with one kernel centred in cell `[20, 20, 5]`. The kernel has a radius of 8 cells and extends two layers above and below layer 5 (layers 3 to 7). The `j` component of the offset is divided by 2, so the reach along `j` is doubled. `data` and `parameter` keep their default `"*"`, so the entry applies to everything.
 
 ```toml
 [method]
@@ -371,17 +384,13 @@ To try it, put these `[method]` sections into your complete run configuration (h
 uv run apex run config.toml --max-steps 2
 ```
 
-The run works in a run directory. Use that directory wherever a command below says `path/to/run_dir`. If the two steps look right, continue from the last checkpoint:
+The run writes its results to the run directory set by your configuration (see the [configuration reference](../../reference/configuration/history_match.md)); that directory is what the commands below take as `run_dir`. If the two steps look right, `apex resume` with that directory continues from the last checkpoint, and `--max-steps` applies to it too. `apex stop` with the directory of a running run asks it to stop at its next checkpoint.
 
-```bash
-uv run apex resume path/to/run_dir
-```
-
-To check that the localization took effect, add a diagnostics switch to the localization section, for example `diagnostics = { taper = true }` under `[method.localization]` (it overrides `[output]` diagnostics for this plugin), and compare the metrics of the localized run with those of an unlocalized one using `uv run apex summary path/to/run_dir`.
+To check that the localization took effect, add a diagnostics switch to the localization section, for example `diagnostics = { taper = true }` under `[method.localization]`. It saves the taper even if `[output]` does not list it, and it overrides `[output]` diagnostics for this plugin (`max_mb` and `every` can be set there too). The run logs the resulting diagnostics plan and warns if a plugin switch contradicts `[output]`. Then run `apex summary` on the run directory of the localized run and on an unlocalized one, and compare the data mismatch at each step.
 
 ### Two entries that do not overlap
 
-Each entry below is narrowed to a different variable, so they never apply to the same target. Replace `"pressure"` and `"saturation"` with state variable names from your own setup.
+Each entry below is narrowed to a different variable, so they never apply to the same target. Replace `"pressure"` and `"saturation"` with variable names from the `[state]` section of your own configuration.
 
 ```toml
 [method]
@@ -423,6 +432,7 @@ A later entry replaces an earlier one for the (data, time, variable) it names. B
 - **`adaptive` and `adaptive_prior` are the same plugin.** Do not expect them to differ.
 - **A large variable can make the universal threshold strict.** If almost nothing is kept, lower `threshold_scale`, use `threshold = "fixed"`, or list the affected variables in `unlocalized`.
 - **A fixed threshold takes no `threshold_scale`.**
+- **`frozen` variables are not updated at all.** Do not also list them in `unlocalized`.
 - **Anisotropy widens the reach along `j`.** A ratio of 2 doubles it.
 - **`z_range` takes two kinds of value.** Use the string `"all"` or an integer. It exists only in `distance_entries` entries.
 - **`import` needs a file.** Set `taper_file`, with the path relative to the folder of the configuration file.
@@ -430,7 +440,7 @@ A later entry replaces an earlier one for the (data, time, variable) it names. B
 - **Required options.** `distance_entries` needs `grid` and `entries`; `distance` needs `grid`, `positions` and `radius`.
 - **Unknown options are errors.** All six plugins reject options not listed on this page.
 - **Do not set supplied values.** `block_sizes` and `variable_names` come from APEX.
-- **Names must match.** Values for `data`, `time`, `parameter`, `unlocalized` and the keys of `positions` that match nothing in your setup will not localize what you intend. With `distance`, a missing well stops the run unless `unlisted = "zero"`.
+- **Names must match.** Values for `data`, `parameter`, `unlocalized`, `frozen` and the keys of `positions` that match nothing in your setup will not localize what you intend. With `distance`, a missing well stops the run unless `unlisted = "zero"`.
 - **Do not combine `adaptive_rows` with a localization.** It is not passed one.
 - **`local_rlmmac` and `gn_enrml` do not go together.** Use `local_rlmmac` with `gies` or `lm_enrml`.
 - **Do not confuse the plugin families.** `rlmmac` exists both as an update strategy and as a damping scheme.
@@ -439,27 +449,9 @@ A later entry replaces an earlier one for the (data, time, variable) it names. B
 ## What to read next
 
 - `apex plugins` lists every plugin with its options; add `--json` for full descriptions.
-- `apex schema` prints the JSON Schema of a configuration kind. Its argument `kind` is one of `history_match` (the default), `prediction`, `study`, `optimization`, `optimization_study` or `service`:
-
-```bash
-uv run apex schema history_match
-```
-
-- `apex run` with your configuration file uses the localization you chose. `--max-steps` stops after a given number of analysis steps; `--no-progress` turns off the progress display that is on by default (`--progress`).
-- `apex stop` with the directory of a running run asks it to stop at its next checkpoint; `apex resume` continues it from its last checkpoint (`--max-steps` also applies):
-
-```bash
-uv run apex stop path/to/run_dir
-uv run apex resume path/to/run_dir --max-steps 5
-```
-
-- `apex summary` takes run directories, or folders holding runs, and reports every metric at every step. `--output` writes the Markdown (and a CSV next to it) to a file; `--title` sets the title:
-
-```bash
-uv run apex summary path/to/run_dir --output summary.md
-```
-
-- `apex predict` takes a prediction configuration and forecasts the ensembles of a finished history-matching run beyond history. A minimal one (`prediction:prediction`) needs the prediction's `name`, the `run_dir` to forecast from, the `ensembles` to forecast (`"posterior"`, `"prior"`, `"iteration:<k>"`, and in synthetic cases `"truth"`) and the summary vectors in `[prediction.outputs]`. Save it as `prediction.toml`:
+- `apex schema` prints the JSON Schema of a configuration kind. Its argument `kind` is one of `history_match` (the default), `prediction`, `study`, `optimization`, `optimization_study` or `service`.
+- `apex summary` takes run directories, or folders holding runs, and reports every metric at every step. `--output` writes the Markdown (and a CSV next to it) to a file; `--title` sets the title. `apex report` prints the data mismatch history of one run and, with `--plots`, writes figures.
+- `apex predict` takes a prediction configuration and forecasts the ensembles of a finished history-matching run beyond history. A minimal one needs the prediction's `name`, the `run_dir` to forecast from, the `ensembles` to forecast (`"posterior"`, `"prior"`, `"iteration:<k>"`, and in synthetic cases `"truth"`) and the summary vectors in `[prediction.outputs]`. Save it as `prediction.toml`, replacing `path/to/run_dir` with your run directory:
 
 ```toml
 [prediction]
@@ -475,6 +467,6 @@ vectors = ["WOPR:*"]
 uv run apex predict prediction.toml
 ```
 
-  By default the forecast is checked against the run's stored forecasts over the history period (`check_history = true`), and results go to `<run_dir>/predictions/<name>`.
+  By default the forecast is checked against the run's stored forecasts over the history period (`check_history = true`), and results go to `<run_dir>/predictions/<name>` unless you set `output_dir`. `[prediction.outputs]` also takes `times` (`"report"` by default, or a list of ISO dates). `percentile_convention` is `"percentile"` by default, or `"exceedance"` for SPE-PRMS labels.
 
 - The [configuration reference](../../reference/configuration/history_match.md), for the rest of a run configuration.

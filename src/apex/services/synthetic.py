@@ -9,6 +9,11 @@
   (seeded, recorded). The one run is the only simulation a created case needs; callers ask
   before it (the CLI's prompt, ``--yes``). A failed run's folder is kept for its logs.
 
+- :func:`add_observation_noise`: one seeded draw of each datum's own error,
+  ``N(0, variance)``, added to observations that hold a truth's simulated values exactly
+  (a case study's preparation), written beside them with a record of the seed. A
+  synthetic case's data errors then describe its data, as the methods assume.
+
 A data error's floor is a fraction of its well's scale: of the largest rate any of the
 well's rate vectors reaches, and of its largest pressure for pressures. A water rate of 0
 before breakthrough is observed, with the floor of its well's rates: it tells which
@@ -147,6 +152,105 @@ def observe_truth(
         raise ConfigError("the truth run gave no non-zero data to observe")
     output.write_text(buffer.getvalue())
     return Observed(rows, observed, left_out)
+
+
+@dataclass(frozen=True)
+class NoiseRecord:
+    """What :func:`add_observation_noise` drew, as written to its ``.noise.json``.
+
+    ``rows`` is the number of data, ``noisy`` those that received noise (``keep_zero``
+    leaves a datum of exactly 0 as it is), ``source_sha256`` the noise-free file's digest.
+    """
+
+    seed: int
+    source: str
+    source_sha256: str
+    rows: int
+    noisy: int
+    keep_zero: bool
+
+
+def noisy_values(
+    values: NDArray[np.float64],
+    variances: NDArray[np.float64],
+    seed: int,
+    *,
+    keep_zero: bool = True,
+) -> NDArray[np.float64]:
+    """Return ``values + sqrt(variances) * z``, ``z ~ N(0, I)`` from ``seed``, shape ``(n,)``.
+
+    One draw per datum, in order, whether or not it is used: with ``keep_zero`` a datum of
+    exactly 0 (a rate before a well opens or breaks through) stays 0, as a meter reads
+    it, and the other data's noise does not depend on which data are zero.
+
+    Raises
+    ------
+    ValueError
+        If the shapes differ, or a variance is negative or not finite.
+    """
+    values = np.asarray(values, dtype=np.float64)
+    variances = np.asarray(variances, dtype=np.float64)
+    if values.shape != variances.shape or values.ndim != 1:
+        raise ValueError(f"values {values.shape} and variances {variances.shape} differ")
+    if not np.all(np.isfinite(variances)) or np.any(variances < 0):
+        raise ValueError("every variance must be finite and non-negative")
+    draws = np.random.default_rng(seed).standard_normal(values.size)
+    noisy = values + np.sqrt(variances) * draws
+    if keep_zero:
+        noisy = np.where(values == 0.0, values, noisy)
+    return noisy
+
+
+def add_observation_noise(
+    source: Path, output: Path, seed: int, *, keep_zero: bool = True
+) -> NoiseRecord:
+    """Write ``source``'s observations with one seeded draw of their errors to ``output``.
+
+    For a synthetic case whose observations are its truth's simulated values exactly: the
+    methods take each datum's ``variance`` as the error the data carry, so noise-free data
+    with those variances make the error model wrong (a normalized data mismatch of about 0
+    at the truth, not about 1). Each value gets ``N(0, variance)`` noise (:func:`noisy_values`)
+    and keeps its variance; ``output`` is the same CSV (``time,datatype,value,variance``),
+    and ``output`` with the suffix ``.noise.json`` records the seed and the source's digest,
+    so the draw can be checked and repeated. ``source`` is left unchanged.
+
+    Raises
+    ------
+    ConfigError
+        If ``output`` is ``source``, or ``source`` is not a valid observation file.
+    """
+    import hashlib
+    import json
+
+    from apex.storage.inputs import OBSERVATION_COLUMNS, read_observations
+
+    if output.resolve() == source.resolve():
+        raise ConfigError("add_observation_noise writes a new file: output is the source")
+    data = read_observations(source)
+    try:
+        noisy = noisy_values(data.values, data.variances, seed, keep_zero=keep_zero)
+    except ValueError as error:
+        raise ConfigError(f"{source}: {error}") from error
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow(OBSERVATION_COLUMNS)
+    for key, value, variance in zip(data.keys, noisy, data.variances, strict=True):
+        writer.writerow([key.time, key.datatype, repr(float(value)), repr(float(variance))])
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(buffer.getvalue(), encoding="utf-8")
+    record = NoiseRecord(
+        seed=seed,
+        source=source.name,
+        source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+        rows=len(data.keys),
+        noisy=int(np.count_nonzero(noisy != data.values)),
+        keep_zero=keep_zero,
+    )
+    output.with_suffix(".noise.json").write_text(
+        json.dumps({**record.__dict__, "noise": "N(0, variance) per datum"}, indent=1) + "\n",
+        encoding="utf-8",
+    )
+    return record
 
 
 #: Pressure vectors: their floor is a fraction of the well's pressure, not of its rates.

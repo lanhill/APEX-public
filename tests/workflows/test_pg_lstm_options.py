@@ -13,11 +13,11 @@ import numpy as np
 import pytest
 from numpy.typing import NDArray
 
-from apex.core.errors import SimulationError
+from apex.core.errors import ConfigError, SimulationError
 from apex.core.simulation import MaskingModel
 from apex.domain.observations import DataKey, ObservationSet
 from apex.simulation.model_error import INPUT_PREFIX, RESIDUAL_PREFIX
-from apex.workflows.model_error import PGLSTMModel
+from apex.workflows.model_error import PGLSTMModel, physics_input_statistics
 
 # Report steps 1..4: TSTEP 1 10 (steps 1, 2), then two DATES (steps 3, 4); P1 shut at step 2.
 SCHEDULE = """\
@@ -99,8 +99,11 @@ class _States:
         return [self.dates[s - 1] for s in steps]
 
 
+@pytest.mark.parametrize("cell", ["lstm", "gru"])
 @pytest.mark.parametrize("shut_wells", ["ignore", "zero"])
-def test_the_mask_is_where_each_parameter_moves_the_data(tmp_path: Path, shut_wells: str) -> None:
+def test_the_mask_is_where_each_parameter_moves_the_data(
+    tmp_path: Path, shut_wells: str, cell: str
+) -> None:
     """Finite differences through the forward pass: nothing moves outside the mask.
 
     The mask is the structure, a superset of the moved data where the sensitivity is zero
@@ -110,7 +113,7 @@ def test_the_mask_is_where_each_parameter_moves_the_data(tmp_path: Path, shut_we
     later times all but a rounding coincidence move. With shut wells zeroed a shut step's
     rates do not move at all, while the mask keeps them.
     """
-    model = _model(tmp_path, report_dates=DATES, causal_mask=True, shut_wells=shut_wells)
+    model = _model(tmp_path, report_dates=DATES, causal_mask=True, shut_wells=shut_wells, cell=cell)
     assert isinstance(model, MaskingModel)
     assert model.masks_parameters
     keys = _keys()
@@ -129,7 +132,9 @@ def test_the_mask_is_where_each_parameter_moves_the_data(tmp_path: Path, shut_we
     lstm = np.zeros(model.n_params, dtype=bool)
     for network, part in zip(model.networks, model._slices, strict=True):
         h = network.hidden_size
-        lstm[part.start : part.start + 4 * h * (network.input_size + h) + 8 * h] = True
+        gates = 4 if cell == "lstm" else 3  # a GRU has three (the MEC revision's baseline)
+        assert network.recurrent_params == gates * h * (network.input_size + h) + 2 * gates * h
+        lstm[part.start : part.start + network.recurrent_params] = True
     shut = np.array([k.time == DATES[1] and k.datatype in ("WOPR:P1", "WWCT:P1") for k in keys])
     later = np.array([k.time != DATES[0] for k in keys]) & ~(shut & (shut_wells == "zero"))
     np.testing.assert_array_equal(mask[~lstm], moved[~lstm] | (mask[~lstm] & ~later & shut))
@@ -206,3 +211,143 @@ def test_a_case_reporting_other_dates_is_refused(tmp_path: Path) -> None:
     shifted = _States(dates=(*DATES[:3], "2000-03-02"))
     with pytest.raises(SimulationError, match="not report_dates"):
         model.state_residuals(shifted, np.zeros(model.n_params), _keys())
+
+
+# ---------------------------------------------------------------- inputs
+
+
+class _OwnStates(_States):
+    def well_vector(self, keyword: str, well: str, step: int) -> float:
+        return float(len(keyword) * step + len(well))
+
+
+def _statistics(tmp_path: Path, model: PGLSTMModel) -> Path:
+    path = tmp_path / "stats.npz"
+    arrays = {}
+    for w in model.wells:
+        n = w.n_features(model.phases)
+        arrays[f"{w.name}:mean"] = np.arange(n, dtype=float)
+        arrays[f"{w.name}:std"] = np.linspace(0.5, 2.0, n)
+        arrays[f"{w.name}:own_mean"] = np.full(len(w.outputs), 3.0)
+        arrays[f"{w.name}:own_std"] = np.full(len(w.outputs), 2.0)
+    np.savez(path, **arrays)  # type: ignore[arg-type]
+    return path
+
+
+def test_noise_and_time_keep_the_physics_size_and_ignore_the_member(tmp_path: Path) -> None:
+    physics = _model(tmp_path)
+    stats = _statistics(tmp_path, physics)
+    noise = _model(tmp_path, inputs="noise", inputs_statistics_file=stats, inputs_seed=4)
+    time = _model(tmp_path, inputs="time", inputs_statistics_file=stats)
+    assert noise.n_params == physics.n_params == time.n_params
+    one, other = _States(seed=1), _States(seed=2)
+    for model in (noise, time):
+        first, second = model.features(one), model.features(other)
+        for a, b in zip(first, second, strict=True):
+            np.testing.assert_array_equal(a, b)  # the same for every member
+    # Time: a ramp in every slot whose mean and std over the report times are the slot's
+    # physics ones, exactly (the review: sqrt(3) would give 5 % too much).
+    stored = np.load(stats)
+    x = time.features(one)[0]
+    np.testing.assert_allclose(x.mean(axis=0), stored["P1:mean"], atol=1e-12)
+    np.testing.assert_allclose(x.std(axis=0), stored["P1:std"], rtol=1e-12)
+    ramp = (x - stored["P1:mean"]) / stored["P1:std"]
+    assert np.all(np.diff(ramp, axis=0) > 0)  # increasing in time
+    np.testing.assert_allclose(ramp, ramp[:, :1] * np.ones_like(ramp), atol=1e-12)  # one shape
+    # Noise: static slots constant in time, dynamic slots not; seeded.
+    well = noise.wells[0]
+    blocks = len(well.blocks)
+    xn = noise.features(one)[0]
+    static = np.arange(xn.shape[1]) // blocks < 7
+    assert np.all(xn[:, static] == xn[:1, static])
+    assert not np.all(xn[:, ~static] == xn[:1, ~static])
+    again = _model(tmp_path, inputs="noise", inputs_statistics_file=stats, inputs_seed=4)
+    np.testing.assert_array_equal(again.features(one)[0], xn)
+    reseeded = _model(tmp_path, inputs="noise", inputs_statistics_file=stats, inputs_seed=5)
+    assert not np.array_equal(reseeded.features(one)[0], xn)
+
+
+def test_shuffled_permutes_the_physics_inputs_report_times(tmp_path: Path) -> None:
+    physics, shuffled = _model(tmp_path), _model(tmp_path, inputs="shuffled", inputs_seed=7)
+    states = _States(seed=3)
+    for x, y in zip(physics.features(states), shuffled.features(states), strict=True):
+        assert sorted(map(tuple, x)) == sorted(map(tuple, y))  # the same rows, reordered
+    rows = physics.features(states)[1]
+    import zlib
+
+    perm = np.random.default_rng([7, zlib.crc32(b"I1")]).permutation(len(STEPS))
+    np.testing.assert_array_equal(shuffled.features(states)[1], rows[perm])
+
+
+def test_own_reads_the_wells_outputs_and_refuses_states_without_them(tmp_path: Path) -> None:
+    stats = _statistics(tmp_path, _model(tmp_path))
+    own = _model(tmp_path, inputs="own", inputs_statistics_file=stats)
+    assert [n.input_size for n in own.networks] == [3, 1]  # P1: WOPR WBHP WWCT; I1: WBHP
+    states = _OwnStates()
+    x = own.features(states)[0]
+    assert x.shape == (len(STEPS), 3)
+    # Standardized by the prior's outputs (mean 3, std 2) and scaled to the well's median
+    # physics-slot std.
+    raw = np.array([[states.well_vector(o, "P1", s) for o in ("WOPR", "WBHP", "WWCT")]
+                    for s in STEPS])  # fmt: skip
+    median = float(np.median(np.load(stats)["P1:std"]))
+    np.testing.assert_allclose(x, (raw - 3.0) / 2.0 * median)
+    # An output constant over the prior (std 0) gives 0; a well without a live physics slot
+    # scales by 1.
+    arrays = dict(np.load(stats))
+    arrays["P1:own_std"] = np.array([2.0, 0.0, 2.0])
+    arrays["P1:std"] = np.zeros_like(arrays["P1:std"])
+    flat = tmp_path / "flat.npz"
+    np.savez(flat, **arrays)
+    y = _model(tmp_path, inputs="own", inputs_statistics_file=flat).features(states)[0]
+    np.testing.assert_array_equal(y[:, 1], 0.0)
+    np.testing.assert_allclose(y[:, 0], (raw[:, 0] - 3.0) / 2.0)
+    with pytest.raises(SimulationError, match="no summary vectors"):
+        own.features(_States())
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"inputs": "noise"}, "need inputs_statistics_file"),
+        ({"inputs": "time"}, "need inputs_statistics_file"),
+        ({"inputs": "shuffled", "inputs_statistics_file": "x.npz"}, "need inputs_statistics_file"),
+        ({"inputs": "random"}, "inputs must be"),
+    ],
+)
+def test_invalid_inputs_are_refused(
+    tmp_path: Path, options: dict[str, object], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        _model(tmp_path, **options)
+
+
+def test_statistics_of_the_wrong_size_are_refused(tmp_path: Path) -> None:
+    path = tmp_path / "bad.npz"
+    np.savez(path, **{"P1:mean": np.zeros(2), "P1:std": np.ones(2)})  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="P1:mean"):
+        _model(tmp_path, inputs="noise", inputs_statistics_file=path)
+
+
+def test_physics_input_statistics_come_from_a_runs_saved_inputs(tmp_path: Path) -> None:
+    run = tmp_path / "run"
+    (run / "checkpoints").mkdir(parents=True)
+    keys = [f"MEC:X{j}:P1@{d}" for d in DATES[:2] for j in range(2)] + ["MEC:WOPR:P1@2000-01-02"]
+    values = np.array([[1.0, 3.0], [10.0, 10.0], [3.0, 5.0], [10.0, 10.0], [0.0, 0.0]])
+    np.savez(run / "checkpoints" / "iter_0.npz", auxiliary_keys=np.array(keys),
+             auxiliary_predicted=values)  # fmt: skip
+    stored = physics_input_statistics(run)
+    assert sorted(stored) == ["P1:mean", "P1:std"]
+    np.testing.assert_allclose(stored["P1:mean"], [3.0, 10.0])
+    np.testing.assert_allclose(stored["P1:std"], [np.std([1, 3, 3, 5]), 0.0])
+    # Unperforated (zero) entries are left out of a slot's statistics.
+    values[0, 0] = 0.0
+    np.savez(run / "checkpoints" / "iter_0.npz", auxiliary_keys=np.array(keys),
+             auxiliary_predicted=values)  # fmt: skip
+    np.testing.assert_allclose(physics_input_statistics(run)["P1:mean"], [11 / 3, 10.0])
+    empty = tmp_path / "empty"
+    (empty / "checkpoints").mkdir(parents=True)
+    np.savez(empty / "checkpoints" / "iter_0.npz", auxiliary_keys=np.array(["MEC:WOPR:P1@d"]),
+             auxiliary_predicted=np.zeros((1, 2)))  # fmt: skip
+    with pytest.raises(ConfigError, match="save_inputs"):
+        physics_input_statistics(empty)

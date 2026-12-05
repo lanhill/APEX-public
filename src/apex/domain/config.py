@@ -265,6 +265,13 @@ class ObservationsSection(_Strict):
 
     file: Path | None = None
     fields: list[FieldObservationSection] = Field(default_factory=list)
+    #: The data are a truth's simulated values without noise, knowingly (a synthetic case
+    #: prepared so): ``apex validate`` then says that the variances describe no error the
+    #: data carry. A statement about the data, so it is not part of a run's identity. Left
+    #: out of every dump while False: a run's snapshot, a job's payload and a case's key are
+    #: then what they were before the option, and frozen older copies of APEX,
+    #: whose strict configuration refuses unknown keys, still read them (the review).
+    noise_free: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @model_validator(mode="after")
     def _some_data(self) -> Self:

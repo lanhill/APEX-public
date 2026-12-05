@@ -81,6 +81,7 @@ nav:
       - guide/notebooks/prediction.ipynb
       - guide/plugins/case_state_readers.md
       - guide/cli/runstore.md
+      - guide/cli/model-error.md
   - Reference:
       - reference/agents.md
       - reference/assistant-tools.md
@@ -136,6 +137,7 @@ nav:
       - reference/plugins/surrogate_designs.md
       - reference/plugins/case_state_readers.md
       - reference/cli/runstore.md
+      - reference/cli/model-error.md
   - PET migration: migration/pet_parity.md
   - GMAC and the MATLAB scripts: migration/gmac.md
   - pymoo ports (GA, PSO, NSGA): migration/pymoo.md
@@ -149,6 +151,7 @@ nav:
   - GMAC and C-GIES: gmac.md
   - CHOP, hyper-parameters estimated as the run goes: chop.md
   - MEC, model error characterization: mec.md
+  - Observations of a synthetic case: synthetic_observations.md
   - Predictions: predictions.md
   - Optimization: optimization.md
   - Surrogate models: surrogates.md

@@ -3,6 +3,7 @@
 Jobs run in real detached worker processes, on the generated linear-Gaussian cases.
 """
 
+import json
 from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol
@@ -425,3 +426,46 @@ def test_an_executor_not_installed_has_none_of_its_options_hashed(
     first = identity.run_id(config)
     (folder / "another_study.txt").write_text("unrelated\n")
     assert identity.run_id(config) == first
+
+
+def test_noise_free_observations_are_warned_of_and_keep_the_run_id(
+    service: ApexService, linear_case: CaseFactory
+) -> None:
+    """A synthetic case whose observations are its truth's values exactly, declared with
+    ``[observations] noise_free``: the plan says the variances describe no error the data
+    carry (the Brugge MEC case's noise-free data, 2026-12-01). The flag states a fact about
+    the data, so a run's id is the same with it or without it."""
+    from apex.services import composition
+    from apex.services.identity import run_id
+    from apex.services.validation import NOISE_FREE_WARNING
+
+    case = linear_case(ensemble_size=20)
+    flagged = case.directory / "flagged.toml"
+    flagged.write_text(
+        case.config.read_text().replace(
+            'file = "observations.csv"', 'file = "observations.csv"\nnoise_free = true'
+        )
+    )
+
+    plain_plan = service.validate(case.config).plan
+    flagged_plan = service.validate(flagged).plan
+
+    assert plain_plan is not None
+    assert flagged_plan is not None
+    assert NOISE_FREE_WARNING not in plain_plan.warnings
+    assert NOISE_FREE_WARNING in flagged_plan.warnings
+    assert run_id(composition.load_config(flagged)) == run_id(composition.load_config(case.config))
+    # Unset, the option is in no dump: a snapshot, a job's payload and a case's key are as
+    # before it, so frozen older copies (strict configurations) still read them.
+    from apex.services.composition import snapshot_text
+    from apex.services.validation import case_key
+
+    plain = composition.load_config(case.config)
+    # (The keys, not the text: the run's paths hold this test's name.)
+    assert "noise_free" not in json.loads(snapshot_text(plain))["observations"]
+    assert "noise_free" not in json.loads(plain.model_dump_json())["observations"]
+    flagged_snapshot = json.loads(snapshot_text(composition.load_config(flagged)))
+    assert flagged_snapshot["observations"]["noise_free"] is True
+    assert case_key(plain) == case_key(
+        plain.model_copy(update={"observations": plain.observations.model_copy()})
+    )

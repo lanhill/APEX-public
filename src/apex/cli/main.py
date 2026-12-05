@@ -14,6 +14,7 @@ from apex.cli.ert_commands import register as register_ert
 from apex.cli.extensions import install as install_extensions
 from apex.cli.job_commands import code_app
 from apex.cli.job_commands import register as register_jobs
+from apex.cli.model_error_commands import register as register_model_error
 from apex.cli.progress import progress_display
 from apex.cli.runstore_commands import register as register_runstore
 from apex.cli.services_commands import gc_app, register_tools
@@ -501,6 +502,7 @@ register_ert(app)
 register_jobs(app)
 register_surrogate(app)
 register_runstore(app)
+register_model_error(app)
 # Commands installed packages contribute: NORCE's hosts' commands, their agents'
 # (under `apex agent`, §2 revision 1), ...
 install_extensions(

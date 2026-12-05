@@ -10,7 +10,7 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 from apex.core.errors import SimulationError, TransientSimulationError
-from apex.core.options import LEVELS, TEXT, InputFile, TextList
+from apex.core.options import LEVELS, TEXT, InputFile, Text, TextList
 from apex.core.plugins import simulators
 from apex.core.simulation import MemberInput, MemberSeries, SeriesRequest, match_vectors
 from apex.domain.observations import DataKey
@@ -212,6 +212,99 @@ class LinearModel:
         if member.work_dir is not None and getattr(self, "needs_work_dir", False):
             (member.work_dir / "output.txt").write_text(" ".join(map(repr, result.tolist())))
         return result
+
+
+#: Pointwise functions of :class:`PointwiseModel`: paper 1's (Luo 2019, Eqs 35, 37).
+POINTWISE = {
+    "identity": lambda x: x,
+    "square": lambda x: x**2,
+    "luo2019": lambda x: np.sqrt(np.abs(x) ** 3 + 1.0),
+}
+
+
+@simulators.register("pointwise")
+class PointwiseModel:
+    """``y_i = f(x_i)`` per datum, ``x_i`` one value: a cell of the state or a fixed input.
+
+    The toys of Luo (2019) (doi:10.1371/journal.pone.0219247): an imperfect simulator ``g``
+    applied cell by cell (its data assimilation toy, ``variable``) or at fixed inputs (its
+    supervised-learning toy, ``points``), ``f`` one of :data:`POINTWISE`. Datum ``i`` has
+    the key ``DataKey("c<i>", datatype)``. It gives each datum's input ``x_i`` as its
+    model-error input row (``ModelErrorInputs``), for ``kernel_rbf``'s
+    ``inputs = "state"``.
+
+    Parameters
+    ----------
+    datatype
+        The data's datatype.
+    function
+        ``"identity"``, ``"square"`` (``x^2``, paper 1's ``g``) or ``"luo2019"``
+        (``sqrt(|x|^3 + 1)``, paper 1's ``f``).
+    variable
+        The state variable whose cells are the inputs; or
+    points, points_file
+        Fixed inputs (a list, or an ``.npz`` holding ``points``).
+
+    Raises
+    ------
+    ValueError
+        If not exactly one of ``variable`` and the points is given, or ``function`` is
+        unknown.
+    """
+
+    needs_work_dir = False
+
+    def __init__(
+        self,
+        datatype: Text = "y",
+        function: Literal["identity", "square", "luo2019"] = "square",
+        variable: Text | None = None,
+        points: Sequence[float] = (),
+        points_file: InputFile | None = None,
+    ) -> None:
+        if function not in POINTWISE:
+            raise ValueError(f"function must be one of {sorted(POINTWISE)}, got {function!r}")
+        fixed: NDArray[np.float64] | None = None
+        if points_file is not None:
+            with np.load(Path(str(points_file))) as data:
+                fixed = np.asarray(data["points"], dtype=np.float64).ravel()
+        elif len(points):
+            fixed = np.asarray(points, dtype=np.float64).ravel()
+        if (variable is None) == (fixed is None):
+            raise ValueError("give exactly one of variable and points (or points_file)")
+        self.datatype = str(datatype)
+        self.function = function
+        self.variable = None if variable is None else str(variable)
+        self.points = fixed
+
+    def state_names_read(self) -> frozenset[str]:
+        """Return the input variable, if any."""
+        return frozenset() if self.variable is None else frozenset({self.variable})
+
+    def _inputs(self, member: MemberInput, keys: Sequence[DataKey]) -> NDArray[np.float64]:
+        values = (
+            self.points
+            if self.variable is None
+            else np.asarray(member.state[self.variable], dtype=np.float64)
+        )
+        assert values is not None
+        try:
+            index = [int(k.time.removeprefix("c")) for k in keys]
+        except ValueError:
+            raise SimulationError("pointwise model: data keys are 'c<i>'") from None
+        if any(k.datatype != self.datatype or k.index is not None for k in keys) or (
+            index and (min(index) < 0 or max(index) >= values.size)
+        ):
+            raise SimulationError(f"pointwise model has no output at one of {list(keys)[:3]}")
+        return values[index]
+
+    def run(self, member: MemberInput, keys: Sequence[DataKey]) -> NDArray[np.float64]:
+        """Return ``f(x_i)`` at ``keys``."""
+        return np.asarray(POINTWISE[self.function](self._inputs(member, keys)), dtype=np.float64)
+
+    def datum_inputs(self, member: MemberInput, keys: Sequence[DataKey]) -> NDArray[np.float64]:
+        """Return each datum's input ``x_i``, ``(len(keys), 1)``."""
+        return self._inputs(member, keys)[:, None]
 
 
 @simulators.register("toy_reservoir")

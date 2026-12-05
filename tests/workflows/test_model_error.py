@@ -229,6 +229,57 @@ def test_a_prediction_of_a_mec_run_is_refused(tmp_path: Path) -> None:
         predict(prediction)
 
 
+def test_a_physics_only_prediction_forecasts_g_alone(tmp_path: Path) -> None:
+    """A run whose model does not forecast
+    is predicted with ``physics_only``, the simulator alone, ``G x`` of the posterior's x; the
+    history check holds against the run's stored ``g + r`` less its stored ``r``; the truth
+    stays refused (its data came from another model) unless ``truth_is_simulator``, and a
+    run without ``[model_error]`` is refused the option."""
+    from apex.services.prediction import predict
+    from apex.storage.run_results import RunResults
+
+    composition.start(_case(tmp_path, mec=True))
+    times = ", ".join(f'"t{i}"' for i in range(N_DATA))
+    prediction = tmp_path / "physics.toml"
+    prediction.write_text(
+        '[prediction]\nname = "physics"\nrun_dir = "runs/run"\nensembles = ["posterior"]\n'
+        f'physics_only = true\n\n[prediction.outputs]\nvectors = ["y"]\ntimes = [{times}]\n'
+    )
+    result = predict(prediction)
+    config = composition.load_config(tmp_path / "config.toml")
+    results = RunResults(tmp_path / "runs" / "run", composition.build_layout(config))
+    state = results.iterate(results.posterior_iteration).state
+    np.testing.assert_allclose(
+        result.forecasts["posterior"].values[0], G @ np.asarray(state["x"]), rtol=1e-12
+    )
+    truth = tmp_path / "truth.toml"
+    truth.write_text(prediction.read_text().replace('["posterior"]', '["posterior", "truth"]')
+                     .replace('"physics"', '"truth"'))  # fmt: skip
+    with pytest.raises(ConfigError, match="truth_is_simulator"):
+        predict(truth)
+    composition.start(_case(tmp_path / "plain", mec=False))
+    plain = tmp_path / "plain" / "physics.toml"
+    plain.write_text(prediction.read_text())
+    with pytest.raises(ConfigError, match="ran without \\[model_error\\]"):
+        predict(plain)
+    # The deck never saw the model's parameters: FileLinear.simulate asserts the state is {x}.
+    surrogate = tmp_path / "surrogate.toml"
+    surrogate.write_text(prediction.read_text().replace('"physics"', '"sur"')
+                         + '\n[surrogate]\nmodel_file = "nowhere.json"\n')  # fmt: skip
+    with pytest.raises(ConfigError, match="physics_only with \\[surrogate\\]"):
+        predict(surrogate)
+
+
+def test_physics_only_is_left_out_of_a_predictions_dump_when_unset() -> None:
+    from apex.domain.prediction import PredictionConfig
+
+    section: dict[str, object] = {"name": "p", "run_dir": "r", "outputs": {"vectors": ["y"]}}
+    plain = PredictionConfig.model_validate({"prediction": section})
+    assert "physics_only" not in plain.model_dump_json()
+    flagged = PredictionConfig.model_validate({"prediction": {**section, "physics_only": True}})
+    assert '"physics_only":true' in flagged.model_dump_json()
+
+
 def _forecasting(monkeypatch: pytest.MonkeyPatch) -> None:
     """Make ``Offset`` a model whose residuals apply at any time."""
     monkeypatch.setattr(Offset, "forecasts", True, raising=False)
@@ -590,6 +641,33 @@ def _saved_taper(state: "np.lib.npyio.NpzFile") -> np.ndarray:
     taper = unpack_taper({k[len(prefix) :]: state[k] for k in state.files if k.startswith(prefix)})
     assert taper is not None
     return taper
+
+
+def test_frozen_parameters_keep_their_prior_draw_through_a_run_and_a_resume(
+    tmp_path: Path,
+) -> None:
+    """adaptive_prior's ``frozen`` (the MEC revision's identifiability control): GIES
+    updates x while nn_params keeps its prior draw byte for byte in every iterate, with the
+    model's own parameter mask on the same rows; a resumed run equals an uninterrupted one."""
+    model_error_models.register("test_halves")(Halves)
+    try:
+        localization = ('localization = { name = "adaptive_prior", options = { frozen = '
+                        '["nn_params"] } }')  # fmt: skip
+        composition.start(_halves_case(tmp_path / "whole", localization), max_steps=3)
+        checkpoints = sorted(
+            (tmp_path / "whole" / "runs" / "run" / "checkpoints").glob("iter_*.npz")
+        )
+        assert len(checkpoints) >= 2
+        states = [np.load(path)["state"] for path in checkpoints]
+        for state in states[1:]:
+            assert state[N_STATE:].tobytes() == states[0][N_STATE:].tobytes()
+        assert not np.array_equal(states[-1][:N_STATE], states[0][:N_STATE])
+        composition.start(_halves_case(tmp_path / "parts", localization), max_steps=2)
+        composition.resume(tmp_path / "parts" / "runs" / "run", max_steps=1)
+        last = sorted((tmp_path / "parts" / "runs" / "run" / "checkpoints").glob("iter_*.npz"))[-1]
+        assert np.load(last)["state"].tobytes() == states[-1].tobytes()
+    finally:
+        model_error_models._factories.pop("test_halves")
 
 
 def test_a_models_parameter_mask_reaches_the_runs_taper_and_resumes_bit_identically(

@@ -173,6 +173,8 @@ def run_id(config: HistoryMatchConfig, engine: Mapping[str, Any] | None = None) 
     document = json.loads(config.model_dump_json())
     document["run"].pop("name", None)
     document["run"].pop("output_dir", None)
+    # A statement about the data, not an input: a run's id is the same with it or without.
+    document["observations"].pop("noise_free", None)
     locations = _executor_locations(document)
     collect = document.get("collect")
     if isinstance(collect, dict):

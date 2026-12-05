@@ -176,6 +176,7 @@ The CSV has columns `time,datatype,value,variance`. Fields follow the CSV's data
 |---|---|---|---|
 | `fields` | array | | |
 | `file` | string or null | | |
+| `noise_free` | boolean | false | |
 
 **`FieldObservationSection`**: `[[observations.fields]]`: one field datum (e.g. a seismic vintage) from a file.
 

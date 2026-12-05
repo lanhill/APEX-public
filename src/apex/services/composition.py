@@ -51,6 +51,7 @@ import apex.simulation.ert
 import apex.simulation.opm_flow
 import apex.storage.pet_skill
 import apex.storage.priors
+import apex.workflows.kernel_model_error
 import apex.workflows.model_error  # noqa: F401
 from apex.algorithms.data_assimilation import (
     DampingSchedule,
@@ -80,6 +81,7 @@ from apex.core.errors import (
     ConfigError,
     PluginError,
     RunStopped,
+    SimulationError,
     WorkflowError,
     validation_problems,
 )
@@ -97,9 +99,11 @@ from apex.core.plugins import (
 )
 from apex.core.progress import ProgressReporter
 from apex.core.simulation import (
+    INITIALIZATION_FILE,
     PRIOR_FIT_FILE,
     DataTransform,
     FieldResponses,
+    InitializedModel,
     MaskingModel,
     ModelErrorModel,
     Parameterization,
@@ -898,6 +902,9 @@ def build_run(
         performance = build_metrics(config)
         plan = build_diagnostics_plan(config, method)
         split, stopping = build_validation(config, observations, method)
+        geophysics_warnings += check_initialized_model(
+            config, stack.model_error, layout, observations, split, transformed=bool(transforms)
+        )
         forecasting = None
         if config.surrogate is not None and surrogate:
             # services.surrogates imports this module.
@@ -1854,7 +1861,120 @@ def build_model_error(
         # The model's prior fit is the run's file, written once by the
         # workflow and read by every other build of the model (workers, a resume).
         model.prior_fit_file = Path(config.run.output_dir) / PRIOR_FIT_FILE  # type: ignore[attr-defined]
+    if isinstance(model, InitializedModel) and config.run.output_dir is not None:
+        # The model's initialization after iteration 0 is the run's file, written
+        # once by the workflow and read by every other build of the model (workers).
+        model.initialization_file = Path(config.run.output_dir) / INITIALIZATION_FILE  # type: ignore[attr-defined]
     return model
+
+
+def check_initialized_model(
+    config: HistoryMatchConfig,
+    model: ModelErrorModel | None,
+    layout: StateLayout,
+    observations: ObservationSet,
+    split: DataSplit | None,
+    *,
+    transformed: bool = False,
+) -> list[str]:
+    """Refuse what a model initialized after iteration 0 cannot run with.
+
+    Before any member runs (so ``apex validate`` and the approvals see it): data transforms,
+    a ``[surrogate]``, a method whose first step is not one forecast of the prior (checked
+    on a throwaway instance of the method), and the model's own checks of the data roles
+    (``check_split``). Returns the model's warnings (models or outputs that will have no
+    residual), which the run's plan lists.
+
+    Raises
+    ------
+    ConfigError
+        If the run cannot initialize the model.
+    """
+    if not isinstance(model, InitializedModel) or not model.initializes:
+        return []
+    name = config.model_error.name if config.model_error else ""
+    if transformed:
+        raise ConfigError(
+            f"[model_error] {name} is initialized from the untransformed iteration-0 forecast: "
+            "it cannot be combined with [[data_transforms]]"
+        )
+    if config.surrogate is not None:
+        raise ConfigError(
+            f"[model_error] {name} is initialized from the simulator's iteration-0 forecast: "
+            "it cannot be combined with [surrogate]"
+        )
+    _check_first_step(config, layout, observations, name)
+    held_out = split is not None and bool(split.cv or split.test)
+    assimilated = observations.keys if split is None else split.history_matching
+    check = getattr(model, "check_split", None)
+    if not callable(check):
+        return []
+    try:
+        return [str(w) for w in check(assimilated, held_out)]
+    except (ValueError, SimulationError) as error:
+        raise ConfigError(f"[model_error] {name}: {error}") from error
+
+
+def _check_first_step(
+    config: HistoryMatchConfig, layout: StateLayout, observations: ObservationSet, name: str
+) -> None:
+    """Refuse a method whose first step is not one forecast of the prior alone.
+
+    A throwaway instance starts on a zero prior; a method that cannot start so (it needs
+    what only a run gives) is left to the run's own check.
+    """
+    from apex.algorithms.data_assimilation.algorithm import RunSetup
+    from apex.algorithms.data_assimilation.data_error import DataErrorCovariance
+
+    prior = np.zeros((layout.n_state, max(4, config.prior.ensemble_size or 4)))
+    try:
+        method = _build_method(config, layout, build_parameterizations(config))
+        step = method.start(
+            RunSetup(
+                prior=prior,
+                observations=observations,
+                data_error=DataErrorCovariance.diagonal(observations.variances),
+                streams=RandomStreams.from_seed(config.run.seed),
+            )
+        )
+    except Exception:  # noqa: BLE001 - only a method that starts is judged here
+        return
+    requests = list(step.requests)
+    if (
+        len(requests) != 1
+        or requests[0].iteration != 0
+        or requests[0].required
+        or requests[0].with_sensitivities
+        or not np.array_equal(requests[0].state, prior)
+    ):
+        raise ConfigError(
+            f"[model_error] {name} is initialized after iteration 0 and re-evaluates that "
+            f"forecast in memory, which needs a method whose first step forecasts the prior "
+            f"alone; {config.method.name}'s does not"
+        )
+
+
+def model_error_state_variable(section: PluginSection) -> str:
+    """Return the state variable a ``[model_error]`` section's model keeps its parameters in.
+
+    Its ``state_variable`` option, else the model class's default (``nn_params`` for
+    ``pg_lstm``, ``kernel_params`` for ``kernel_rbf``).
+
+    Raises
+    ------
+    ConfigError
+        If the model is unknown.
+    """
+    if "state_variable" in section.options:
+        return str(section.options["state_variable"])
+    try:
+        factory = model_error_models.factory(section.name)
+    except PluginError as error:
+        raise ConfigError(f"[model_error]: {error}") from error
+    default = inspect.signature(factory).parameters.get("state_variable")
+    if default is None or default.default is inspect.Parameter.empty:
+        raise ConfigError(f"[model_error] {section.name} names no state_variable default")
+    return str(default.default)
 
 
 def refuse_remote_state_inputs(executor: object, model: ModelErrorModel | None) -> None:
@@ -1866,6 +1986,12 @@ def refuse_remote_state_inputs(executor: object, model: ModelErrorModel | None) 
         If the executor runs whole members on other hosts (``remote``), which do not have
         the run's prior fit (a file of this host's run).
     """
+    if isinstance(model, InitializedModel) and getattr(executor, "remote", False):
+        raise ConfigError(
+            f"the model-error model is initialized after iteration 0 into the run's "
+            f"{INITIALIZATION_FILE}, which remote members do not have: run members on this "
+            "host (e.g. the ssh executor's files mode)"
+        )
     if isinstance(model, StateInputModel) and getattr(executor, "remote", False):
         raise ConfigError(
             f"the model-error model reads the member's state with the run's prior fit "

@@ -468,6 +468,68 @@ def _unlocalized_blocks(
     return flags
 
 
+class _Frozen:
+    """A parameter mask of zeros: the rows of a frozen variable (``frozen``)."""
+
+    def __init__(self, rows: int) -> None:
+        self.rows = rows
+
+    def __call__(self, keys: Sequence[DataKey]) -> NDArray[np.bool_]:
+        """Return ``(rows, len(keys))`` falses."""
+        return np.zeros((self.rows, len(keys)), dtype=bool)
+
+
+def _split_tapered_rows(
+    tapered_rows: Mapping[str, int],
+    variable_names: Sequence[str] | None,
+    block_sizes: Sequence[int],
+    exempt: Sequence[bool],
+) -> tuple[tuple[int, ...], tuple[bool, ...]]:
+    """Split each named variable's block into its first ``n`` rows and an unlocalized rest.
+
+    Returns the new block sizes and exemption flags (one per block); the rows keep their
+    order, so a taper over the new blocks has the original row layout.
+
+    Raises
+    ------
+    ValueError
+        If a name is not a state variable or is unlocalized, or ``n`` is not in
+        ``1..size``.
+    """
+    if variable_names is None:
+        raise ValueError("tapered_rows needs the variables' names (set from the state layout)")
+    flags = list(exempt) if exempt else [False] * len(block_sizes)
+    for name, count in tapered_rows.items():
+        if isinstance(count, bool) or not isinstance(count, (int, np.integer)):
+            raise ValueError(f"tapered_rows[{name!r}] must be a whole number, got {count!r}")
+    lowered = {name.lower(): int(n) for name, n in tapered_rows.items()}
+    unknown = sorted(
+        n for n in tapered_rows if n.lower() not in {v.lower() for v in variable_names}
+    )
+    if unknown:
+        raise ValueError(
+            f"tapered_rows names {unknown}, which are not state variables ({list(variable_names)})"
+        )
+    sizes: list[int] = []
+    flagged: list[bool] = []
+    for name, size, exempted in zip(variable_names, block_sizes, flags, strict=True):
+        n = lowered.get(name.lower())
+        if n is None:
+            sizes.append(size)
+            flagged.append(exempted)
+            continue
+        if exempted:
+            raise ValueError(f"{name!r} is in both unlocalized and tapered_rows")
+        if not 1 <= n <= size:
+            raise ValueError(f"tapered_rows[{name!r}] must be in 1..{size}, got {n}")
+        sizes.append(n)
+        flagged.append(False)
+        if n < size:
+            sizes.append(size - n)
+            flagged.append(True)
+    return tuple(sizes), tuple(flagged)
+
+
 class _AdaptiveBase(EmitsDiagnostics):
     def __init__(
         self,
@@ -1193,6 +1255,29 @@ class PriorAdaptiveLocalization(_AdaptiveBase, _GainTaper):
         as the original did. Any value works with any storage. The original computation is
         ``taper_storage = "dense"`` with ``block_rows = 0`` (runs started before these
         options resume with it: snapshot version 7).
+    frozen
+        State variables never updated (their taper rows are 0), e.g. a model-error network's
+        ``nn_params``: they keep their prior draw while the others are updated, so its
+        residual ``r(m, theta_prior)`` stays in every forecast (the MEC revision's
+        identifiability control, comment C1). Not with ``unlocalized`` or ``tapered_rows``
+        for the same variable, nor for every variable. The update leaves them alone; a
+        prior draw outside the variable's ``[state]`` bounds would still be clipped once
+        (sampled priors are clipped when drawn, ``file`` priors are not). Default none.
+    tapered_rows
+        A parity option, for a study that replicates the method author's Brugge MEC runs
+        (default none): per state variable, the number ``n`` of its first rows the taper
+        covers; its other rows are not localized (their taper rows are 1). The reference
+        implementation built AdaLoc's taper of a variable declared with the field's 3-D
+        ``GRID`` over ``nx * ny * nz`` rows only (``docs/migration/pet_parity.md``), so on
+        Brugge the network parameters ``nn_params`` were tapered on their first 60,048 of
+        352,920 rows: ``tapered_rows = { nn_params = 60048 }``. The first ``n`` rows form a
+        block of their own, so their threshold and noise level are those of ``n`` rows, as
+        the reference's (``cov_regularization.py`` ``auto_ada_loc``, ``tapering_function``).
+        Not for a variable in ``unlocalized``. The reference's window is a variable's
+        *first* rows only when every earlier variable is sized as its ``ACTIVE`` count and
+        the localization has no ``actnum`` (as on Brugge, where the 83 % untapered share of
+        the network fits 60,048 rows at its start); otherwise give the reference's own
+        count and check the offset.
 
     Differences from PET: PET-fork's ``ini_only`` branch multiplies the taper with gain
     built from state anomalies divided by the prior standard deviation and never scales
@@ -1215,10 +1300,18 @@ class PriorAdaptiveLocalization(_AdaptiveBase, _GainTaper):
         variable_names: Sequence[str] | None = None,
         taper_storage: TaperStorage = "auto",
         block_rows: int = 4096,
+        tapered_rows: Annotated[Mapping[str, int], TEXT] | None = None,
+        frozen: TextList = (),
     ) -> None:
         super().__init__(
             block_sizes, threshold_scale, taper, threshold, cutoff, unlocalized, variable_names
         )
+        if frozen:
+            self._freeze(frozen, variable_names, tapered_rows or {})
+        if tapered_rows:
+            self.block_sizes, self._exempt = _split_tapered_rows(
+                tapered_rows, variable_names, self.block_sizes, self._exempt
+            )
         if taper_storage not in ("auto", "dense", "packed", "recompute"):
             raise ValueError(
                 "taper_storage must be 'auto', 'dense', 'packed' or 'recompute', "
@@ -1230,6 +1323,52 @@ class PriorAdaptiveLocalization(_AdaptiveBase, _GainTaper):
         self.block_rows = block_rows
         self._stored: _PackedTaper | _TaperBuilder | None = None
         self._dense: NDArray[np.float64] | None = None
+
+    def _freeze(
+        self,
+        frozen: Sequence[str],
+        variable_names: Sequence[str] | None,
+        tapered_rows: Mapping[str, int],
+    ) -> None:
+        """Zero the named variables' taper rows (a restriction, so every storage has it).
+
+        Their rows are also exempt: no correlation of theirs is computed (it would be
+        multiplied by 0).
+
+        Raises
+        ------
+        ValueError
+            If a name is not a state variable, or is unlocalized or in ``tapered_rows``.
+        """
+        if isinstance(frozen, str):
+            raise ValueError(f"frozen must be a list of state variables, got {frozen!r}")
+        if variable_names is None:
+            raise ValueError("frozen needs the variables' names (set from the state layout)")
+        lowered = [v.lower() for v in variable_names]
+        if len({n.lower() for n in frozen}) != len(frozen):
+            raise ValueError(f"frozen names a variable twice: {list(frozen)}")
+        if {n.lower() for n in frozen} == set(lowered):
+            raise ValueError(
+                "frozen names every state variable: no update would change anything; leave "
+                "one out, or run no update"
+            )
+        unknown = sorted(n for n in frozen if n.lower() not in lowered)
+        if unknown:
+            raise ValueError(
+                f"frozen names {unknown}, which are not state variables ({list(variable_names)})"
+            )
+        flags = list(self._exempt) if self._exempt else [False] * len(self.block_sizes)
+        starts = np.cumsum([0, *self.block_sizes])
+        for name in frozen:
+            index = lowered.index(name.lower())
+            if flags[index]:
+                raise ValueError(f"{name!r} is in both unlocalized and frozen")
+            if name.lower() in {k.lower() for k in tapered_rows}:
+                raise ValueError(f"{name!r} is in both tapered_rows and frozen")
+            flags[index] = True
+            size = self.block_sizes[index]
+            self.restrict(slice(int(starts[index]), int(starts[index]) + size), _Frozen(size))
+        self._exempt = tuple(flags)
 
     @property
     def storage(self) -> Literal["dense", "packed", "recompute"]:
@@ -1299,8 +1438,9 @@ class PriorAdaptiveLocalization(_AdaptiveBase, _GainTaper):
             raise ValueError(
                 f"a parameter mask must be booleans {expected}, got {found.dtype} {found.shape}"
             )
-        if not found.any():
-            # Every datum masked off: the variable would never be updated, silently.
+        if not found.any() and not isinstance(mask, _Frozen):
+            # Every datum masked off: the variable would never be updated, silently (a
+            # variable in `frozen` is so on purpose).
             raise ValueError(
                 f"the parameter mask of state rows {rows.start}..{rows.stop - 1} keeps no "
                 "assimilated datum: the variable would never be updated"
