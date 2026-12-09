@@ -2,98 +2,131 @@
 audience: public
 items:
   - cli:apex code freeze
+  - cli:apex code hold
   - cli:apex code list
+  - cli:apex code release
   - cli:apex code remove
+  - cli:apex run
+  - plugin:surrogate_designs:run
 ---
 
 # The `apex code` commands
 
-This lesson shows you how to manage frozen copies of your code with the three `apex code` commands: `apex code freeze`, `apex code list` and `apex code remove`.
+This lesson shows you how to manage the frozen copies of your commits with five commands: `apex code freeze`, `apex code list`, `apex code hold`, `apex code release` and `apex code remove`.
 
 ## Goal
 
 By the end you will be able to:
 
-- make a frozen copy of a commit with `apex code freeze`,
-- see which frozen copies exist, and what uses each, with `apex code list`,
+- make (or complete) the frozen copy of a commit with `apex code freeze`,
+- see the frozen copies, what uses each, and the holds with `apex code list`,
+- keep a commit's copies, here and on the hosts, with `apex code hold`, and let them go again with `apex code release`,
 - delete a copy you no longer need with `apex code remove`.
 
-A frozen copy is a snapshot of a commit, kept in its own folder, so that work started from that commit keeps using the same code even if the repository moves on. Work that runs from a copy (a job or a process) is said to *use* it, and a copy that something uses cannot be removed.
+A copy that a job or a process uses is *in use*, and `apex code remove` refuses to remove it.
 
 ## Prerequisites
 
-- `apex` installed and available on your command line.
-- A Git repository with at least one commit. Run the commands from inside it.
-- Optionally, a services root: the folder where frozen copies are kept. By default it is `$APEX_HOME`, otherwise `~/.apex/service`. All three commands accept `--root` to point somewhere else.
+- APEX installed as described in the README. Run every command from the APEX folder, as `uv run apex ...`.
+- A commit, branch or tag to freeze. If you give none, `HEAD` is used.
+- Optionally, a services root other than the default. The default is `$APEX_HOME`, otherwise `~/.apex/service`. Every `apex code` command on this page accepts `--root` to point somewhere else.
 
 ## Steps
 
 ### 1. Freeze a commit: `apex code freeze`
 
-```bash
-uv run apex code freeze [commit] [--root ROOT]
-```
-
 - `commit` is optional. It can be a commit, a branch or a tag. The default is `HEAD`.
 - `--root` sets the services root.
 
-The command makes the frozen copy of that commit and prints the copy's folder. That folder is inside the services root.
-
-A copy can be left unfinished, for example if an earlier `freeze` was interrupted. You do not need to do anything special: run the same `apex code freeze` command again and it completes the copy, then prints the folder.
-
-```bash
-uv run apex code freeze            # freezes HEAD
-uv run apex code freeze main       # freezes the tip of a branch
-uv run apex code freeze v1.0       # freezes a tag
-```
-
-### 2. List the frozen copies: `apex code list`
-
-```bash
-uv run apex code list [--root ROOT]
-```
-
-This lists every frozen copy and shows what uses each one. Each copy is identified by its 12-character commit, a short form of the commit's ID. This is the value you give to `apex code remove`. Read the listing like this:
-
-- A copy that something uses (a job or a process) shows what uses it. Do not expect to be able to remove it.
-- A copy that shows nothing using it can be removed.
-
-Use the listing before removing anything.
-
-### 3. Remove a frozen copy: `apex code remove`
-
-```bash
-uv run apex code remove COMMIT [--root ROOT]
-```
-
-- `COMMIT` is required. It is the copy's 12-character commit, as shown by `apex code list`.
-- `--root` sets the services root.
-
-The command refuses to remove a copy while a job or a process uses it. In that case the copy is left in place.
-
-## Worked example
-
-Freeze the current commit. The command prints the copy's folder; note it:
+The command makes the frozen copy of the commit and prints the copy's folder. If a copy is incomplete, run the same command again: it completes the copy and prints the folder.
 
 ```bash
 uv run apex code freeze
+uv run apex code freeze main
+uv run apex code freeze v1.0
 ```
 
-List the copies to check that yours is there and to see what uses it:
+The first command freezes `HEAD`, the second a branch, the third a tag.
+
+### 2. List the copies: `apex code list`
 
 ```bash
 uv run apex code list
 ```
 
-Find your copy in the listing and copy its 12-character commit. If the listing shows that a job or a process still uses it, wait until that work has finished and list again. When nothing uses the copy any more, remove it (the value below is only an illustration; use one from your own listing):
+The listing shows the frozen copies, what uses each one, and the holds. The reason you gave to `apex code hold` is shown here too. Use `--root` if your copies are not in the default services root.
+
+The value you give to `apex code remove` is the copy's 12-character commit. Take it from this listing.
+
+### 3. Hold a commit's copies: `apex code hold`
+
+```bash
+uv run apex code hold HEAD --reason "Baseline for the history match"
+```
+
+- `commit` is required: a commit, branch or tag.
+- `--reason` is required. Say who needs the copies, and for what. `apex code list` shows it.
+- `--until` is optional. It is the last day the hold lasts, as `YYYY-MM-DD`. Without it, the hold lasts until you release it.
+- `--root` sets the services root.
+
+A hold keeps the commit's frozen copies, both here and on the hosts.
+
+```bash
+uv run apex code hold main --reason "Baseline for the history match" --until 2027-03-31
+```
+
+### 4. Release a hold: `apex code release`
+
+```bash
+uv run apex code release HEAD
+```
+
+`commit` is required: the held commit, or a branch or tag. After the release, the commit's copies follow the clean-ups' rules again. `--root` sets the services root.
+
+### 5. Remove a copy: `apex code remove`
 
 ```bash
 uv run apex code remove 0123456789ab
 ```
 
-If the copy is still in use, the command refuses and the copy stays. If it succeeds, run `apex code list` again and the copy is no longer shown.
+- `commit` is required. It is the copy's 12-character commit, as shown by `apex code list`.
+- `--root` sets the services root.
 
-If you keep your services somewhere other than the default, pass the same `--root` to every command:
+The command refuses to remove a copy while a job or a process uses it.
+
+## Worked example
+
+Freeze the current commit. The command prints the copy's folder:
+
+```bash
+uv run apex code freeze
+```
+
+Keep the copies while you work on a history match, until the end of March:
+
+```bash
+uv run apex code hold HEAD --reason "Baseline for the history match" --until 2027-03-31
+```
+
+Check the copy, what uses it and the hold:
+
+```bash
+uv run apex code list
+```
+
+When you are done, release the hold:
+
+```bash
+uv run apex code release HEAD
+```
+
+Then find the copy's 12-character commit in the listing and remove it (the value below is only an illustration; use one from your own listing):
+
+```bash
+uv run apex code remove 0123456789ab
+```
+
+If a job or a process still uses the copy, the command refuses. Run `apex code list` to see what uses it and try again once that work is done. If you use a services root other than the default, pass the same `--root` to every command:
 
 ```bash
 uv run apex code freeze main --root /data/apex-services
@@ -103,12 +136,19 @@ uv run apex code remove 0123456789ab --root /data/apex-services
 
 ## Pitfalls
 
-- **Removal is refused while the copy is in use.** If a job or a process uses the copy, `apex code remove` will not delete it. Check `apex code list` to see what uses it, and try again once it is finished.
-- **Use the 12-character commit for removal.** `apex code remove` takes the copy's 12-character commit from `apex code list`, not a branch or tag name.
-- **Keep `--root` consistent.** Each command works on one services root. If you freeze with a custom `--root` but list without it, you will look at a different root and the copy will not appear.
-- **`freeze` defaults to `HEAD`.** Without an argument it freezes the commit you currently have checked out. Name a branch, tag or commit if you want something else.
-- **An interrupted freeze is not lost work.** Run the same `apex code freeze` command again to complete the copy.
+- **`remove` is refused while the copy is in use.** Check `apex code list` for what uses it.
+- **`remove` takes the 12-character commit.** Copy it from `apex code list`.
+- **`hold` needs a reason.** Without `--reason` the command does not run.
+- **A hold without `--until` does not expire.** Run `apex code release` when nobody needs the copies any more.
+- **Keep `--root` consistent.** Each command works on one services root. If you freeze with a custom `--root` but list without it, you look at a different root and the copy does not appear.
+- **`freeze` defaults to `HEAD`.** Name a branch, tag or commit if you want something else.
 
 ## What to read next
 
-Continue with the other pages of the command-line guide (under `guide/cli/`) to see how jobs and processes use your frozen copies.
+- `apex run` starts a history-matching run from a TOML configuration. It takes the configuration as its argument. `--max-steps` stops it after that many analysis steps, and you can continue later with `apex resume`. `--progress` (on by default) shows progress on standard error, and `--no-progress` turns it off:
+
+```bash
+uv run apex run run.toml --max-steps 5
+```
+
+- In the `surrogate_designs` registry, the `run` plugin gives the forecasts a history-matching run already holds (`run_dir`). It starts no simulator runs, and it has no options of its own.

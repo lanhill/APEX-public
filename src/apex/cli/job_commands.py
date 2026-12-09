@@ -65,19 +65,75 @@ def code_freeze(
 
 @code_app.command("list")
 def code_list(root: Root = None) -> None:
-    """List the frozen copies, and what uses each."""
+    """List the frozen copies, what uses each, and the holds (apex code hold)."""
     service = ApexService(root)
     jobs = service.jobs.all_records()
     try:
         copies = service.code.copies()
     except ApexError as error:
         raise fail(error) from error
+    try:
+        holds = service.code.holds()
+    except ApexError as error:  # still list the copies: the clean-ups keep them all meanwhile
+        typer.echo(f"warning: {error}", err=True)
+        holds = {}
     if not copies:
         typer.echo(f"no frozen copies in {service.code.directory}")
     for copy in copies:
         users = service.code.in_use(copy.commit, jobs)
         state = f"in use: {', '.join(users)}" if users else "idle"
+        if copy.commit in holds:
+            state += f"; {holds[copy.commit].describe()}"
         typer.echo(f"{copy.commit}  {copy.subject[:70]}  [{state}]")
+    # A hold also keeps the hosts' copies (apex code remote list), with or without one here.
+    for commit in sorted(set(holds) - {c.commit for c in copies}):
+        typer.echo(f"{commit}  (no copy here)  [{holds[commit].describe()}]")
+
+
+@code_app.command("hold")
+def code_hold(
+    commit: Annotated[str, typer.Argument(help="A commit, branch or tag.")],
+    reason: Annotated[
+        str, typer.Option(help="Who needs its copies, and for what (shown by apex code list).")
+    ],
+    until: Annotated[
+        str | None,
+        typer.Option(help="The last day it holds (YYYY-MM-DD); default: until released."),
+    ] = None,
+    root: Root = None,
+) -> None:
+    r"""Keep a commit's frozen copies, here and on the hosts, until released.
+
+    For runs the clean-ups cannot see (started outside the job service, e.g. on a host with
+    the process executor) that outlast \[jobs] keep_code_days. It makes no copy.
+    """
+    import datetime as dt
+
+    try:
+        last = None if until is None else dt.date.fromisoformat(until)
+    except ValueError as error:
+        raise typer.BadParameter(f"--until {until!r} is not a date YYYY-MM-DD") from error
+    service = ApexService(root)
+    try:
+        hold = service.code.hold(commit, reason, last)
+    except ApexError as error:
+        raise fail(error) from error
+    here = "" if service.code.path(hold.commit).exists() else "  (no copy here)"
+    typer.echo(f"{hold.commit}  {hold.describe()}{here}")
+
+
+@code_app.command("release")
+def code_release(
+    commit: Annotated[str, typer.Argument(help="The held commit (or a branch or tag).")],
+    root: Root = None,
+) -> None:
+    """Release a hold: the commit's copies follow the clean-ups' rules again."""
+    service = ApexService(root)
+    try:
+        hold = service.code.release(commit)
+    except ApexError as error:
+        raise fail(error) from error
+    typer.echo(f"released {hold.commit} (was {hold.describe()})")
 
 
 @code_app.command("remove")

@@ -498,3 +498,68 @@ def test_a_copy_s_sync_keeps_uv_s_cache_out_of_the_home_folder(
     code_module.uv_sync(copy, [], tmp_path / "sync.log")
 
     assert seen["UV_CACHE_DIR"] == (given or str(tmp_path / "copies" / ".uv-cache"))
+
+
+def test_a_held_copy_outlives_keep_days_until_released(copies: tuple[CodeCopies, StubSync]) -> None:
+    """The bug (2026-12-07): the daily clean-up removed a copy that runs started on a host
+    with the process executor still used (no job, no executor or process here saw them).
+    A hold (the PI's choice, 2026-12-08) keeps it however old, until it is released; a dry
+    run says why each copy stays."""
+    code, _ = copies
+    assert code.repository is not None
+    commit = code.ensure().commit
+    _git(code.repository, "commit", "-q", "--allow-empty", "-m", "next")  # master moves on
+    _age(code, commit)
+    hold = code.hold(commit, "the revision's runs on a host")
+    assert hold.active()
+    assert code.held() == {commit}
+    assert code.collect(_none, keep_days=1) == []
+    assert code.path(commit).exists()
+    assert {c.commit: why for c, why in code.plan(_none, 1)} == {
+        commit: "held: the revision's runs on a host"
+    }
+    with pytest.raises(CodeError, match="is held"):
+        code.remove(commit, _none)  # by hand too: release it first
+    code.release(commit)
+    assert code.held() == frozenset()
+    assert [c.commit for c, why in code.plan(_none, 1) if why is None] == [commit]
+    assert [c.commit for c in code.collect(_none, keep_days=1)] == [commit]
+    assert not code.path(commit).exists()
+
+
+def test_a_hold_needs_a_reason_and_ends_on_its_last_day(
+    copies: tuple[CodeCopies, StubSync],
+) -> None:
+    import datetime as dt
+
+    from apex.services.code import CodeHold
+
+    code, _ = copies
+    commit = code.ensure().commit
+    with pytest.raises(CodeError, match="reason"):
+        code.hold(commit, "  ")
+    with pytest.raises(CodeError, match="has passed"):
+        code.hold(commit, "late", dt.date(2020, 1, 1))
+    with pytest.raises(CodeError, match="not held"):
+        code.release(commit)
+    today = dt.datetime.now(dt.UTC).date()
+    code.hold("HEAD", "until today", today)  # a ref resolves to its commit
+    assert code.holds()[commit].until == today.isoformat()
+    assert commit in code.held()
+    hold = CodeHold(commit, "r", "2026-01-01T00:00:00+00:00", "2026-01-31")
+    assert hold.active(dt.date(2026, 1, 31))
+    assert not hold.active(dt.date(2026, 2, 1))
+    assert "(expired)" in CodeHold(commit, "r", "x", "2000-01-01").describe()
+
+
+def test_an_unreadable_holds_file_stops_the_clean_up(copies: tuple[CodeCopies, StubSync]) -> None:
+    """Losing a held copy is worse than keeping an old one a day longer."""
+    code, _ = copies
+    assert code.repository is not None
+    commit = code.ensure().commit
+    _git(code.repository, "commit", "-q", "--allow-empty", "-m", "next")
+    _age(code, commit)
+    (code.directory / ".holds.json").write_text("{not json")
+    with pytest.raises(CodeError, match="unreadable"):
+        code.collect(_none, keep_days=1)
+    assert code.path(commit).exists()

@@ -350,3 +350,41 @@ def test_a_grant_approves_a_submission_of_its_client_and_experiment(
     bad = runner.invoke(app, ["submit", config, "--annotation", "experiment", "--root", str(root)])
     assert bad.exit_code != 0
     assert "key=value" in bad.output
+
+
+def test_code_hold_keeps_a_copy_through_gc_until_released(root: Path) -> None:
+    """``apex code hold``/``release`` with ``list`` and ``gc --code --dry-run`` (r1)."""
+    repo = root.parent / "repo"
+    frozen = apex("code", "freeze", "--root", str(root)).strip()
+    commit = Path(frozen).name
+    # The copy is no longer the newest of master, so only the hold keeps it.
+    (repo / "later.txt").write_text("later\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "later")
+    assert "[jobs] keep_code_days" in apex("code", "hold", "--help")
+
+    held = apex("code", "hold", commit, "--reason", "a paper's runs", "--root", str(root))
+    assert held.startswith(commit)
+    assert "held: a paper's runs" in held
+    assert "no copy here" not in held
+    assert "held: a paper's runs" in apex("code", "list", "--root", str(root))
+    dry = apex("gc", "--code", "--dry-run", "--root", str(root))
+    assert f"keeps {commit}: held: a paper's runs" in dry
+    refused = runner.invoke(app, ["code", "remove", commit, "--root", str(root)])
+    assert refused.exit_code != 0
+    assert "is held" in refused.output
+
+    assert "released" in apex("code", "release", commit, "--root", str(root))
+    assert "held" not in apex("code", "list", "--root", str(root))
+
+
+def test_code_list_warns_about_an_unreadable_holds_file(root: Path) -> None:
+    apex("code", "freeze", "--root", str(root))
+    code_dir = root.parent / "code"
+    (code_dir / ".holds.json").write_text("{not json")
+
+    result = runner.invoke(app, ["code", "list", "--root", str(root)])
+
+    assert result.exit_code == 0, result.output
+    assert "fix or delete it by hand" in result.output
+    assert "idle" in result.output

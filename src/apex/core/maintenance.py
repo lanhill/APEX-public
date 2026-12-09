@@ -29,6 +29,14 @@ class FrozenCopies(Protocol):
         """Return the commits always kept (the newest of ``master``)."""
         ...
 
+    def held(self) -> frozenset[str]:
+        """Return the commits a user holds (``apex code hold``): kept until released."""
+        ...
+
+    def kept(self) -> dict[str, str]:
+        """Return every commit always kept (heads and holds), with why."""
+        ...
+
     def in_use(self, commit: str, jobs: Iterable[dict[str, Any]]) -> list[str]:
         """Return what uses ``commit``'s copy."""
         ...

@@ -323,6 +323,14 @@ def register(app: typer.Typer) -> None:
             typer.echo(f"{verb} {len(removed)} frozen copies unused for {keep:g} days")
             for copy in removed:
                 typer.echo(f"  {copy.commit}  {copy.subject[:70]}")
+            if dry_run:  # and why each of the others stays
+                try:
+                    plan = service.code.plan(service.jobs.all_records, keep)
+                except ApexError as error:
+                    raise _fail(error) from error
+                for copy, why in plan:
+                    if why is not None:
+                        typer.echo(f"  keeps {copy.commit}: {why}")
             from apex.services.daemon import maintenance_context, run_maintenance
 
             context = maintenance_context(service.root, service.jobs.settings)

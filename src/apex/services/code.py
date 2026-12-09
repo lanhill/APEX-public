@@ -15,7 +15,9 @@ it: its command line names the copy, or its ``VIRTUAL_ENV`` is the copy's (``uv 
 --project``); a process tied to it only by its working directory is not seen. Processes are
 read from ``/proc``, never found with ``pgrep -f``, which matches itself. The clean-up
 (:meth:`CodeCopies.collect`) removes only copies with APEX's record, unused for
-``keep_days`` since their last pin.
+``keep_days`` since their last pin, and never a held one: ``apex code hold COMMIT --reason``
+keeps a commit's copies, here and on the hosts, until ``apex code release``, for
+runs no rule above sees (``.holds.json`` beside the copies).
 
 A pinned worker starts in an environment of the copy's (:func:`worker_spawn`): its
 interpreter, its ``VIRTUAL_ENV`` and ``bin/`` first on ``PATH`` (programs such as ``ert``
@@ -92,6 +94,36 @@ class CodeCopy:
     subject: str
     #: When it was last pinned (``None``: never by APEX, e.g. a copy made by hand).
     last_used: str | None = None
+
+
+@dataclass(frozen=True)
+class CodeHold:
+    """A user's hold on a commit: the clean-ups keep its copies until it is released.
+
+    For runs no clean-up rule sees (started outside the job service, e.g. on a host with
+    the process executor), which may last longer than ``[jobs] keep_code_days``.
+    """
+
+    commit: str
+    reason: str
+    created: str
+    #: The last day it holds (inclusive, ISO date; ``None``: until released).
+    until: str | None = None
+
+    def active(self, today: dt.date | None = None) -> bool:
+        """Return whether it still holds (an unreadable ``until`` holds: kept, not lost)."""
+        if self.until is None:
+            return True
+        try:
+            return dt.date.fromisoformat(self.until) >= (today or dt.datetime.now(dt.UTC).date())
+        except ValueError:
+            return True
+
+    def describe(self) -> str:
+        """Return a one-line description, e.g. for ``apex code list``."""
+        until = f" until {self.until}" if self.until else ""
+        state = "" if self.active() else " (expired)"
+        return f"held{until}{state}: {self.reason}"
 
 
 def uv_sync(copy: Path, extras: Sequence[str], log: Path) -> None:
@@ -545,7 +577,8 @@ class CodeCopies:
         Raises
         ------
         CodeError
-            If it is in use, holds files that are neither tracked nor ignored (someone's
+            If it is held (:meth:`hold`) or in use, holds files that are neither tracked
+            nor ignored (someone's
             work: removed by hand only), or there is no such copy.
         """
         path = self.path(commit)
@@ -559,6 +592,9 @@ class CodeCopies:
                 recent = True
             if unused_since is not None and recent:
                 raise CodeError(f"{path} was pinned at {used}, since the clean-up looked")
+            if commit in self.held():
+                raise CodeError(f"{path} is held ({self.holds()[commit].describe()}); "
+                                f"release it first: apex code release {commit}")  # fmt: skip
             users = self.in_use(commit, jobs())
             if users:
                 raise CodeError(f"{path} is in use ({', '.join(users)}); not removed")
@@ -568,6 +604,127 @@ class CodeCopies:
                 (self.directory / name).unlink(missing_ok=True)
         logger.info("removed the frozen copy %s", path,
                     extra={"event": "code_removed", "commit": commit})  # fmt: skip
+
+    # ------------------------------------------------------------------ holds
+
+    @property
+    def _holds_file(self) -> Path:
+        return self.directory / ".holds.json"
+
+    @contextmanager
+    def _holds_locked(self) -> Iterator[None]:
+        self.directory.mkdir(parents=True, exist_ok=True)
+        with (self.directory / ".holds.lock").open("a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+    def holds(self) -> dict[str, CodeHold]:
+        """Return every hold by commit, expired ones included.
+
+        Raises
+        ------
+        CodeError
+            If the holds file exists but cannot be read: a clean-up then fails (and keeps
+            everything) rather than lose a held copy.
+        """
+        try:
+            text = self._holds_file.read_text()
+        except FileNotFoundError:
+            return {}
+        except OSError as error:
+            raise CodeError(
+                f"cannot read the holds {self._holds_file}: {error}; fix or delete it "
+                "by hand (the clean-ups keep every copy until then)"
+            ) from error
+        try:
+            data = json.loads(text)
+            return {
+                str(commit): CodeHold(str(commit), str(entry["reason"]), str(entry["created"]),
+                                      None if entry.get("until") is None else str(entry["until"]))
+                for commit, entry in data.items()
+            }  # fmt: skip
+        except (ValueError, KeyError, TypeError, AttributeError) as error:
+            raise CodeError(
+                f"the holds {self._holds_file} are unreadable: {error}; fix or delete "
+                "it by hand (the clean-ups keep every copy until then)"
+            ) from error
+
+    def held(self) -> frozenset[str]:
+        """Return the commits a hold keeps now (an expired hold keeps nothing)."""
+        return frozenset(c for c, hold in self.holds().items() if hold.active())
+
+    def _commit_of(self, ref: str) -> str:
+        return ref if _COMMIT.match(ref) else self.resolve(ref)
+
+    def hold(self, ref: str, reason: str, until: dt.date | None = None) -> CodeHold:
+        """Hold ``ref``'s commit: every clean-up keeps its copies until :meth:`release`.
+
+        Here and on the hosts (the copies read the same holds). A commit already
+        held gets the new reason and date. No copy need exist yet. The hold is written under
+        the copy's own lock, so a removal here that has already started finishes first: a
+        copy that is gone when this returns was removed before the hold (``path(commit)``
+        tells). A host's removal already past its last check is not stopped.
+
+        Raises
+        ------
+        CodeError
+            If the reason is empty, the date has passed, or the commit cannot be resolved.
+        """
+        if not reason.strip():
+            raise CodeError("a hold needs a reason: who needs the copy, and for what")
+        if until is not None and until < dt.datetime.now(dt.UTC).date():
+            raise CodeError(f"the hold's last day {until.isoformat()} has passed")
+        commit = self._commit_of(ref)
+        until_text = None if until is None else until.isoformat()
+        hold = CodeHold(commit, reason.strip(), _now(), until_text)
+        # The copy's lock first (remove() holds it while it checks and deletes; it never
+        # takes the holds' lock, so the order cannot deadlock).
+        with self._locked(commit), self._holds_locked():
+            holds = self.holds()
+            holds[commit] = hold
+            self._write_holds(holds)
+        logger.info(
+            "held the frozen copies of %s: %s", commit, hold.reason,
+            extra={"event": "code_held", "commit": commit, "until": until_text},
+        )  # fmt: skip
+        return hold
+
+    def release(self, ref: str) -> CodeHold:
+        """Release ``ref``'s hold: its copies follow the clean-ups' rules again.
+
+        Raises
+        ------
+        CodeError
+            If the commit is not held.
+        """
+        commit = self._commit_of(ref)
+        with self._holds_locked():
+            holds = self.holds()
+            if commit not in holds:
+                raise CodeError(f"{commit} is not held")
+            hold = holds.pop(commit)
+            self._write_holds(holds)
+        logger.info("released the hold on %s", commit,
+                    extra={"event": "code_released", "commit": commit})  # fmt: skip
+        return hold
+
+    def _write_holds(self, holds: dict[str, CodeHold]) -> None:
+        data = {c: {"reason": h.reason, "created": h.created, "until": h.until}
+                for c, h in sorted(holds.items())}  # fmt: skip
+        tmp = self.directory / ".holds.json.tmp"
+        tmp.write_text(json.dumps(data, indent=1) + "\n")
+        tmp.replace(self._holds_file)  # atomic: a reader never sees half a file
+
+    def kept(self) -> dict[str, str]:
+        """Return the commits every clean-up keeps, with why: :meth:`heads` and holds."""
+        reasons = dict.fromkeys(self.heads(), "the newest of master or HEAD")
+        for commit, hold in self.holds().items():
+            if hold.active():
+                reasons[commit] = hold.describe()
+        return reasons
 
     def heads(self) -> frozenset[str]:
         """Return the commits the clean-up always keeps (up to three).
@@ -594,6 +751,38 @@ class CodeCopies:
         used = meta.get("last_used") or meta.get("created")
         return None if used is None else str(used)
 
+    def plan(
+        self,
+        jobs: Callable[[], Sequence[dict[str, Any]]],
+        keep_days: float,
+    ) -> list[tuple[CodeCopy, str | None]]:
+        """Return each copy with why the clean-up keeps it (``None``: it would go).
+
+        The rules of :meth:`collect`, without removing anything (its dry run).
+        """
+        cutoff = dt.datetime.now(dt.UTC) - dt.timedelta(days=keep_days)
+        keep = self.kept()
+        out: list[tuple[CodeCopy, str | None]] = []
+        for copy in self.copies():
+            if copy.commit in keep:
+                out.append((copy, keep[copy.commit]))
+                continue
+            if copy.last_used is None:
+                out.append((copy, "made by hand (no APEX record): removed by hand only"))
+                continue
+            try:
+                stale = _parse(copy.last_used) <= cutoff
+            except ValueError:
+                logger.warning("frozen copy %s: unreadable record; kept", copy.path)
+                out.append((copy, "unreadable record"))
+                continue
+            if not stale:
+                out.append((copy, f"pinned at {copy.last_used}, within {keep_days:g} days"))
+                continue
+            users = self.in_use(copy.commit, jobs())
+            out.append((copy, f"in use: {', '.join(users)}" if users else None))
+        return out
+
     def collect(
         self,
         jobs: Callable[[], Sequence[dict[str, Any]]],
@@ -605,25 +794,19 @@ class CodeCopies:
 
         Only copies APEX has pinned (with its record) are collected: one made by hand is
         someone's, and goes by hand (``apex code remove``). The newest of ``master``
-        (:meth:`heads`) is always kept. Returns those removed.
+        (:meth:`heads`) and held commits (:meth:`hold`) are always kept. Returns those
+        removed (with ``dry_run``, those that would be; :meth:`plan` says why the others
+        stay).
         """
         cutoff = dt.datetime.now(dt.UTC) - dt.timedelta(days=keep_days)
         removed = []
-        keep = self.heads()
-        for copy in self.copies():
-            if copy.commit in keep:
-                continue
-            try:
-                stale = copy.last_used is not None and _parse(copy.last_used) <= cutoff
-            except ValueError:
-                logger.warning("frozen copy %s: unreadable record; kept", copy.path)
-                continue
-            if not stale or self.in_use(copy.commit, jobs()):
+        for copy, reason in self.plan(jobs, keep_days):
+            if reason is not None:
                 continue
             if not dry_run:
                 try:
                     self.remove(copy.commit, jobs, unused_since=cutoff)
-                except CodeError as error:  # in use since the check: kept
+                except CodeError as error:  # in use or held since the check: kept
                     logger.info("kept %s: %s", copy.path, error)
                     continue
             removed.append(copy)

@@ -168,11 +168,15 @@ A job can instead be **pinned** to a commit. It then runs from a **frozen copy**
 ```bash
 uv run apex code freeze [COMMIT]        # make (or complete) a commit's copy; prints its folder
 uv run apex code list                   # the copies, and the jobs or processes using each
-uv run apex code remove COMMIT          # refused while a job or a process uses it
+uv run apex code remove COMMIT          # refused while a job or a process uses it, or it is held
+uv run apex code hold COMMIT --reason TEXT [--until YYYY-MM-DD]   # keep its copies until released
+uv run apex code release COMMIT         # the clean-up's rules apply again
 uv run apex gc --code [--dry-run]       # remove copies not pinned for [jobs] keep_code_days, and unused
 ```
 
 The service also removes unused copies daily: those no queued or running job pins and no process runs, last pinned more than `keep_code_days` (2) ago. The newest of `master` is always kept. Only copies APEX made are removed, and never one holding files git does not know; a copy you made by hand goes by hand. A resume pinned to a removed commit makes its copy again (a few minutes). A copy takes about 2 GB, most of it the environment.
+
+The clean-up cannot see runs started outside the job service from a copy's interpreter elsewhere (for example on another machine). If such runs outlast `keep_code_days`, hold their commit: `apex code hold COMMIT --reason "who needs it, for what"` keeps its copies until `apex code release COMMIT` (or the last day given with `--until`). `apex code list` shows the holds, and `apex gc --code --dry-run` says why each copy stays. A hold makes no copy; the holds are kept in `.holds.json` beside the copies.
 
 ## Settings (`service.toml`)
 
