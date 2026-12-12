@@ -304,6 +304,8 @@ def test_the_service_writes_theta_and_its_record(tmp_path: Path) -> None:
     assert written["theta_sha256"] == hashlib.sha256(theta.tobytes()).hexdigest()
     assert written["theta_sha256"] == again["theta_sha256"]
     assert written["weighting"] == "inverse_variance"
+    assert written["inputs"] == "physics"  # what theta* was fitted to
+    assert written["inputs_statistics_sha256"] is None
     assert len(written["iterate_sha256"]) == len(written["config_sha256"]) == 64
     for field in ("seed", "epochs", "final_loss", "loss_history", "wall_clock_s", "host",
                   "cpu_model", "threads", "torch", "numpy"):  # fmt: skip

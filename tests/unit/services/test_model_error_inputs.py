@@ -57,6 +57,17 @@ def test_a_run_without_pg_lstm_is_refused(tmp_path: Path, monkeypatch: pytest.Mo
         model_error_inputs.write_input_statistics(tmp_path, tmp_path / "s.npz")
 
 
+@pytest.mark.parametrize("inputs", ["standardized", "noise", "time", "own"])
+def test_a_run_whose_inputs_are_not_raw_physics_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inputs: str
+) -> None:
+    options = {"producers": ["P1"], "inputs": inputs, "inputs_statistics_file": "s.npz"}
+    config = SimpleNamespace(model_error=SimpleNamespace(name="pg_lstm", options=options))
+    monkeypatch.setattr(composition, "snapshot_config", lambda _: config)
+    with pytest.raises(ConfigError, match="inputs = 'physics'"):
+        model_error_inputs.write_input_statistics(tmp_path, tmp_path / "s.npz")
+
+
 def test_non_finite_forecasts_are_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     keys = [DataKey("t0", "WBHP:I1")]
     options = {"injectors": ["I1"]}  # injector_data by default: WBHP

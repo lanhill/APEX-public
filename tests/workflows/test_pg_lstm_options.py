@@ -6,6 +6,7 @@ residual kept (``shut_wells = "ignore"``) and a superset of the moved data with 
 zeroed. Inputs are planted block states, so nothing is simulated.
 """
 
+import dataclasses
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -279,6 +280,59 @@ def test_shuffled_permutes_the_physics_inputs_report_times(tmp_path: Path) -> No
     np.testing.assert_array_equal(shuffled.features(states)[1], rows[perm])
 
 
+def test_standardized_is_the_physics_inputs_per_slot_z_score(tmp_path: Path) -> None:
+    physics = _model(tmp_path)
+    stats = _statistics(tmp_path, physics)
+    standardized = _model(tmp_path, inputs="standardized", inputs_statistics_file=stats)
+    assert standardized.n_params == physics.n_params  # the same network sizes
+    states = _States(seed=5)
+    stored = np.load(stats)
+    for w, x, z in zip(
+        physics.wells, physics.features(states), standardized.features(states), strict=True
+    ):
+        mean, std = stored[f"{w.name}:mean"], stored[f"{w.name}:std"]
+        np.testing.assert_allclose(z, (x - mean) / std, rtol=1e-14, atol=0.0)
+    # Padding (well_features' zeros for a block not perforated at a time, or inactive: every
+    # feature of the block 0) stays 0, not -mean / std; a lone 0 of a perforated block (a
+    # true value, e.g. SGAS) is standardized like any other.
+    well = standardized.wells[0]
+    blocks = len(well.blocks)
+    x = physics.features(states)[0].copy()
+    x[1, 0::blocks] = 0.0  # block 0 at step 2: padding
+    x[3, 1] = 0.0  # block 1's first feature at step 4: a true 0
+    z = standardized._standardized(well, x)
+    mean, std = stored["P1:mean"], stored["P1:std"]
+    np.testing.assert_array_equal(z[1, 0::blocks], 0.0)
+    assert np.all(mean[blocks::blocks] != 0.0)  # where -mean / std would not be 0
+    assert z[3, 1] == pytest.approx(-mean[1] / std[1], rel=1e-14)
+    padded = np.zeros_like(x, dtype=bool)
+    padded[1, 0::blocks] = True
+    np.testing.assert_allclose(z[~padded], ((x - mean) / std)[~padded], rtol=1e-14, atol=0.0)
+    # A block the layout marks unperforated is padding whatever its values.
+    unperforated = dataclasses.replace(well, perforated=well.perforated.copy())
+    unperforated.perforated[2, 1] = False
+    np.testing.assert_array_equal(
+        standardized._standardized(unperforated, physics.features(states)[0])[2, 1::blocks], 0.0
+    )
+    # The member's states matter (unlike noise and time).
+    other = standardized.features(_States(seed=6))
+    assert not np.array_equal(other[0], standardized.features(states)[0])
+
+
+def test_standardized_zeroes_a_slot_constant_over_the_prior(tmp_path: Path) -> None:
+    physics = _model(tmp_path)
+    arrays = dict(np.load(_statistics(tmp_path, physics)))
+    arrays["P1:std"] = arrays["P1:std"].copy()
+    arrays["P1:std"][:3] = 0.0
+    flat = tmp_path / "flat.npz"
+    np.savez(flat, **arrays)
+    z = _model(tmp_path, inputs="standardized", inputs_statistics_file=flat)
+    x = z.features(_States(seed=5))[0]
+    assert np.all(np.isfinite(x))
+    np.testing.assert_array_equal(x[:, :3], 0.0)
+    assert np.any(x[:, 3:] != 0.0)
+
+
 def test_own_reads_the_wells_outputs_and_refuses_states_without_them(tmp_path: Path) -> None:
     stats = _statistics(tmp_path, _model(tmp_path))
     own = _model(tmp_path, inputs="own", inputs_statistics_file=stats)
@@ -310,6 +364,11 @@ def test_own_reads_the_wells_outputs_and_refuses_states_without_them(tmp_path: P
     ("options", "message"),
     [
         ({"inputs": "noise"}, "need inputs_statistics_file"),
+        ({"inputs": "standardized"}, "need inputs_statistics_file"),
+        (
+            {"inputs": "standardized", "inputs_statistics_file": "x.npz", "phases": ["oil", "gas"]},
+            "phases with gas",
+        ),
         ({"inputs": "time"}, "need inputs_statistics_file"),
         ({"inputs": "shuffled", "inputs_statistics_file": "x.npz"}, "need inputs_statistics_file"),
         ({"inputs": "random"}, "inputs must be"),
@@ -351,3 +410,64 @@ def test_physics_input_statistics_come_from_a_runs_saved_inputs(tmp_path: Path) 
              auxiliary_predicted=np.zeros((1, 2)))  # fmt: skip
     with pytest.raises(ConfigError, match="save_inputs"):
         physics_input_statistics(empty)
+
+
+def test_standardized_inputs_of_the_prior_have_unit_statistics(tmp_path: Path) -> None:
+    """Statistics from saved physics inputs, then standardized: each live slot over the prior
+    has mean 0 and std 1; a slot constant over the prior (the grid's DX, whose ``np.std`` is
+    the mean's rounding error rather than 0) is 0, not a constant +-1."""
+    physics = _model(tmp_path)
+    members = [_States(seed=s) for s in range(6)]
+    for m in members:
+        m.statics["DX"] = np.full(3, 56.3)  # the grid: the same in every member
+    features = [physics.features(m) for m in members]  # member -> well -> (steps, slots)
+    keys, rows = [], []
+    for w, well in enumerate(physics.wells):
+        for t, date in enumerate(DATES):
+            for j in range(features[0][w].shape[1]):
+                keys.append(f"MEC:X{j}:{well.name}@{date}")
+                rows.append([f[w][t, j] for f in features])
+    run = tmp_path / "run"
+    (run / "checkpoints").mkdir(parents=True)
+    np.savez(run / "checkpoints" / "iter_0.npz", auxiliary_keys=np.array(keys),
+             auxiliary_predicted=np.array(rows))  # fmt: skip
+    stats = tmp_path / "prior.npz"
+    np.savez(stats, **physics_input_statistics(run))  # type: ignore[arg-type]
+    model = _model(tmp_path, inputs="standardized", inputs_statistics_file=stats)
+    for w, well in enumerate(model.wells):
+        z = np.stack([model.features(m)[w] for m in members])  # (members, steps, slots)
+        blocks = len(well.blocks)
+        dx = np.arange(z.shape[2]) // blocks == 0  # DX is the first static feature
+        np.testing.assert_array_equal(z[:, :, dx], 0.0)
+        live = z[:, :, ~dx].reshape(-1, int((~dx).sum()))
+        np.testing.assert_allclose(live.mean(axis=0), 0.0, atol=1e-12)
+        np.testing.assert_allclose(live.std(axis=0), 1.0, rtol=1e-12)
+
+
+def test_additive_residuals_are_unchanged(tmp_path: Path) -> None:
+    """The additive correction (commit c9d3b1dc's values).
+
+    ``tests/data/reference/mec_pg_lstm_additive.npz`` (README there): reproduced byte for
+    byte on the workstation; compared within float32 rounding, as other CPUs may round the
+    networks' float32 arithmetic differently.
+    """
+    stored = np.load(Path(__file__).parents[1] / "data/reference/mec_pg_lstm_additive.npz")
+    path = tmp_path / "Hist"
+    path.write_text(SCHEDULE)
+    keys = _keys()
+    every = keys + [DataKey(k.time, RESIDUAL_PREFIX + k.datatype) for k in keys]
+    for shut in ("zero", "ignore"):
+        for cell in ("lstm", "gru"):
+            for inputs in ("physics", "shuffled"):
+                model = PGLSTMModel(schedule_file=path, report_steps=STEPS, producers=["P1"],
+                                    injectors=["I1"], hidden_size=5, shut_wells=shut, cell=cell,
+                                    inputs=inputs, report_dates=DATES)  # fmt: skip
+                model.fit(
+                    ObservationSet(keys, np.linspace(1.0, 2.0, len(keys)), np.ones(len(keys)))
+                )
+                theta = np.random.default_rng(7).normal(0, 2, (model.n_params, 6))
+                found = np.stack([model.state_residuals(_States(seed=j), theta[:, j], every)
+                                  for j in range(6)])  # fmt: skip
+                np.testing.assert_allclose(
+                    found, stored[f"{shut}-{cell}-{inputs}"], rtol=1e-6, atol=1e-7
+                )

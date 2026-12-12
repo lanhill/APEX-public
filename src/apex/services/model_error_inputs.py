@@ -29,14 +29,24 @@ def write_input_statistics(run_dir: Path, output: Path, iteration: int = 0) -> l
     Raises
     ------
     ConfigError
-        If the run has no ``pg_lstm`` model, no saved inputs, or no forecast of a well's
-        output.
+        If the run has no ``pg_lstm`` model, ran it with ``inputs`` other than ``"physics"``
+        or ``"shuffled"``, has no saved inputs, or has no forecast of a well's output.
     """
     config = composition.snapshot_config(RunDirectory(run_dir))
     if config.model_error is None or config.model_error.name != "pg_lstm":
         raise ConfigError(f"{run_dir} ran without [model_error] pg_lstm")
-    arrays = physics_input_statistics(run_dir, iteration)
     options = config.model_error.options
+    inputs = str(options.get("inputs", "physics"))
+    if inputs not in ("physics", "shuffled"):
+        # The saved inputs are what the networks saw: statistics of another mode's inputs
+        # (standardized, noise, ...) are not the physics slots' and would scale every
+        # control, and "standardized" itself, wrongly. Shuffled inputs are the physics ones
+        # with the report times permuted, so their per-slot statistics are the same.
+        raise ConfigError(
+            f"{run_dir} ran pg_lstm with inputs = {inputs!r}: the statistics are the raw "
+            "physics inputs', so write them from a run of the prior with inputs = 'physics'"
+        )
+    arrays = physics_input_statistics(run_dir, iteration)
     outputs = {
         str(w): [str(o) for o in options.get("producer_data", PRODUCER_DATA)]
         for w in options.get("producers", ())

@@ -23,7 +23,10 @@ Differences: ``shut_wells`` chooses between Luo (2026)'s zero residual for a shu
 """
 
 import datetime as dt
+import fnmatch
 import itertools
+import logging
+import math
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
@@ -31,6 +34,12 @@ from typing import Literal
 import numpy as np
 from numpy.typing import NDArray
 
+from apex.algorithms.model_error.bounded import (
+    OTHER,
+    classify_producer,
+    injector_bhp,
+    producer_outputs,
+)
 from apex.algorithms.model_error.lstm import Cell, WellNetwork, well_residuals
 from apex.core.case_state import CaseStateReaderFactory, CornerGeometryReader, WellsReader
 from apex.core.errors import ConfigError, SimulationError
@@ -39,21 +48,36 @@ from apex.core.plugins import model_error_models
 from apex.core.simulation import BlockStates, StepStates, WellVectorStates
 from apex.domain.observations import DataKey, ObservationSet
 from apex.domain.wells import STATIC, WellSchedule
+from apex.simulation.deck import case_folder, history_settings
 from apex.simulation.model_error import (
     INPUT_PREFIX,
     RESIDUAL_PREFIX,
     CaseFiles,
+    ProducerControls,
     ReaderDatedStates,
     feature_names,
+    producer_controls,
     well_features,
     well_schedules,
 )
 
 __all__ = ["PGLSTMModel"]
 
+logger = logging.getLogger(__name__)
+
 ShutWells = Literal["zero", "ignore"]
+#: How the networks' outputs correct the simulated data.
+Correction = Literal["additive", "control_aware"]
+#: The data types ``correction = "control_aware"`` corrects, per kind of well.
+CONTROL_AWARE_DATA = {"producer": ("WOPR", "WBHP", "WWCT"), "injector": ("WBHP",)}
+#: The deck simulators whose history controls ``"control_aware"`` reads from the deck.
+CONTROL_AWARE_SIMULATORS = ("opm_flow", "eclipse")
+#: The largest ``bound_scale_*``: a shift's factor ``e^{c z}`` stays within ``e^{+-20}``.
+MAX_BOUND_SCALE = 20.0
+#: The pressure unit of each unit system's summary (checked against each case's INIT).
+PRESSURE_UNITS = {"metric": "bar", "field": "psia"}
 #: The networks' inputs.
-Inputs = Literal["physics", "noise", "shuffled", "time", "own"]
+Inputs = Literal["physics", "standardized", "noise", "shuffled", "time", "own"]
 #: The data types a producer's and an injector's network corrects by default.
 PRODUCER_DATA = ("WOPR", "WBHP", "WWCT")
 INJECTOR_DATA = ("WBHP",)
@@ -80,6 +104,11 @@ class PGLSTMModel:
     inputs
         The networks' inputs (the MEC revision's controls, comments C2
         and C4): ``"physics"`` (default) the Peaceman features at the perforated blocks;
+        ``"standardized"`` the same features standardized per slot, ``(x - mean) / std``
+        with the slot's mean and std from ``inputs_statistics_file``, 0 where the well's
+        layout leaves the block unperforated (or it is inactive) and in a slot constant over
+        the prior (std within ``CONSTANT_RTOL`` of its mean), so the network's input layer
+        sees values of order 1 rather than raw units; not with gas in ``phases``;
         ``"noise"`` seeded Gaussian values of the physics inputs' size, identical for every
         member (so ``r`` depends on ``theta`` alone, with as many parameters), a static
         slot (``DX``... ``PORO``) one value per well and slot, a dynamic slot one per report
@@ -89,8 +118,8 @@ class PGLSTMModel:
         times (the physics inputs' size and scale, one effective input); ``"own"`` the well's
         own simulated outputs (its ``producer_data`` or ``injector_data`` from the summary;
         a deck's run only), standardized by the prior's and scaled to the well's median
-        physics-slot std. ``"noise"``, ``"time"`` and ``"own"`` read
-        ``inputs_statistics_file``; the physics inputs stay raw, as the method's.
+        physics-slot std. ``"standardized"``, ``"noise"``, ``"time"`` and ``"own"`` read
+        ``inputs_statistics_file``; ``"physics"`` stays raw, as the method's.
     inputs_seed
         The seed of ``"noise"`` and ``"shuffled"`` (default 0).
     inputs_statistics_file
@@ -130,6 +159,35 @@ class PGLSTMModel:
         Also answer the inputs, ``MEC:X<j>:<well>`` at each report date (feature ``j`` of
         the well's inputs), saved with the residuals: a run of the prior gives a per-step
         prior's sequential pass its inputs.
+    correction
+        ``"additive"`` (default, the method's): ``y = g + u (2 s - 1)``. ``"control_aware"``
+        (:mod:`apex.algorithms.model_error.bounded`): bounded
+        corrections by each producer's active control, read from the simulated BHP against
+        the floor; a history producer's liquid-rate target and BHP floor come from the
+        schedule (``WCONHIST`` under ``WHISTCTL LRAT``, the default 1 atm limit), the deck's
+        unit system and ``WHISTCTL`` from its template; the stored residual is ``y - g``.
+        A shut producer's rates are left as simulated whatever ``shut_wells`` says (its
+        BHP, measured, is corrected). Needs ``schedule_file``, a deck simulator (``opm_flow``,
+        ``eclipse``) whose summary holds every producer's ``WOPR``, ``WWCT`` and ``WBHP``,
+        producers' data among those and injectors' ``WBHP`` only. A member cannot switch
+        control: where ``g`` and the truth differ in their active control, that model
+        error is not corrected.
+    bound_scale_wopr, bound_scale_wwct, bound_scale_wbhp
+        ``"control_aware"``: the bound ``c`` of each type's shift ``r' = c (2 s - 1)``: on
+        the logit scale of the liquid rate's share of its target (``WOPR`` at the floor) and
+        of the water cut (``ln 2`` each, odds at most doubled or halved), on the log scale of
+        the BHP above its floor (``0.05``, about +-5 %; an injector's above 0).
+    floor_tolerance
+        ``"control_aware"``: a producer is at its floor ``F`` when ``|g_bhp - F| <=
+        floor_tolerance F`` (default ``1e-3``).
+    target_tolerance
+        ``"control_aware"``: a producer above its floor is on its target ``T`` when its
+        simulated liquid rate is within ``target_tolerance T`` of it (default ``1e-3``);
+        one in neither state has its rates left as simulated (counted in the log).
+    reach_sigmas
+        ``"control_aware"``: an observation outside its bounds (which no corrected value can
+        reach) by more than this many of its standard deviations is refused; one within
+        them (noise, e.g. a BHP a little below the floor) is counted in a warning (default 3).
 
     Raises
     ------
@@ -157,6 +215,13 @@ class PGLSTMModel:
         report_dates: TextList = (),
         causal_mask: bool = False,
         save_inputs: bool = False,
+        correction: Correction = "additive",
+        bound_scale_wopr: float = math.log(2.0),
+        bound_scale_wwct: float = math.log(2.0),
+        bound_scale_wbhp: float = 0.05,
+        floor_tolerance: float = 1e-3,
+        target_tolerance: float = 1e-3,
+        reach_sigmas: float = 3.0,
     ) -> None:
         if not producers and not injectors:
             raise ValueError("pg_lstm needs at least one producer or injector")
@@ -171,14 +236,23 @@ class PGLSTMModel:
         self.case_state_reader: CaseStateReaderFactory | None = None
         self.report_steps = tuple(steps)
         self.shut_wells: ShutWells = shut_wells
-        if inputs not in ("physics", "noise", "shuffled", "time", "own"):
+        if inputs not in ("physics", "standardized", "noise", "shuffled", "time", "own"):
             raise ValueError(
-                f"inputs must be 'physics', 'noise', 'shuffled', 'time' or 'own', got {inputs!r}"
+                "inputs must be 'physics', 'standardized', 'noise', 'shuffled', 'time' or "
+                f"'own', got {inputs!r}"
             )
         if (inputs in SCALED_INPUTS) != (inputs_statistics_file is not None):
             raise ValueError(
-                "pg_lstm: inputs = 'noise', 'time' and 'own' need inputs_statistics_file, and "
-                "only they take one"
+                "pg_lstm: inputs = 'standardized', 'noise', 'time' and 'own' need "
+                "inputs_statistics_file, and only they take one"
+            )
+        if inputs == "standardized" and "gas" in [str(p).lower() for p in phases]:
+            # physics_input_statistics drops every 0 as padding, but a gas feature is truly
+            # 0 at a perforated block before gas arrives, and would then be standardized
+            # to -mean/std over the gas-present entries alone.
+            raise ValueError(
+                "pg_lstm: inputs = 'standardized' does not take phases with gas yet: the "
+                "input statistics leave out the true zeros of gas features"
             )
         self.inputs: Inputs = inputs
         self.inputs_seed = int(inputs_seed)
@@ -214,12 +288,176 @@ class PGLSTMModel:
             )
         self.causal_mask = bool(causal_mask)
         self.save_inputs = bool(save_inputs)
+        self._schedule_files: list[Path] = []
+        if schedule_file is not None:
+            self._schedule_files = [Path(schedule_file)]
+            if initial_schedule_file is not None:
+                self._schedule_files.insert(0, Path(initial_schedule_file))
+        self.correction: Correction = correction
+        self.bound_scales = {
+            "WOPR": float(bound_scale_wopr),
+            "WWCT": float(bound_scale_wwct),
+            "WBHP": float(bound_scale_wbhp),
+        }
+        self.floor_tolerance = float(floor_tolerance)
+        self.target_tolerance = float(target_tolerance)
+        self.reach_sigmas = float(reach_sigmas)
+        self.controls: dict[str, ProducerControls] | None = None
+        self.unit_system = "metric"  # the deck's, set with the controls
+        self._check_correction()
         for name, wanted in (("causal_mask", self.causal_mask), ("save_inputs", self.save_inputs)):
             if wanted and not self.report_dates:
                 raise ValueError(
                     f"pg_lstm: {name} needs report_dates, the ISO date of each of the "
                     f"{len(steps)} report steps"
                 )
+
+    def _check_correction(self) -> None:
+        """Refuse ``correction`` values and combinations it does not support (revision 12)."""
+        if self.correction not in ("additive", "control_aware"):
+            raise ValueError(
+                f"correction must be 'additive' or 'control_aware', got {self.correction!r}"
+            )
+        if self.correction == "additive":
+            return
+        if not self._schedule_files:
+            raise ValueError(
+                "pg_lstm: correction = 'control_aware' reads the history controls from the "
+                "deck's schedule: give schedule_file"
+            )
+        for name, kind, outputs in self.well_specs:
+            extra = [o for o in outputs if o not in CONTROL_AWARE_DATA[kind]]
+            if extra:
+                raise ValueError(
+                    f"pg_lstm: correction = 'control_aware' corrects a {kind}'s "
+                    f"{', '.join(CONTROL_AWARE_DATA[kind])} only, not {name}'s {extra}"
+                )
+            if kind == "producer" and "WWCT" in outputs and "WOPR" not in outputs:
+                # The oil rate follows the corrected water cut (the liquid rate is the
+                # target): an uncorrected WOPR would break that identity.
+                raise ValueError(
+                    f"pg_lstm: correction = 'control_aware' corrects {name}'s WOPR with its "
+                    "WWCT: give producer_data both, or neither"
+                )
+        for datatype, scale in self.bound_scales.items():
+            # c <= MAX_BOUND_SCALE keeps e^{c z} far from overflow (e^20 ~ 5e8).
+            if not (math.isfinite(scale) and 0 < scale <= MAX_BOUND_SCALE):
+                raise ValueError(
+                    f"pg_lstm: bound_scale_{datatype.lower()} must be in (0, "
+                    f"{MAX_BOUND_SCALE:g}], got {scale}"
+                )
+        for name, tolerance in (
+            ("floor_tolerance", self.floor_tolerance),
+            ("target_tolerance", self.target_tolerance),
+        ):
+            if not (0 < tolerance < 1):
+                raise ValueError(f"pg_lstm: {name} must be in (0, 1), got {tolerance}")
+        if not (math.isfinite(self.reach_sigmas) and self.reach_sigmas >= 0):
+            raise ValueError(f"pg_lstm: reach_sigmas must be >= 0, got {self.reach_sigmas}")
+
+    @property
+    def control_aware(self) -> bool:
+        """Whether the correction is ``"control_aware"``."""
+        return self.correction == "control_aware"
+
+    @property
+    def needs_case_summary(self) -> bool:
+        """Whether the residuals read the run's summary vectors (a deck run's, not a proxy's)."""
+        return self.control_aware
+
+    def check_simulator(self, name: str, options: dict[str, object]) -> None:
+        """Read the deck's history controls for ``"control_aware"`` (revision 12).
+
+        Nothing for the additive correction. Otherwise the deck's unit system and
+        ``WHISTCTL`` from its template (:func:`~apex.simulation.deck.history_settings`),
+        then each producer's target and floor (:meth:`use_history_settings`).
+
+        Raises
+        ------
+        ValueError
+            If the simulator is not a deck simulator, the template's unit system or
+            ``WHISTCTL`` cannot be read from its text, or the controls are refused.
+        """
+        if not self.control_aware:
+            return
+        if name not in CONTROL_AWARE_SIMULATORS:
+            raise ValueError(
+                f"correction = 'control_aware' reads a deck's history controls; the {name!r} "
+                f"simulator is not one of {', '.join(CONTROL_AWARE_SIMULATORS)}"
+            )
+        template = options.get("deck_template_file")
+        if not isinstance(template, str):
+            raise ValueError(
+                "correction = 'control_aware' reads the deck's unit system and WHISTCTL from "
+                "its deck_template_file"
+            )
+        settings = history_settings(Path(template), case_folder(options))
+        if settings.unit_system is None or settings.templated:
+            raise ValueError(
+                "correction = 'control_aware': the deck's unit system or WHISTCTL is "
+                "templated or defaulted (inside a Mako block, an expression or 1*), so it "
+                "cannot be read"
+            )
+        producers = [n for n, kind, _ in self.well_specs if kind == "producer"]
+        for well in settings.controlled_wells:
+            matched = [p for p in producers if p == well or fnmatch.fnmatchcase(p, well)]
+            if matched or well.startswith("*") or "$" in well:
+                raise ValueError(
+                    f"correction = 'control_aware': the deck has a WCONPROD or WELTARG record "
+                    f"for {well!r} ({', '.join(matched) or 'a well list or templated'}), "
+                    "which could change a history producer's target or BHP limit; only "
+                    "WCONHIST history controls "
+                    "with the default limit are read"
+                )
+        if settings.unread:
+            # Brugge's deck includes its files by templated paths: what is there is read
+            # through schedule_file (and initial_schedule_file) only.
+            logger.warning(
+                "pg_lstm control_aware: %d part(s) of the deck's text were not read (e.g. %s); "
+                "a WCONPROD, WELTARG or WHISTCTL there is not seen, only schedule_file's",
+                len(settings.unread),
+                settings.unread[0],
+            )
+        if settings.after_history:
+            raise ValueError(
+                "correction = 'control_aware': the deck sets WHISTCTL after a WCONHIST "
+                "record, whose control mode before it is its own; set WHISTCTL before the "
+                "history"
+            )
+        if len(set(settings.history_control)) > 1:
+            raise ValueError(
+                "correction = 'control_aware': the deck sets WHISTCTL to different modes "
+                f"{list(settings.history_control)}; one mode is supported"
+            )
+        self.use_history_settings(settings.unit_system, settings.history_control)
+
+    def use_history_settings(self, unit_system: str, history_control: Sequence[str]) -> None:
+        """Read each producer's liquid-rate target and BHP floor from the schedule.
+
+        Parameters
+        ----------
+        unit_system
+            The deck's, ``"metric"`` or ``"field"``.
+        history_control
+            The deck's ``WHISTCTL`` modes, in order.
+
+        Raises
+        ------
+        ValueError
+            As :func:`~apex.simulation.model_error.producer_controls`.
+        """
+        producers = [name for name, kind, _ in self.well_specs if kind == "producer"]
+        self.unit_system = unit_system
+        self.controls = {
+            c.name: c
+            for c in producer_controls(
+                self._schedule_files,
+                self.report_steps,
+                producers,
+                unit_system=unit_system,
+                history_control=history_control,
+            )
+        }
 
     @property
     def needs_well_layout(self) -> bool:
@@ -305,11 +543,15 @@ class PGLSTMModel:
                     raise ValueError(
                         f"pg_lstm: {key} is not at one of the report dates {self.report_dates}"
                     )
-                k = well.outputs.index(output)
                 mask[part.start : part.start + recurrent, i] = True
                 head = part.start + recurrent + t * (o * h + o)
-                mask[head + k * h : head + (k + 1) * h, i] = True  # row k of fc_t.weight
-                mask[head + o * h + k, i] = True  # fc_t.bias[k]
+                heads = [well.outputs.index(output)]
+                if self.control_aware and output == "WOPR" and "WWCT" in well.outputs:
+                    # Revision 12: the oil rate follows the corrected water cut.
+                    heads.append(well.outputs.index("WWCT"))
+                for k in heads:
+                    mask[head + k * h : head + (k + 1) * h, i] = True  # row k of fc_t.weight
+                    mask[head + o * h + k, i] = True  # fc_t.bias[k]
         return mask
 
     @property
@@ -317,9 +559,18 @@ class PGLSTMModel:
         """Return the ``(keyword, well)`` vectors the deck's summary must hold for the inputs.
 
         Every well's ``WBHP``, for its feature ``PRESS_DIFF`` (the well's bottom-hole
-        pressure minus each perforated block's pressure), whether or not it is observed.
+        pressure minus each perforated block's pressure), whether or not it is observed;
+        with ``"control_aware"`` also every producer's ``WOPR`` and ``WWCT`` (revision 12).
         """
-        return [("WBHP", well.name) for well in self.wells]
+        vectors = [("WBHP", well.name) for well in self.wells]
+        if self.control_aware:
+            vectors += [
+                (keyword, well.name)
+                for keyword in ("WOPR", "WWCT")
+                for well in self.wells
+                if well.kind == "producer"
+            ]
+        return vectors
 
     @property
     def n_params(self) -> int:
@@ -349,6 +600,8 @@ class PGLSTMModel:
                 if not values:
                     raise ValueError(f"pg_lstm: no observation of {datatype}")
                 scales[datatype] = 0.9999 * float(max(values))
+                if self.control_aware:
+                    continue  # revision 12: u is not used (reachability is checked below)
                 if scales[datatype] <= 0:
                     # u (2 s - 1) with u <= 0 would give no residual, or one of the wrong
                     # sign (Luo 2026's |d_max| agrees with max d only for d >= 0).
@@ -356,7 +609,70 @@ class PGLSTMModel:
                         f"pg_lstm: {datatype}'s observations are never positive, so its "
                         "residual scale 0.9999 max(d_obs) is not positive; leave it out"
                     )
+        if self.control_aware:
+            self._check_reachable(observations)
         self.scales = scales
+
+    def _check_reachable(self, observations: ObservationSet) -> None:
+        """Refuse an observation no control-aware correction can reach (revision 12).
+
+        The corrected water cut lies in ``[0, 1]``; a producer's oil rate in ``[0, T]`` with
+        ``T`` its liquid target at the datum's report time (with ``report_dates``; else the
+        well's largest target), its BHP at or above its floor; an injector's BHP at or
+        above 0. Observed data carry noise, so an observation outside its bounds by at most
+        ``reach_sigmas`` of its standard deviations is only counted in a warning (on the
+        Brugge benchmark's noisy data 25 of 1400 lie outside, the farthest by 2.8).
+
+        Raises
+        ------
+        ValueError
+            If the history controls were not read (:meth:`check_simulator`), or naming the
+            first observation outside its bounds.
+        """
+        if self.controls is None:
+            raise ValueError(
+                "correction = 'control_aware' needs the deck's history controls before the "
+                "observations (check_simulator or use_history_settings)"
+            )
+        position = {date: t for t, date in enumerate(self.report_dates)}
+        kinds = {w.name: w.kind for w in self.wells}
+        outside = 0
+        for key, value, variance in zip(
+            observations.keys, observations.values, observations.variances, strict=True
+        ):
+            output, _, well = key.datatype.partition(":")
+            if key.index is not None or well not in kinds:
+                continue
+            if kinds[well] == "injector":
+                low, high = (0.0, math.inf) if output == "WBHP" else (-math.inf, math.inf)
+            elif output == "WWCT":
+                low, high = 0.0, 1.0
+            elif output == "WOPR":
+                targets = self.controls[well].liquid_target
+                t = position.get(key.time[:10])
+                low, high = 0.0, float(targets[t] if t is not None else targets.max())
+            elif output == "WBHP":
+                low, high = float(self.controls[well].bhp_floor.min()), math.inf
+            else:
+                continue
+            beyond = max(low - float(value), float(value) - high, 0.0)
+            if beyond == 0.0:
+                continue
+            if beyond > self.reach_sigmas * math.sqrt(float(variance)):
+                raise ValueError(
+                    f"correction = 'control_aware': the observation {key.datatype} at "
+                    f"{key.time} is {float(value):g}, outside [{low:g}, {high:g}] by more "
+                    f"than reach_sigmas = {self.reach_sigmas:g} of its standard deviations: "
+                    "no corrected value can reach it"
+                )
+            outside += 1
+        if outside:
+            logger.warning(
+                "pg_lstm control_aware: %d observation(s) lie outside their bounds within "
+                "%g standard deviations (noise); no corrected value reaches them exactly",
+                outside,
+                self.reach_sigmas,
+            )
 
     def residual_keys(self, keys: Sequence[DataKey]) -> list[DataKey]:
         """Return the residual key ``MEC:<type>`` of each key a well's output covers.
@@ -431,12 +747,43 @@ class PGLSTMModel:
                 own.append(z * _median_scale(self._statistics[f"{w.name}:std"]))
             return own
         physics = well_features(files, self.wells, self.report_steps, self.phases)
+        if self.inputs == "standardized":
+            return [self._standardized(w, x) for w, x in zip(self.wells, physics, strict=True)]
         if self.inputs == "shuffled":
             return [
                 x[np.random.default_rng([self.inputs_seed, _key(w.name)]).permutation(steps)]
                 for w, x in zip(self.wells, physics, strict=True)
             ]
         return physics
+
+    def _standardized(
+        self, well: WellSchedule, physics: NDArray[np.float64]
+    ) -> NDArray[np.float64]:
+        """Return a well's physics inputs standardized per slot, ``(n_steps, n_inputs)``.
+
+        ``(x - mean) / std`` with the slot's statistics (:func:`physics_input_statistics`).
+
+        - **Padding stays 0**: where :func:`well_features` wrote no feature (the block not
+          perforated at that time, from the layout, or inactive, where every feature of the
+          block is 0: an active cell's ``DX`` is not), rather than ``-mean / std`` (with a
+          median slot mean of about 56 and std of about 0.03 on Brugge, thousands). A
+          perforated entry whose value is 0 (e.g. ``SGAS``) is standardized like any other.
+        - **A slot constant over the prior is 0**, a dead slot: its std is not exactly 0 in
+          general (``np.std`` of identical values is the mean's rounding error, about
+          1e-14 of it, which would turn the slot into a constant +-1), so a std within
+          ``CONSTANT_RTOL`` of the slot's magnitude counts as none.
+        - **Not clipped**: a member far outside the prior's range gets a large ``|z|``.
+        """
+        mean = self._statistics[f"{well.name}:mean"]
+        std = self._statistics[f"{well.name}:std"]
+        steps, blocks = physics.shape[0], len(well.blocks)
+        # Slot j is feature j // blocks at block j % blocks (well_features' C-order reshape).
+        by_block = physics.reshape(steps, -1, blocks)
+        padded = ~np.asarray(well.perforated, dtype=bool) | np.all(by_block == 0.0, axis=1)
+        padded_slots = np.broadcast_to(padded[:, None, :], by_block.shape).reshape(steps, -1)
+        constant = std <= CONSTANT_RTOL * np.maximum(np.abs(mean), 1.0)
+        live = ~padded_slots & ~constant
+        return np.where(live, (physics - mean) / np.where(constant, 1.0, std), 0.0)
 
     def _noise(self, well: WellSchedule) -> NDArray[np.float64]:
         """Return a well's noise inputs ``(n_steps, n_inputs)``, the same every call.
@@ -487,11 +834,104 @@ class PGLSTMModel:
         for well, network, part, x in zip(
             self.wells, self.networks, self._slices, sequences, strict=True
         ):
+            if self.control_aware:
+                # Revision 12: the network's z = 2 s - 1 (unit scale, every time), as the
+                # shift r' = c z of each type; the bounds and the shut rule come after.
+                unit = np.ones(len(well.outputs))
+                every = np.ones((len(self.report_steps), len(well.outputs)), dtype=bool)
+                z = well_residuals(network, x[:, :, None], theta[part, None], unit, every)
+                for k, output in enumerate(well.outputs):
+                    result[f"{output}:{well.name}"] = self.bound_scales[output] * z[:, k, 0]
+                continue
             scale = self.output_scale(well)
             open_mask = self.open_mask(well)
             r = well_residuals(network, x[:, :, None], theta[part, None], scale, open_mask)[:, :, 0]
             for k, output in enumerate(well.outputs):
                 result[f"{output}:{well.name}"] = r[:, k]
+        return result
+
+    def control_aware_residuals(
+        self, states: BlockStates, shifts: dict[str, NDArray[np.float64]]
+    ) -> dict[str, NDArray[np.float64]]:
+        """Return each output's ``y - g`` from the shifts ``r'`` (revision 12).
+
+        ``g`` is each well's simulated outputs at the report steps from the run's summary
+        (every producer's ``WOPR``, ``WWCT`` and ``WBHP``, modelled or not); ``y`` the
+        control-aware correction (:mod:`apex.algorithms.model_error.bounded`).
+
+        Raises
+        ------
+        SimulationError
+            If the states have no summary vectors (a surrogate's), or lack a vector.
+        ConfigError
+            If the case's pressure unit is not the deck's unit system's.
+        """
+        if not isinstance(states, WellVectorStates):
+            raise SimulationError(
+                f"pg_lstm: correction = 'control_aware' reads a deck run's summary; "
+                f"{states.label} has no summary vectors"
+            )
+        assert self.controls is not None  # read when built (check_simulator)
+        unit = getattr(getattr(states, "files", None), "unit", None)
+        if isinstance(states, CaseFiles) and callable(unit):
+            found, expected = unit("PRESSURE"), PRESSURE_UNITS[self.unit_system]
+            if found is not None and found != expected:
+                raise ConfigError(
+                    f"pg_lstm: {states.label} reports pressures in {found}, but the deck's "
+                    f"{self.unit_system} units (the BHP floor) are in {expected}"
+                )
+        steps = self.report_steps
+        result: dict[str, NDArray[np.float64]] = {}
+        neither = 0
+        for well in self.wells:
+
+            def simulated(keyword: str, name: str = well.name) -> NDArray[np.float64]:
+                return np.array([states.well_vector(keyword, name, s) for s in steps])
+
+            def shift(output: str, name: str = well.name) -> NDArray[np.float64]:
+                found = shifts.get(f"{output}:{name}")
+                return np.zeros(len(steps)) if found is None else found
+
+            if well.kind == "injector":
+                g = simulated("WBHP")
+                result[f"WBHP:{well.name}"] = injector_bhp(g, shift("WBHP")) - g
+                continue
+            control = self.controls[well.name]
+            g_opr, g_wct, g_bhp = simulated("WOPR"), simulated("WWCT"), simulated("WBHP")
+            state = classify_producer(
+                g_opr,
+                g_wct,
+                g_bhp,
+                control.liquid_target,
+                control.bhp_floor,
+                np.asarray(well.open, dtype=bool),
+                floor_tolerance=self.floor_tolerance,
+                target_tolerance=self.target_tolerance,
+            )
+            neither += int(np.count_nonzero(state == OTHER))
+            y = producer_outputs(
+                state,
+                g_opr,
+                g_wct,
+                g_bhp,
+                control.liquid_target,
+                control.bhp_floor,
+                shift("WOPR"),
+                shift("WWCT"),
+                shift("WBHP"),
+            )
+            simulated_values = (g_opr, g_wct, g_bhp)
+            for output, y_k, g_k in zip(("WOPR", "WWCT", "WBHP"), y, simulated_values, strict=True):
+                if output in well.outputs:
+                    result[f"{output}:{well.name}"] = y_k - g_k
+        if neither:
+            # One line per member and forecast, not per well.
+            logger.info(
+                "pg_lstm control_aware: %s has %d producer row(s) neither at the BHP floor nor "
+                "on the liquid target; their rates are left as simulated",
+                states.label,
+                neither,
+            )
         return result
 
     def residuals(
@@ -553,6 +993,8 @@ class PGLSTMModel:
         """
         sequences = self.features(states)
         series = self.well_residuals(sequences, theta)
+        if self.control_aware:
+            series = self.control_aware_residuals(states, series)
         dates = [dt.date.fromisoformat(d) for d in states.report_dates(self.report_steps)]
         if self.report_dates and [d.isoformat() for d in dates] != list(self.report_dates):
             # The mask and the saved inputs place data by these dates: a case reporting
@@ -628,7 +1070,10 @@ def _input_feature(key: DataKey) -> tuple[int, str] | None:
 
 
 #: The inputs that read inputs_statistics_file.
-SCALED_INPUTS = ("noise", "time", "own")
+SCALED_INPUTS = ("standardized", "noise", "time", "own")
+#: ``"standardized"``: a slot whose std is at most this fraction of ``max(|mean|, 1)`` is
+#: constant over the prior (the std of identical values is the mean's rounding error).
+CONSTANT_RTOL = 1e-10
 
 
 def _median_scale(std: NDArray[np.float64]) -> float:

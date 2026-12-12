@@ -22,9 +22,10 @@ Differences: the schedule is read with a general record tokenizer (PET-fork spli
              files are read with resdata instead of PET-fork's ``misc.ecl``.
 """
 
+import fnmatch
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
 
@@ -63,14 +64,17 @@ from apex.simulation.deck import report_values
 
 __all__ = [
     "INPUT_PREFIX",
+    "ONE_ATMOSPHERE",
     "PHASES",
     "RESIDUAL_PREFIX",
     "STATIC",
     "CaseFiles",
     "ModelErrorSimulator",
+    "ProducerControls",
     "WellSchedule",
     "feature_names",
     "install_prior_fit",
+    "producer_controls",
     "read_schedule",
     "well_features",
     "well_schedules",
@@ -107,13 +111,25 @@ SCHEDULE_KEYWORDS = (
 )  # fmt: skip
 
 
-def read_schedule(path: Path) -> list[tuple[str, list[list[str | None]]]]:
-    """Return the schedule's keywords of :data:`SCHEDULE_KEYWORDS`, in order, with records.
+#: Keywords whose ``n*v`` items expand to ``n`` copies of ``v`` (rates the control-aware
+#: correction reads); others keep such an item as it is, as before.
+_REPEATED_VALUES = frozenset({"WCONHIST", "WCONPROD", "WELTARG"})
+#: Keywords of one record, which has no closing ``/`` line.
+_SINGLE_RECORD = frozenset({"TSTEP", "WHISTCTL"})
+
+
+def read_schedule(
+    path: Path, keywords: Sequence[str] = SCHEDULE_KEYWORDS
+) -> list[tuple[str, list[list[str | None]]]]:
+    """Return the schedule's keywords of ``keywords`` (by default :data:`SCHEDULE_KEYWORDS`).
+
+    In order, with their records.
 
     A record is its items up to ``/``, quotes stripped, with ``n*`` expanded to ``n``
-    defaults (``None``); a block ends at a line that starts with ``/``. ``TSTEP`` is one
-    record, whose ``n*v`` items expand to ``n`` copies of ``v``. Text after a record's
-    ``/`` and ``--`` comments are ignored.
+    defaults (``None``); a block ends at a line that starts with ``/``. ``TSTEP`` and
+    ``WHISTCTL`` are one record. ``n*v`` items of :data:`_REPEATED_VALUES`' keywords
+    expand to ``n`` copies of ``v`` (an unquoted ``*NAME``, a well list, stays as it is).
+    Text after a record's ``/`` and ``--`` comments are ignored.
     """
     lines = path.read_text(errors="replace").splitlines()
     result: list[tuple[str, list[list[str | None]]]] = []
@@ -121,7 +137,7 @@ def read_schedule(path: Path) -> list[tuple[str, list[list[str | None]]]]:
     while i < len(lines):
         tokens = _tokens(lines[i])
         i += 1
-        if len(tokens) != 1 or tokens[0] not in SCHEDULE_KEYWORDS:
+        if len(tokens) != 1 or tokens[0] not in keywords:
             continue
         keyword = tokens[0]
         records: list[list[str | None]] = []
@@ -131,7 +147,7 @@ def read_schedule(path: Path) -> list[tuple[str, list[list[str | None]]]]:
             i += 1
             if not tokens:
                 continue
-            if tokens[0] == "/" and not record and keyword != "TSTEP":
+            if tokens[0] == "/" and not record and keyword not in _SINGLE_RECORD:
                 break
             ended = False
             for token in tokens:
@@ -144,9 +160,11 @@ def read_schedule(path: Path) -> list[tuple[str, list[list[str | None]]]]:
                     record.extend([star.group(2)] * int(star.group(1) or 1))
                 elif star and not star.group(2):
                     record.extend([None] * int(star.group(1) or 1))
+                elif star and star.group(1) and keyword in _REPEATED_VALUES:  # n copies of v
+                    record.extend([star.group(2).strip("'")] * int(star.group(1)))
                 else:
                     record.append(token.strip("'"))
-            if ended and keyword == "TSTEP":
+            if ended and keyword in _SINGLE_RECORD:
                 break
         result.append((keyword, records))
     return result
@@ -248,6 +266,173 @@ def well_schedules(
             WellSchedule(name, kind, tuple(outputs), tuple(union), perforated, np.array(opened))
         )
     return result
+
+
+#: One atmosphere, the BHP limit OPM Flow and Eclipse give a history-matching producer
+#: (``WCONHIST``) unless ``WELTARG`` sets one, in each unit system's pressure unit:
+#: 101325 Pa in bar and in psia (6894.757293168 Pa).
+ONE_ATMOSPHERE = {"metric": 1.01325, "field": 101325.0 / 6894.757293168}
+#: The schedule keywords :func:`producer_controls` reads.
+_CONTROL_KEYWORDS = ("WCONHIST", "WCONPROD", "WELTARG", "WHISTCTL", "TSTEP", "DATES")
+#: The history control modes :func:`producer_controls` supports.
+SUPPORTED_HISTORY_CONTROLS = ("LRAT",)
+
+
+@dataclass(frozen=True)
+class ProducerControls:
+    """A history producer's liquid-rate target and BHP floor at each report step.
+
+    Attributes
+    ----------
+    name
+        The well.
+    liquid_target
+        ``(n_steps,)``: its ``WCONHIST`` oil plus water rate at each report step, in the
+        deck's surface rate unit (sm3/day or stb/day); 0 while it has none.
+    bhp_floor
+        ``(n_steps,)``: its BHP limit, one atmosphere in the deck's pressure unit.
+    """
+
+    name: str
+    liquid_target: NDArray[np.float64]
+    bhp_floor: NDArray[np.float64]
+
+
+def producer_controls(
+    schedule_file: Path | Sequence[Path],
+    report_steps: Sequence[int],
+    producers: Sequence[str],
+    *,
+    unit_system: str,
+    history_control: Sequence[str] = (),
+) -> list[ProducerControls]:
+    """Read each history producer's liquid-rate target and BHP floor by report step.
+
+    The schedule is
+    walked as :func:`well_schedules` walks it. A producer's target at a report step is the
+    oil plus water rate (items 4 and 5) of its last ``WCONHIST`` record; its BHP floor is
+    one atmosphere, OPM Flow's and Eclipse's limit of a ``WCONHIST`` producer
+    (:data:`ONE_ATMOSPHERE`). Fails closed: anything else that could change either is
+    refused rather than guessed.
+
+    Parameters
+    ----------
+    schedule_file
+        The schedule's files, in order (as :func:`well_schedules`).
+    report_steps
+        1-based report steps.
+    producers
+        The producers' names.
+    unit_system
+        ``"metric"`` or ``"field"``: the deck's, for the floor's value.
+    history_control
+        The deck's ``WHISTCTL`` modes (its first item), in order, taken to precede these
+        files' records (the deck sets it before including its history, as Brugge's; the
+        deck's reader refuses one after a ``WCONHIST`` it can read); a ``WHISTCTL`` in the
+        files is read in place too. A mode other than ``NONE`` overrides every
+        ``WCONHIST`` record's control mode.
+
+    Raises
+    ------
+    ValueError
+        If the unit system is neither; a producer's effective control mode is not one of
+        :data:`SUPPORTED_HISTORY_CONTROLS`; a producer has a ``WCONPROD`` record (prediction
+        controls) or a ``WELTARG`` record (a changed target or limit), or is matched by a
+        well-name pattern in one; a record names a well list (``*LIST``); a rate is not a
+        number (a template expression); or the schedule ends before a report step.
+    """
+    if unit_system not in ONE_ATMOSPHERE:
+        raise ValueError(
+            f"the deck's unit system must be metric or field for the BHP floor, got {unit_system!r}"
+        )
+    floor = ONE_ATMOSPHERE[unit_system]
+    names = set(producers)
+    modes = [str(m).upper() for m in history_control]
+    overriding: str | None = next((m for m in reversed(modes) if m != "NONE"), None)
+    target: dict[str, float] = {}
+    snapshots: dict[int, dict[str, float]] = {}
+    wanted, step = set(report_steps), 0
+
+    def advance(n: int) -> None:
+        nonlocal step
+        for _ in range(n):
+            step += 1
+            if step in wanted:
+                snapshots[step] = dict(target)
+
+    def number(value: str | None, what: str) -> float:
+        if value is None:
+            return 0.0  # a defaulted rate is 0 (Eclipse's default)
+        try:
+            return float(value)
+        except ValueError:
+            raise ValueError(
+                f"{what} is {value!r}, not a number (a template expression?)"
+            ) from None
+
+    def named(record: list[str | None]) -> str | None:
+        """Return the producer a record names, exactly or by a well-name pattern."""
+        well = str(record[0]) if record and record[0] is not None else ""
+        if well in names:
+            return well
+        if well.startswith("*"):
+            # A well list (WLIST) may hold producers: its members are not read here.
+            raise ValueError(f"a {keyword} record names the well list {well!r}, not read")
+        if any(c in well for c in "*?"):
+            matches = sorted(p for p in names if fnmatch.fnmatchcase(p, well))
+            return matches[0] if matches else None
+        return None
+
+    files = [schedule_file] if isinstance(schedule_file, Path) else list(schedule_file)
+    keyword = ""
+    for keyword, records in (
+        entry for file in files for entry in read_schedule(file, _CONTROL_KEYWORDS)
+    ):
+        if keyword == "WHISTCTL":
+            mode = records[0][0] if records and records[0] else None
+            overriding = None if mode is None or str(mode).upper() == "NONE" else str(mode).upper()
+        elif keyword == "WCONHIST":
+            for record in records:
+                well = named(record)
+                if well is None:
+                    continue
+                if any(c in str(record[0]) for c in "*?"):
+                    raise ValueError(f"WCONHIST names {well} by the pattern {record[0]!r}")
+                own = record[2] if len(record) > 2 else None
+                mode = overriding or (str(own).upper() if own is not None else "ORAT")
+                if mode not in SUPPORTED_HISTORY_CONTROLS:
+                    raise ValueError(
+                        f"{well} is history-controlled by {mode} (WCONHIST or WHISTCTL); "
+                        f"only {', '.join(SUPPORTED_HISTORY_CONTROLS)} is supported"
+                    )
+                oil = number(record[3] if len(record) > 3 else None, f"{well}'s WCONHIST ORAT")
+                water = number(record[4] if len(record) > 4 else None, f"{well}'s WCONHIST WRAT")
+                target[well] = oil + water
+        elif keyword in ("WCONPROD", "WELTARG"):
+            for record in records:
+                well = named(record)
+                if well is not None:
+                    raise ValueError(
+                        f"{well} has a {keyword} record ({' '.join(str(v) for v in record)}): "
+                        "only WCONHIST history controls with the default BHP limit are read"
+                    )
+        elif keyword == "TSTEP":
+            advance(len(records[0]) if records else 0)
+        else:  # DATES: one report step per date
+            advance(len(records))
+    missing = sorted(wanted - set(snapshots))
+    if missing:
+        raise ValueError(
+            f"{files[-1].name} has {step} report steps; report steps {missing} are beyond"
+        )
+    return [
+        ProducerControls(
+            name,
+            np.array([snapshots[s].get(name, 0.0) for s in report_steps], dtype=np.float64),
+            np.full(len(report_steps), floor),
+        )
+        for name in producers
+    ]
 
 
 class CaseFiles:
@@ -687,6 +872,13 @@ class ModelErrorSimulator:
                 raise ValueError(
                     f"model error on a surrogate: {type(model).__name__} extrapolates its "
                     "parameters past the history, which is not supported on a surrogate"
+                )
+            if getattr(model, "needs_case_summary", False):
+                # Its correction reads the run's summary vectors, which
+                # a surrogate's block states do not give.
+                raise ValueError(
+                    f"model error on a surrogate: {type(model).__name__}'s control-aware "
+                    "correction reads a deck run's summary, which a surrogate does not give"
                 )
             missing = [s for s in model.report_steps if s not in (self._step_dates or {})]
             if missing:

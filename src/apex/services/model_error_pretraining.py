@@ -101,6 +101,13 @@ def read_pretraining_data(
     section = config.model_error
     if section is None or section.name != "pg_lstm":
         raise ConfigError(f'{run_dir} ran without [model_error] name = "pg_lstm"')
+    if section.options.get("correction", "additive") != "additive":
+        # Pre-training fits the additive residual u (2 s - 1) to
+        # targets; the control-aware correction's bounded shifts have no such targets yet.
+        raise ConfigError(
+            f"{run_dir}: pre-training fits pg_lstm's additive correction; this run used "
+            "correction = 'control_aware'"
+        )
     if not section.options.get("save_inputs"):
         raise ConfigError(
             f"{run_dir}: pre-training reads the networks' saved inputs; run the prior with "
@@ -244,6 +251,12 @@ def pretrain_run(
     with output.open("wb") as handle:
         np.savez(handle, **{data.state_variable: theta})  # type: ignore[arg-type]
     host = collect({})
+    # What the networks saw: theta* fits one input mode (and its statistics), so a run that
+    # uses it as its prior must use the same (a theta* fitted to raw physics inputs is not one
+    # for standardized inputs).
+    section = composition.snapshot_config(RunDirectory(run_dir)).model_error
+    assert section is not None  # pg_lstm, checked by read_pretraining_data
+    statistics = section.options.get("inputs_statistics_file")
     record: dict[str, object] = {
         "kind": "pg_lstm_pretraining",
         "run": str(run_dir),
@@ -252,6 +265,10 @@ def pretrain_run(
         "iterate_sha256": file_hash(run_dir / "checkpoints" / f"iter_{iteration}.npz"),
         "config_sha256": file_hash(run_dir / "config.json"),
         "weighting": weighting,
+        "inputs": str(section.options.get("inputs", "physics")),
+        "inputs_statistics_sha256": (
+            file_hash(Path(str(statistics))) if statistics is not None else None
+        ),
         "theta_file": output.name,
         "state_variable": data.state_variable,
         "theta_sha256": hashlib.sha256(theta.tobytes()).hexdigest(),

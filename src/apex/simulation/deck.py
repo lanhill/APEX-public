@@ -1749,6 +1749,91 @@ def _celsius(
     return (value - 32.0) / 1.8 if field_units else value
 
 
+@dataclass(frozen=True)
+class HistorySettings:
+    """A deck's unit system and history control mode, from its text.
+
+    Attributes
+    ----------
+    unit_system
+        ``"metric"`` (RUNSPEC's default), ``"field"`` or ``"lab"``; ``None`` when a unit
+        keyword is templated (inside a Mako block).
+    history_control
+        Each ``WHISTCTL``'s first item (its control mode, upper case), in deck order.
+    templated
+        A ``WHISTCTL`` is templated (inside a Mako block or a template expression), so its
+        mode is not known from the text.
+    after_history
+        A ``WHISTCTL`` comes after a ``WCONHIST`` in deck order (of the files read): the
+        records before it are under their own mode.
+    controlled_wells
+        The well item of every ``WCONPROD`` and ``WELTARG`` record in the files read, in
+        order (a name, a pattern, a well list or a template expression; ``${templated}``
+        for a keyword inside a Mako block): controls that could change a history
+        producer's target or BHP limit.
+    unread
+        What the text could not read (an include not found or with a templated path, a
+        template expression line): a control there is not seen.
+    """
+
+    unit_system: str | None
+    history_control: tuple[str, ...]
+    templated: bool
+    after_history: bool = False
+    controlled_wells: tuple[str, ...] = ()
+    unread: tuple[str, ...] = ()
+
+
+def history_settings(template_path: Path, case_dir: Path | None = None) -> HistorySettings:
+    """Return a deck template's unit system and ``WHISTCTL`` modes (see :class:`HistorySettings`).
+
+    Read as :func:`deck_contents` reads it (includes under ``case_dir``); nothing is
+    rendered.
+    """
+    in_mako_blocks: set[str] = set()
+    unread: list[str] = []
+    events = _ordered_records(
+        template_path, case_dir, lambda _: None, unread.append, in_mako_blocks.update
+    )
+    controlled: list[str] = []
+    section = ""
+    units = "metric"
+    unit_templated = templated = False
+    modes: list[str] = []
+    history = after_history = False
+    for keyword, records, _mako in events:
+        history = history or keyword == "WCONHIST"
+        if keyword in _SECTIONS:
+            section = keyword
+            continue
+        if section == "RUNSPEC" and keyword in ("FIELD", "METRIC", "LAB"):
+            units = keyword.lower()
+            unit_templated = unit_templated or keyword in in_mako_blocks
+        elif keyword in ("WCONPROD", "WELTARG"):
+            if keyword in in_mako_blocks:
+                controlled.append("${templated}")  # rendered records are not known
+            for record in records:
+                fields = _expand(record)
+                if fields and fields[0] != "/":
+                    controlled.append(fields[0])
+        elif keyword == "WHISTCTL":
+            after_history = after_history or history
+            fields = _expand(" ".join(records))
+            mode = fields[0].rstrip("/") if fields else ""
+            if keyword in in_mako_blocks or "$" in mode or not mode or mode == "*":
+                templated = True
+            else:
+                modes.append(mode.upper())
+    return HistorySettings(
+        None if unit_templated else units,
+        tuple(modes),
+        templated,
+        after_history,
+        tuple(controlled),
+        tuple(unread),
+    )
+
+
 def deck_contents(template_path: Path, case_dir: Path | None = None) -> DeckContents:
     """Return what a deck template's text says about its output (see :class:`DeckContents`).
 
