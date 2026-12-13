@@ -27,7 +27,7 @@ Terms used below:
 
 - The **reservoir's base** is the lower boundary of the reservoir layer.
 - A **time shift** is how much earlier or later that base appears, in two-way time, in the model than in the data. The `time_shift` plugin supplies the model's side of that comparison.
-- An **analysis step** is one step of the run. `--max-steps` limits the number of analysis steps.
+- An **analysis step** is one pass of the run's analysis, the unit that `--max-steps` counts. This lesson does not assume how many mismatch values one step adds to the history. You always read that from the report.
 - A **checkpoint** is a point where the run saves its state. `apex resume` continues from the last checkpoint, and `apex stop` takes effect at the next one.
 - The **mismatch history** is the list of data mismatch values that `apex report` prints for a run.
 
@@ -36,10 +36,12 @@ Terms used below:
 By the end of this lesson you will be able to:
 
 - say what each of the seven plugins computes;
-- pick the right one for a question such as "where is the strongest peak?" or "is there a soft-sand or gas indication?";
+- pick the right one for a question such as "how strong is the strongest positive peak?" or "is there a soft-sand or gas indication?";
 - work out by hand what each amplitude attribute returns for a few samples, and what `trace` returns for a longer trace;
 - tell when `time_shift` is the right choice and what kind of value it gives you;
 - read the mismatch history that `apex report` prints, and compare two runs fairly.
+
+Note that `max` returns the amplitude of the peak, not its position in time. None of the seven plugins reports where in the window a peak lies.
 
 ## Prerequisites
 
@@ -50,7 +52,7 @@ By the end of this lesson you will be able to:
 
 ### Where the window comes from
 
-None of the seven plugins has an option, and that includes a window option. You cannot set a window on a plugin, and changing the plugin never changes the window. The window is part of the setup of your run, which is the configuration you pass to `apex run`. The plugin only receives it. `uv run apex plugins` will not show it, because it lists plugins and their options only.
+None of the seven plugins has an option, and that includes a window option. You cannot set a window on a plugin, and changing the plugin never changes the window. The window is part of the setup of your run, which is the configuration you pass to `apex run`. The plugin only receives it. `uv run apex plugins` does not show it, because it lists plugins and their options only.
 
 The windows in the hand examples below (five samples, or the 3rd to the 7th sample of nine) are only illustrations chosen to keep the arithmetic short. They are not the window of any real run.
 
@@ -91,7 +93,7 @@ There is nothing to tune: you choose the behaviour by choosing the plugin. Six o
    uv run apex plugins --json
    ```
 
-4. Prepare the configuration. Save a copy of a run configuration that already works under its own name, such as `config_max.toml`. Open the copy and look for one of the seven plugin names. If you find one, that is the attribute: replace only that name and keep everything else exactly as it is. Add no options, because these plugins have none. If none of the seven names appears in the file, `rms` is in use and the unchanged file is already your `rms` run. To select another attribute, start from a working configuration that does name one, rather than guessing how the line is written. Before comparing two runs, check that the attribute is the only difference between the two files.
+4. Prepare the configuration. Save a copy of a run configuration that already works under its own name, such as `config_max.toml`. In the copy, find the line where the configuration names its AVO attribute: it holds one of the seven plugin names. Replace only that name with the plugin you picked and keep everything else exactly as it is. Add no options, because these plugins have none. Write the name exactly as it appears in the table above. If you cannot find such a line in your configuration, do not invent one: ask whoever prepared the configuration which line selects the attribute. Before comparing two runs, check that the attribute is the only difference between the two files.
 
 5. Start the run:
 
@@ -99,13 +101,13 @@ There is nothing to tune: you choose the behaviour by choosing the plugin. Six o
    uv run apex run config_max.toml
    ```
 
-   Without `--max-steps` no step limit is set: the run carries on until it finishes by itself. To limit the number of analysis steps, for example to four:
+   Without `--max-steps` no step limit is set. To limit the number of analysis steps, for example to four:
 
    ```
    uv run apex run config_max.toml --max-steps 4
    ```
 
-   Progress is shown on standard error. Use `--no-progress` to turn it off (`--progress` is the default; both `apex run` and `apex resume` accept it).
+   The run works in the foreground, so this terminal is busy until it ends or reaches the step limit. Progress is shown on standard error. Use `--no-progress` to turn it off (`--progress` is the default; both `apex run` and `apex resume` accept it).
 
 6. Find the run directory. `apex report`, `apex resume` and `apex stop` each take the directory of a run as their argument; below, `RUN_DIR` stands for it. To see the runs APEX has catalogued, oldest first:
 
@@ -113,7 +115,7 @@ There is nothing to tune: you choose the behaviour by choosing the plugin. Six o
    uv run apex runs list
    ```
 
-   Because the list is oldest first, the run you just started is the last entry. Run this right after you start each run and write down its directory next to the configuration file name you used, so that runs and configurations stay paired.
+   Because the terminal that started the run is busy, run this command from a second terminal opened in the APEX folder while the run is in progress, or in the first terminal once the run has finished. Either way the list is oldest first, so the run you just started is the last entry, even after it has finished. Look at the list right after you start each run and write down its directory next to the configuration file name you used, so that runs and configurations stay paired.
 
    The list is read from the services root, by default `$APEX_HOME`, or `~/.apex/service` when that variable is not set. If your runs are catalogued elsewhere, give that folder with `--root`:
 
@@ -121,9 +123,7 @@ There is nothing to tune: you choose the behaviour by choosing the plugin. Six o
    uv run apex runs list --root ~/.apex/service
    ```
 
-   If you have many runs, `--annotation key=value` shows only the runs carrying that annotation.
-
-   To pause a running run, open a second terminal in the APEX folder:
+   To pause a running run, use that second terminal as well:
 
    ```
    uv run apex stop RUN_DIR
@@ -143,7 +143,7 @@ There is nothing to tune: you choose the behaviour by choosing the plugin. Six o
    uv run apex resume RUN_DIR --max-steps 8
    ```
 
-   The option stops the run after that many analysis steps. Whether the number counts all steps of the run or only the steps of this resume is not specified here, so find out for your own run. Run `apex report` before the resume and note how many values its mismatch history has. Run it again afterwards. Suppose the history had 4 values and you resumed with `--max-steps 8`. If the report now shows 8 values, the number counted the steps of the whole run. If it shows 12, it counted the additional steps. Either way, the count in the report is what tells you how much history the run holds.
+   The option stops the run after that many analysis steps. Check for your own run whether the number counts all steps of the run or only the steps of this resume. Run `apex report` before the resume and note how many values its mismatch history has. Run it again afterwards and compare the two counts. The count in the report is what tells you how much history the run holds, whatever the relation between steps and values is.
 
 8. Look at the result. `apex report` prints the mismatch history and the performance metrics of a run:
 
@@ -151,7 +151,19 @@ There is nothing to tune: you choose the behaviour by choosing the plugin. Six o
    uv run apex report RUN_DIR
    ```
 
-   The mismatch history is the part of the output to read: its values are the ones you count and compare in this lesson. Add `--plots` to also write the result figures as PNG and PDF. They go to `RUN_DIR/report` unless you give another directory with `--output`. `--font-size` sets the font size in points (default 12.0):
+   The output has two parts: the mismatch history, which is the list of data mismatch values of the run, and the performance metrics. Read the mismatch history. Its values are the ones you count and compare in this lesson, and the number of values is the length of the history. The sketch below uses invented values and a simplified layout to show what to look for; the exact wording and spacing in your output will differ:
+
+   ```
+   Data mismatch history        <- the part to read and count
+     9.0  5.1  4.2  4.1  4.1  4.1
+
+   Performance metrics          <- not part of the history
+     ...
+   ```
+
+   Here the history holds six values. Count only the values of the mismatch history, never the numbers of the performance metrics.
+
+   Add `--plots` to also write the result figures as PNG and PDF. They go to `RUN_DIR/report` unless you give another directory with `--output`. `--font-size` sets the font size in points (default 12.0):
 
    ```
    uv run apex report RUN_DIR --plots --output figures
@@ -173,7 +185,7 @@ There is nothing to tune: you choose the behaviour by choosing the plugin. Six o
 
    If the two reports list a different number of values, compare only the leading values both have. Never continue just one run and then compare the full histories.
 
-   In each report, read the final mismatch and whether the history is still falling at the end or has flattened out. APEX does not apply a flattening test for you; the following is a rule of thumb of this lesson. It needs a history of at least four values. Compare the last value with the value three places earlier (so a four-value history compares the 4th with the 1st). Treat the history as flattened when it changed by less than 5% of the earlier value. With fewer than four values, continue the run first.
+   In each report, read the final mismatch and whether the history is still falling at the end or has flattened out. The following is a rule of thumb of this lesson, not a feature of APEX. It needs a history of at least four values. Compare the last value with the value three places earlier (so a four-value history compares the 4th with the 1st). Treat the history as flattened when it changed by less than 5% of the earlier value. With fewer than four values, continue the run first.
 
    `max`, `min`, `mean`, `rms` and `sum_negative` are different statistics of the same samples, so their mismatch values are not interchangeable. Compare the shape of the histories, not the raw values. `trace` returns samples and `time_shift` returns a time, so never compare their mismatch values with those of the amplitude attributes.
 
@@ -244,7 +256,8 @@ Choose it when your question is about *when* the reservoir's base appears, rathe
 - **Expecting options.** These plugins have none, so there is no threshold, window or other parameter to set on them. Choose a different plugin to get different behaviour.
 - **Trying to set the window on the plugin.** The window comes from your run's configuration, not from the plugin.
 - **Taking the hand-example windows as real.** They are only illustrations.
-- **Guessing how the attribute is written.** If none of the seven plugin names appears in your configuration, `rms` is in use. Start from a configuration that does name an attribute instead of inventing the line.
+- **Expecting `max` or `min` to tell you where a peak is.** They return the amplitude only, not the position of the peak or trough in the window.
+- **Guessing how the attribute is written.** Start from a working configuration and replace only the plugin name on the line that selects the attribute. Do not invent a new line or option.
 - **Changing more than the attribute when comparing.** Compare the two files to confirm nothing else differs.
 - **Using `mean` to judge strength.** Positive and negative samples cancel in the mean. Use `rms` for overall energy.
 - **Confusing `min` with `sum_negative`.** `min` is one value, the deepest trough. `sum_negative` adds up every negative sample.
@@ -253,9 +266,10 @@ Choose it when your question is about *when* the reservoir's base appears, rathe
 - **Mixing up `time_shift` with an amplitude attribute.** It returns a two-way time, so do not average it with, or plot it on the same scale as, amplitudes.
 - **Comparing mismatch values across attributes.** Compare the shape of the histories, and never compare `trace` or `time_shift` runs with amplitude runs.
 - **Comparing runs of different length.** Count the values in each report, resume both runs with the same limit, and compare only the values both have.
-- **Assuming what `--max-steps` counts on resume.** Count the values in the report before and after the resume, as in step 7.
+- **Assuming what `--max-steps` counts on resume, or how many values a step adds.** Count the values in the report before and after, as in step 7.
 - **Applying the flattening rule too early.** The rule of thumb needs at least four values in the history.
 - **Letting two runs get mixed up.** Give each configuration its own name, and note the run directory right after you start each run.
+- **Running `apex runs list` in the busy terminal.** While a run is in the foreground, open a second terminal for it, or wait until the run has ended.
 - **Treating `sum_negative` as proof.** It is an indicator of soft sand or gas, not a confirmation. Compare it with other evidence.
 - **Picking a plugin from another registry.** `uv run apex plugins` lists plugins from every registry. For example, `run` in the `surrogate_designs` registry is not an AVO attribute. Only plugins in the `avo_attributes` registry belong where your configuration names the attribute.
 

@@ -448,8 +448,10 @@ def test_additive_residuals_are_unchanged(tmp_path: Path) -> None:
     """The additive correction (commit c9d3b1dc's values).
 
     ``tests/data/reference/mec_pg_lstm_additive.npz`` (README there): reproduced byte for
-    byte on the workstation; compared within float32 rounding, as other CPUs may round the
-    networks' float32 arithmetic differently.
+    byte on the workstation. Other CPUs, BLAS builds and thread counts round the networks'
+    float32 arithmetic differently, and the rounding grows through the recurrent steps (CI's
+    runner differed by up to 3.8e-5 relative, 2.9e-6 absolute); the tolerance is about ten
+    times that, far below the residuals' size (about 1) and any change of behaviour expected.
     """
     stored = np.load(Path(__file__).parents[1] / "data/reference/mec_pg_lstm_additive.npz")
     path = tmp_path / "Hist"
@@ -469,5 +471,5 @@ def test_additive_residuals_are_unchanged(tmp_path: Path) -> None:
                 found = np.stack([model.state_residuals(_States(seed=j), theta[:, j], every)
                                   for j in range(6)])  # fmt: skip
                 np.testing.assert_allclose(
-                    found, stored[f"{shut}-{cell}-{inputs}"], rtol=1e-6, atol=1e-7
+                    found, stored[f"{shut}-{cell}-{inputs}"], rtol=5e-4, atol=5e-5
                 )
