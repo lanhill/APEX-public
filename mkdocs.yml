@@ -148,6 +148,7 @@ nav:
   - Runtime agents: agents.md
   - The geomodeler, priors from parameters or data: geomodeler.md
   - ERT: ert.md
+  - Choosing an update strategy: update_strategies.md
   - GMAC and C-GIES: gmac.md
   - CHOP, hyper-parameters estimated as the run goes: chop.md
   - MEC, model error characterization: mec.md

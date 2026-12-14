@@ -72,6 +72,9 @@ class FullUpdate(EmitsDiagnostics):
         prior-ensemble standard deviation per variable.
     """
 
+    #: The family page that teaches choosing a strategy (``plugin_doc_page``).
+    doc_page: ClassVar[str] = "update_strategies.md"
+
     #: Centres on the ensemble mean: no mean-model forecast.
     requires_reference_prediction = False
     relative_damping = False

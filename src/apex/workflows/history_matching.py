@@ -91,9 +91,16 @@ from apex.domain.observations import DataKey, ObservationSet
 from apex.domain.results import HistoryMatchResult, IterationRecord
 from apex.domain.state import StateLayout
 from apex.domain.surrogate import GateResult
+from apex.simulation.deck import DECK_NAME
 from apex.simulation.model_error import ModelErrorSimulator, install_prior_fit
 from apex.simulation.sensitivity import SensitivityRun
-from apex.storage.run_directory import SIMULATOR, SURROGATE, RunDirectory, upgrade_iterate
+from apex.storage.run_directory import (
+    FLOAT32_KEY,
+    SIMULATOR,
+    SURROGATE,
+    RunDirectory,
+    upgrade_iterate,
+)
 from apex.workflows.parameterization import PropertyMap, parameterized
 from apex.workflows.surrogate_forecasts import (
     COARSE_LABEL,
@@ -194,6 +201,13 @@ class HistoryMatchingWorkflow:
     keep_simulations
         Retention of the simulator work directories (``[output] keep_simulations``):
         ``all``, ``failed``, ``last``, ``failed_and_last`` or ``none``.
+    intermediate_iterates
+        ``"float32"``: the state of saved iterates the run cannot need again is rewritten in
+        float32 after each checkpoint (``[output] intermediate_iterates``
+        2); ``"float64"`` (here the default) keeps them.
+    keep_resume_state
+        Keep the algorithm's resume state after the run completes (here the default);
+        ``False`` deletes it then (``[output] keep_resume_state``).
     metrics
         Performance metrics evaluated at every forecast, by result name.
     truth
@@ -255,6 +269,8 @@ class HistoryMatchingWorkflow:
         transforms: Sequence[DataTransform] = (),
         save_rejected_trials: bool = False,
         keep_simulations: str = "all",
+        intermediate_iterates: str = "float64",
+        keep_resume_state: bool = True,
         save_raw_forecasts: bool = False,
         metrics: Mapping[str, PerformanceMetric] | None = None,
         truth: NDArray[np.float64] | None = None,
@@ -325,6 +341,15 @@ class HistoryMatchingWorkflow:
         self.data_error = DataErrorCovariance.diagonal(observations.variances)
         self.save_rejected_trials = save_rejected_trials
         self.keep_simulations = keep_simulations
+        if intermediate_iterates not in ("float32", "float64"):
+            raise ValueError(
+                f"intermediate_iterates must be float32 or float64, not {intermediate_iterates!r}"
+            )
+        self.intermediate_iterates = intermediate_iterates
+        self.keep_resume_state = keep_resume_state
+        #: The latest saved iterate: its file name and its large arrays,
+        #: which the next checkpoint's identical arrays refer to.
+        self._latest_iterate: tuple[str, dict[str, NDArray[Any]]] | None = None
         # Without transforms the raw forecast is the forecast; nothing extra to save.
         self.save_raw_forecasts = save_raw_forecasts and bool(self.transforms)
         # an executor running members whole on other hosts may apply the
@@ -458,6 +483,10 @@ class HistoryMatchingWorkflow:
                     raise WorkflowError(str(error)) from error
             self._restore_validation(saved)
             self._restore_surrogate(saved)
+            if saved.get("resume_state") == "removed":
+                # A complete run: nothing to continue, its result as
+                # it ended, as a resume of a complete run always gave.
+                return self._stored_result(saved, type(algorithm).__name__)
             setup = self._setup(np.empty((self.layout.n_state, 0)))
             if saved["driver"] == "generic":
                 arrays = self.run_dir.load_arrays(str(saved["algorithm_file"]))
@@ -541,6 +570,17 @@ class HistoryMatchingWorkflow:
                 complete=complete,
                 iteration=None if self.surrogate is None else self._last_accepted(),
             )
+        if (
+            complete
+            and self.intermediate_iterates == "float32"
+            and self.stopping is not None
+            and (self.run_dir.path / "state.json").exists()
+        ):
+            # The rule's selection is final now and the posterior saved.
+            self._compact_iterates(set())
+        if complete and not self.keep_resume_state and (self.run_dir.path / "state.json").exists():
+            # After the posterior is saved: a crash before leaves a resumable run.
+            self._remove_resume_state(result)
         self.progress.run_finished(status=run_status(result))
         return result
 
@@ -763,6 +803,11 @@ class HistoryMatchingWorkflow:
                 arrays.update(sources)
             prefix = "iter" if record.kind == "iterate" else "trial"
             self.run_dir.save_arrays(f"{prefix}_{record.iteration}", arrays)
+            if record.kind == "iterate":
+                self._latest_iterate = (
+                    f"iter_{record.iteration}",
+                    {k: v for k, v in arrays.items() if v.nbytes >= REFERENCE_MIN_BYTES},
+                )
         scores = {
             f"{role}_normalized_data_mismatch": _mean_square_by_type(
                 self._held_out[role][1], values
@@ -855,7 +900,8 @@ class HistoryMatchingWorkflow:
         """
         state = algorithm.export_state()
         name = f"algorithm_state_{sequence}"
-        self.run_dir.save_arrays(name, state.arrays)
+        arrays, references = self._references(state.arrays)
+        self.run_dir.save_arrays(name, arrays, references)
         self._save_state(
             {
                 "driver": "generic",
@@ -871,6 +917,127 @@ class HistoryMatchingWorkflow:
         for path in self.run_dir.checkpoints.glob("algorithm_state_*.npz"):
             if path.stem != name:
                 path.unlink()
+        if self.intermediate_iterates == "float32" and self.stopping is None:
+            # With a stopping rule, not before the end: the rule is replayed over the
+            # surviving members at every accepted iterate (_replay_stopping), so a member
+            # dropped later can make an earlier iterate its selection again.
+            self._compact_iterates({v.partition(":")[0] for v in references.values()})
+
+    def _stored_result(self, saved: Mapping[str, Any], algorithm: str) -> HistoryMatchResult:
+        """Return the result of a complete run whose resume state was removed, from its files."""
+        posterior = self.run_dir.load_arrays("posterior")
+        values = saved["result"]
+        state = keep(self.layout.stack({k: posterior[k] for k in self.layout.names}))
+        self.progress.run_started(algorithm=algorithm, progress=None)
+        result = HistoryMatchResult(
+            posterior=state,
+            member_ids=posterior["member_ids"],
+            history=tuple(self.run_dir.history()),
+            converged=values["converged"],
+            complete=True,
+            selected_iteration=values["selected_iteration"],
+            stopped_by_cv=bool(values["stopped_by_cv"]),
+        )
+        self.progress.run_finished(status=run_status(result))
+        return result
+
+    def _references(
+        self, arrays: Mapping[str, NDArray[Any]]
+    ) -> tuple[dict[str, NDArray[Any]], dict[str, str]]:
+        """Split the algorithm's arrays into those to write and references.
+
+        A float64 array of at least :data:`REFERENCE_MIN_BYTES` that is byte-identical (dtype,
+        shape, bytes) to one of the latest saved iterate is written as a reference to it,
+        e.g. GIES's current state, which is its latest accepted iterate's. Only identical
+        bytes: the restored array is the same, so a resume stays bit-identical. The arrays
+        of a saved iterate are compared as held in memory: they must not be changed after
+        saving (no algorithm does; records are immutable by convention).
+        """
+        if self._latest_iterate is None:
+            return dict(arrays), {}
+        target, saved = self._latest_iterate
+        kept: dict[str, NDArray[Any]] = {}
+        references: dict[str, str] = {}
+        for key, value in arrays.items():
+            match = next(
+                (
+                    other
+                    for other, candidate in saved.items()
+                    if value.dtype == np.float64
+                    and value.nbytes >= REFERENCE_MIN_BYTES
+                    and _same_bytes(value, candidate)
+                ),
+                None,
+            )
+            if match is None:
+                kept[key] = value
+            else:
+                references[key] = f"{target}:{match}"
+        return kept, references
+
+    def _compact_iterates(self, referenced: set[str]) -> None:
+        """Rewrite the state of the iterates the run cannot need again in float32.
+
+        Called after a checkpoint is written, so the checkpoint before it (which may refer
+        to the latest iterate of its time) is superseded. Kept in float64: the prior, the
+        latest iterate (the highest saved, also after a resume: the next update's model
+        change and a surrogate's rescoring read it), the stopping rule's current selection
+        (the posterior it may finish with) and any iterate the new algorithm state refers
+        to.
+        """
+        saved = {
+            int(path.stem.removeprefix("iter_")): path
+            for path in self.run_dir.checkpoints.glob("iter_*.npz")
+            if path.stem.removeprefix("iter_").isdigit()
+        }
+        if not saved:
+            return
+        # The latest accepted iterate by the history too: a stale higher file (a crash
+        # before its record) must not let the real latest one be rounded.
+        accepted = [int(e["iteration"]) for e in self.run_dir.history_dicts() if e["accepted"]]
+        kept = {0, max(saved), *accepted[-1:]}
+        if self.stopping is not None and self.stopping.selected is not None:
+            kept.add(int(self.stopping.selected))
+        for iteration, path in sorted(saved.items()):
+            if (
+                iteration in kept
+                or path.stem in referenced
+                or members_kept(self.run_dir, iteration)
+            ):
+                continue
+            if self.run_dir.compact_iterate(path.stem):
+                logger.info(
+                    "iterate stored in float32",
+                    extra={"event": "iterate_compacted", "iteration": iteration},
+                )
+
+    def _remove_resume_state(self, result: HistoryMatchResult) -> None:
+        """Delete a completed run's algorithm state.
+
+        ``state.json`` records it, with what :meth:`_stored_result` needs besides the
+        posterior and the history.
+        """
+        saved = self.run_dir.read_state()
+        files = sorted(self.run_dir.checkpoints.glob("algorithm_state_*.npz"))
+        # state.json first: a crash between the two leaves a run marked complete with a
+        # leftover file, never a state naming a missing file without the mark.
+        self.run_dir.write_state(
+            {
+                **saved,
+                "resume_state": "removed",
+                "result": {
+                    "converged": result.converged,
+                    "selected_iteration": result.selected_iteration,
+                    "stopped_by_cv": result.stopped_by_cv,
+                },
+            }
+        )
+        for path in files:
+            path.unlink()
+        logger.info(
+            "resume state removed: the run is complete",
+            extra={"event": "resume_state_removed", "files": [p.name for p in files]},
+        )
 
     # ------------------------------------------------------------------ surrogate
 
@@ -2571,6 +2738,13 @@ class HistoryMatchingWorkflow:
     ) -> HistoryMatchResult:
         """Finish with the minimum-CV iterate ``iteration`` (from its ``iter_<k>``)."""
         saved = self.run_dir.load_arrays(f"iter_{iteration}")
+        if "state" in {str(k) for k in saved.get(FLOAT32_KEY, ())}:
+            # Never expected: with a stopping rule no iterate is rounded before the end.
+            raise WorkflowError(
+                f"{self.run_dir.path}: the selected iterate {iteration} is stored in float32 "
+                "; its exact state is lost. Please report this; set "
+                '[output] intermediate_iterates = "float64" to avoid it'
+            )
         result = self._finish(
             keep(saved["state"]),
             keep(saved["predicted"]),
@@ -2755,6 +2929,49 @@ class HistoryMatchingWorkflow:
             converged=converged,
             complete=complete,
         )
+
+
+#: Arrays of the algorithm's state at least this large are stored as references to an
+#: identical array of the latest iterate; smaller ones are not worth it.
+REFERENCE_MIN_BYTES = 1 << 20
+
+
+def _same_bytes(a: NDArray[Any], b: NDArray[Any]) -> bool:
+    """Whether two arrays have the same dtype, shape and bytes (NaN and -0.0 included).
+
+    Compared in chunks of :data:`_CHUNK_BYTES`: no temporary of the arrays' size.
+    """
+    if a.dtype != b.dtype or a.shape != b.shape:
+        return False
+    x = np.ascontiguousarray(a).reshape(-1).view(np.uint8)
+    y = np.ascontiguousarray(b).reshape(-1).view(np.uint8)
+    return all(
+        np.array_equal(x[i : i + _CHUNK_BYTES], y[i : i + _CHUNK_BYTES])
+        for i in range(0, x.size, _CHUNK_BYTES)
+    )
+
+
+def members_kept(run_dir: RunDirectory, iteration: int) -> bool:
+    """Whether forecast ``iteration`` kept a successful member's deck files.
+
+    Such an iterate stays float64: ``apex runstore import`` files those members' outputs
+    under their inputs, which must be the ones they ran with (``keep_simulations`` ``all``).
+    A folder without deck files (``MODEL*``: a simulator that writes
+    none, or a member run on another host, of which only a note is here) cannot be imported.
+    """
+    root = run_dir.path / "simulations" / f"iter_{iteration}"
+    if not root.is_dir():
+        return False
+    return any(
+        folder.is_dir()
+        and not (folder / run_dir.FAILED_MARKER).exists()
+        and any(folder.glob(f"{DECK_NAME}*"))
+        for folder in root.iterdir()
+    )
+
+
+#: Chunk of the byte comparisons (16 MiB).
+_CHUNK_BYTES = 1 << 24
 
 
 def run_status(result: HistoryMatchResult) -> str:

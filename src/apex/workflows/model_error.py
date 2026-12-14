@@ -19,7 +19,9 @@ Differences: ``shut_wells`` chooses between Luo (2026)'s zero residual for a shu
              because its ``forward`` tests the truth of a non-empty list (``"ignore"``;
              recorded in docs/mec.md). ``causal_mask``, ``save_inputs`` and ``report_dates``
              are APEX's options, not PET-fork's: off by default,
-             and runs without them are unchanged.
+             and runs without them are unchanged. ``architecture`` other than
+             ``"per_well"`` (revision 13: networks shared over wells and report times, or
+             latents without a network) is APEX's too.
 """
 
 import datetime as dt
@@ -34,13 +36,20 @@ from typing import Literal
 import numpy as np
 from numpy.typing import NDArray
 
+from apex.algorithms.model_error.aggregate import (
+    N_AGGREGATES,
+    N_INPUTS,
+    STATIC_AGGREGATES,
+    aggregate_features,
+    time_features,
+)
 from apex.algorithms.model_error.bounded import (
     OTHER,
     classify_producer,
     injector_bhp,
     producer_outputs,
 )
-from apex.algorithms.model_error.lstm import Cell, WellNetwork, well_residuals
+from apex.algorithms.model_error.lstm import Cell, WellNetwork, latent_residuals, well_residuals
 from apex.core.case_state import CaseStateReaderFactory, CornerGeometryReader, WellsReader
 from apex.core.errors import ConfigError, SimulationError
 from apex.core.options import InputFile, Text, TextList
@@ -77,7 +86,26 @@ MAX_BOUND_SCALE = 20.0
 #: The pressure unit of each unit system's summary (checked against each case's INIT).
 PRESSURE_UNITS = {"metric": "bar", "field": "psia"}
 #: The networks' inputs.
-Inputs = Literal["physics", "standardized", "noise", "shuffled", "time", "own"]
+Inputs = Literal[
+    "physics",
+    "standardized",
+    "noise",
+    "shuffled",
+    "time",
+    "own",
+    "aggregate",
+    "aggregate_noise",
+    "aggregate_shuffled",
+]
+#: The shared networks' inputs (revision 13): well-level aggregates, time and an open flag.
+AGGREGATE_INPUTS = ("aggregate", "aggregate_noise", "aggregate_shuffled")
+#: How the residuals are formed (revision 13): ``"per_well"`` networks (the method's),
+#: ``"shared"`` networks (one per kind of well), or latents without a network.
+Architecture = Literal["per_well", "shared", "independent", "constant"]
+#: The architectures without a network: ``theta`` holds the latents themselves.
+LATENT_ARCHITECTURES = ("independent", "constant")
+#: The default hidden size per architecture (``hidden_size`` unset).
+DEFAULT_HIDDEN_SIZE = {"per_well": 20, "shared": 6}
 #: The data types a producer's and an injector's network corrects by default.
 PRODUCER_DATA = ("WOPR", "WBHP", "WWCT")
 INJECTOR_DATA = ("WBHP",)
@@ -100,7 +128,19 @@ class PGLSTMModel:
     producer_data, injector_data
         Their data types, e.g. ``["WOPR", "WBHP", "WWCT"]`` and ``["WBHP"]``.
     hidden_size
-        LSTM hidden size.
+        LSTM hidden size (default 20, or 6 with ``architecture = "shared"``).
+    architecture
+        ``"per_well"`` (default, the method's): one network per well with one output layer
+        per report time. ``"shared"`` (revision 13): one network per kind of well (producers,
+        injectors), shared over that kind's wells and over the report times, with one output
+        layer per data type; it takes ``inputs`` ``"aggregate"``, ``"aggregate_noise"`` or
+        ``"aggregate_shuffled"`` only. ``"independent"``: no network, ``theta`` one latent
+        per corrected datum (wells in order, then report time, then output),
+        ``z = 2 sigma(theta) - 1``; its state variable must be in the localization's
+        ``frozen`` list. ``"constant"``: no network, one latent per well and output, the same
+        at every report time, updated. The latent architectures take no inputs (no
+        ``inputs``, ``inputs_statistics_file`` or ``save_inputs``; ``hidden_size`` and
+        ``cell`` are ignored).
     inputs
         The networks' inputs (the MEC revision's controls, comments C2
         and C4): ``"physics"`` (default) the Peaceman features at the perforated blocks;
@@ -119,14 +159,32 @@ class PGLSTMModel:
         own simulated outputs (its ``producer_data`` or ``injector_data`` from the summary;
         a deck's run only), standardized by the prior's and scaled to the well's median
         physics-slot std. ``"standardized"``, ``"noise"``, ``"time"`` and ``"own"`` read
-        ``inputs_statistics_file``; ``"physics"`` stays raw, as the method's.
+        ``inputs_statistics_file``; ``"physics"`` stays raw, as the method's. With
+        ``architecture = "shared"`` (revision 13): ``"aggregate"`` the 7 well-level physics
+        aggregates of :mod:`apex.algorithms.model_error.aggregate` standardized per kind of
+        well (``inputs_statistics_file``'s ``aggregate:<kind>:mean`` and ``:std``), 0 where
+        the well has no open block, then the time features and the open flag;
+        ``"aggregate_noise"`` the aggregates replaced by seeded standard normal values,
+        identical for every member (the static slots 5 and 6 one draw per well, the others
+        one per well and report time), 0 where the well has no open block;
+        ``"aggregate_shuffled"`` each well's aggregates taken from its donor in
+        ``aggregate_donors`` (the same member's). Oil-water decks only.
     inputs_seed
-        The seed of ``"noise"`` and ``"shuffled"`` (default 0).
+        The seed of ``"noise"``, ``"shuffled"`` and ``"aggregate_noise"`` (default 0).
     inputs_statistics_file
         The statistics of a run of the prior with ``save_inputs``, an ``.npz`` of
         ``<well>:mean`` and ``<well>:std`` (each the physics inputs' size) and, for
         ``"own"``, ``<well>:own_mean`` and ``<well>:own_std`` (each the well's outputs'), as
-        ``apex.services.model_error_inputs.write_input_statistics`` writes them.
+        ``apex.services.model_error_inputs.write_input_statistics`` writes them; for the
+        aggregate inputs ``aggregate:<kind>:mean`` and ``aggregate:<kind>:std`` (7 values
+        each, ``write_aggregate_input_statistics``).
+    time_origin
+        The ISO date the aggregate inputs' time features count years from (the deck's
+        ``START``); needed by, and only taken with, the aggregate inputs.
+    aggregate_donors
+        ``"aggregate_shuffled"``: each well's donor, one name per well in ``producers`` then
+        ``injectors`` order; a well of the same kind, never the well itself, each used once
+        within its kind (a derangement). Needed by, and only taken with, that input.
     cell
         The recurrent layer: ``"lstm"`` (default, the PG-LSTM) or ``"gru"`` (a GRU of the same
         hidden size and the same output layers; ``3H(I + H) + 6H + L(OH + O)`` parameters
@@ -177,6 +235,9 @@ class PGLSTMModel:
         the logit scale of the liquid rate's share of its target (``WOPR`` at the floor) and
         of the water cut (``ln 2`` each, odds at most doubled or halved), on the log scale of
         the BHP above its floor (``0.05``, about +-5 %; an injector's above 0).
+    bound_scale_wbhp_injector
+        ``"control_aware"``: the injectors' WBHP bound (revision 13); unset (default),
+        ``bound_scale_wbhp`` bounds both kinds, set, ``bound_scale_wbhp`` the producers' only.
     floor_tolerance
         ``"control_aware"``: a producer is at its floor ``F`` when ``|g_bhp - F| <=
         floor_tolerance F`` (default ``1e-3``).
@@ -203,7 +264,7 @@ class PGLSTMModel:
         injectors: TextList = (),
         producer_data: TextList = PRODUCER_DATA,
         injector_data: TextList = INJECTOR_DATA,
-        hidden_size: int = 20,
+        hidden_size: int | None = None,
         cell: Cell = "lstm",
         inputs: Inputs = "physics",
         inputs_seed: int = 0,
@@ -222,6 +283,10 @@ class PGLSTMModel:
         floor_tolerance: float = 1e-3,
         target_tolerance: float = 1e-3,
         reach_sigmas: float = 3.0,
+        architecture: Architecture = "per_well",
+        time_origin: Text | None = None,
+        aggregate_donors: TextList = (),
+        bound_scale_wbhp_injector: float | None = None,
     ) -> None:
         if not producers and not injectors:
             raise ValueError("pg_lstm needs at least one producer or injector")
@@ -236,15 +301,34 @@ class PGLSTMModel:
         self.case_state_reader: CaseStateReaderFactory | None = None
         self.report_steps = tuple(steps)
         self.shut_wells: ShutWells = shut_wells
-        if inputs not in ("physics", "standardized", "noise", "shuffled", "time", "own"):
+        if inputs not in (
+            "physics", "standardized", "noise", "shuffled", "time", "own", *AGGREGATE_INPUTS
+        ):  # fmt: skip
             raise ValueError(
-                "inputs must be 'physics', 'standardized', 'noise', 'shuffled', 'time' or "
-                f"'own', got {inputs!r}"
+                "inputs must be 'physics', 'standardized', 'noise', 'shuffled', 'time', "
+                f"'own', 'aggregate', 'aggregate_noise' or 'aggregate_shuffled', got {inputs!r}"
             )
-        if (inputs in SCALED_INPUTS) != (inputs_statistics_file is not None):
+        if architecture not in ("per_well", "shared", *LATENT_ARCHITECTURES):
             raise ValueError(
-                "pg_lstm: inputs = 'standardized', 'noise', 'time' and 'own' need "
-                "inputs_statistics_file, and only they take one"
+                "architecture must be 'per_well', 'shared', 'independent' or 'constant', "
+                f"got {architecture!r}"
+            )
+        self.architecture: Architecture = architecture
+        _check_architecture(
+            architecture, inputs, inputs_statistics_file, save_inputs, phases, time_origin,
+            report_dates, aggregate_donors, list(producers), list(injectors),
+        )  # fmt: skip
+        if architecture in LATENT_ARCHITECTURES:
+            logger.info(
+                "pg_lstm: architecture = %r has no network; hidden_size and cell are ignored",
+                architecture,
+            )
+        if architecture not in LATENT_ARCHITECTURES and (inputs in SCALED_INPUTS) != (
+            inputs_statistics_file is not None
+        ):
+            raise ValueError(
+                "pg_lstm: inputs = 'standardized', 'noise', 'time', 'own' and the aggregate "
+                "inputs need inputs_statistics_file, and only they take one"
             )
         if inputs == "standardized" and "gas" in [str(p).lower() for p in phases]:
             # physics_input_statistics drops every 0 as padding, but a gas feature is truly
@@ -265,15 +349,30 @@ class PGLSTMModel:
         self.well_specs = [(w, "producer", tuple(producer_data)) for w in producers] + [
             (w, "injector", tuple(injector_data)) for w in injectors
         ]
-        self.hidden_size = int(hidden_size)
+        self.hidden_size = int(
+            DEFAULT_HIDDEN_SIZE.get(architecture, 1) if hidden_size is None else hidden_size
+        )
+        self.time_origin = None if time_origin is None else str(time_origin)
+        self.aggregate_donors = tuple(str(d) for d in aggregate_donors)
+        self.bound_scale_wbhp_injector = (
+            None if bound_scale_wbhp_injector is None else float(bound_scale_wbhp_injector)
+        )
         if cell not in ("lstm", "gru"):
             raise ValueError(f"cell must be 'lstm' or 'gru', got {cell!r}")
         self.cell: Cell = cell
         self.scales: dict[str, float] | None = None
         self.report_dates = _report_dates(report_dates, len(steps))
+        self._time: NDArray[np.float64] | None = None
+        if self.inputs in AGGREGATE_INPUTS:
+            assert self.time_origin is not None  # _check_architecture
+            try:
+                self._time = time_features(self.report_dates, self.time_origin)
+            except ValueError as error:
+                raise ValueError(f"pg_lstm: {error}") from None
         self.wells: list[WellSchedule] = []
         self.networks: list[WellNetwork] = []
         self._slices: list[slice] = []
+        self._n_params = 0
         if schedule_file is not None:
             files = [Path(schedule_file)]
             if initial_schedule_file is not None:
@@ -302,6 +401,19 @@ class PGLSTMModel:
         self.floor_tolerance = float(floor_tolerance)
         self.target_tolerance = float(target_tolerance)
         self.reach_sigmas = float(reach_sigmas)
+        if self.bound_scale_wbhp_injector is not None and correction != "control_aware":
+            raise ValueError(
+                "pg_lstm: bound_scale_wbhp_injector bounds control_aware's injector BHP shift; "
+                f"it has no effect with correction = {correction!r}"
+            )
+        if self.bound_scale_wbhp_injector is not None and not (
+            math.isfinite(self.bound_scale_wbhp_injector)
+            and 0 < self.bound_scale_wbhp_injector <= MAX_BOUND_SCALE
+        ):
+            raise ValueError(
+                f"pg_lstm: bound_scale_wbhp_injector must be in (0, {MAX_BOUND_SCALE:g}], got "
+                f"{self.bound_scale_wbhp_injector}"
+            )
         self.controls: dict[str, ProducerControls] | None = None
         self.unit_system = "metric"  # the deck's, set with the controls
         self._check_correction()
@@ -354,6 +466,11 @@ class PGLSTMModel:
                 raise ValueError(f"pg_lstm: {name} must be in (0, 1), got {tolerance}")
         if not (math.isfinite(self.reach_sigmas) and self.reach_sigmas >= 0):
             raise ValueError(f"pg_lstm: reach_sigmas must be >= 0, got {self.reach_sigmas}")
+
+    @property
+    def requires_frozen_parameters(self) -> bool:
+        """Whether the run's localization must freeze ``theta`` (``"independent"``, rev. 13)."""
+        return self.architecture == "independent"
 
     @property
     def control_aware(self) -> bool:
@@ -482,6 +599,9 @@ class PGLSTMModel:
                 f"pg_lstm: the layout's wells {[w.name for w in wells]} are not {names}"
             )
         self.wells = list(wells)
+        if self.architecture != "per_well":
+            self._use_layout_revision_13()
+            return
         for w in wells:
             if self.inputs not in SCALED_INPUTS:
                 continue
@@ -507,6 +627,54 @@ class PGLSTMModel:
         ]
         offsets = np.cumsum([0] + [n.n_params for n in self.networks])
         self._slices = [slice(int(a), int(b)) for a, b in itertools.pairwise(offsets)]
+        self._n_params = int(offsets[-1])
+
+    def _use_layout_revision_13(self) -> None:
+        """Size the shared networks or the latents (revision 13), after the layout.
+
+        ``"shared"``: one network per kind of well that has wells, the producers' first, each
+        well's slice its kind's. ``"independent"``: ``L O_w`` latents per well, in report
+        time then output order; ``"constant"``: ``O_w`` per well.
+
+        Raises
+        ------
+        ValueError
+            If ``inputs_statistics_file`` lacks a kind's aggregate statistics.
+        """
+        steps = len(self.report_steps)
+        if self.architecture in LATENT_ARCHITECTURES:
+            self.networks = []
+            sizes = [
+                len(w.outputs) * (steps if self.architecture == "independent" else 1)
+                for w in self.wells
+            ]
+            offsets = np.cumsum([0, *sizes])
+            self._slices = [slice(int(a), int(b)) for a, b in itertools.pairwise(offsets)]
+            self._n_params = int(offsets[-1])
+            return
+        kinds: dict[str, tuple[WellNetwork, slice]] = {}
+        start = 0
+        for kind in ("producer", "injector"):
+            members = [w for w in self.wells if w.kind == kind]
+            if not members:
+                continue  # a kind without wells has no network
+            for part in ("mean", "std"):
+                stat = self._statistics.get(f"aggregate:{kind}:{part}")
+                if stat is None or stat.shape != (N_AGGREGATES,):
+                    raise ValueError(
+                        f"pg_lstm: inputs_statistics_file needs aggregate:{kind}:{part} of "
+                        f"{N_AGGREGATES} values (apex.services.model_error_inputs."
+                        "write_aggregate_input_statistics)"
+                    )
+            network = WellNetwork(
+                N_INPUTS, self.hidden_size, len(members[0].outputs), steps, self.cell,
+                shared_head=True,
+            )  # fmt: skip
+            kinds[kind] = (network, slice(start, start + network.n_params))
+            start += network.n_params
+        self.networks = [kinds[w.kind][0] for w in self.wells]
+        self._slices = [kinds[w.kind][1] for w in self.wells]
+        self._n_params = start
 
     @property
     def masks_parameters(self) -> bool:
@@ -531,6 +699,9 @@ class PGLSTMModel:
             raise ValueError("pg_lstm: the parameter mask needs report_dates")
         position = {date: t for t, date in enumerate(self.report_dates)}
         mask = np.zeros((self.n_params, len(keys)), dtype=bool)
+        if self.architecture in LATENT_ARCHITECTURES:
+            self._latent_mask(mask, keys, position)
+            return mask
         for well, network, part in zip(self.wells, self.networks, self._slices, strict=True):
             h, o = network.hidden_size, network.output_size
             recurrent = network.recurrent_params  # shared over the report times
@@ -544,7 +715,8 @@ class PGLSTMModel:
                         f"pg_lstm: {key} is not at one of the report dates {self.report_dates}"
                     )
                 mask[part.start : part.start + recurrent, i] = True
-                head = part.start + recurrent + t * (o * h + o)
+                # Report time t's output layer, or the one every time shares (revision 13).
+                head = part.start + recurrent + (0 if network.shared_head else t) * (o * h + o)
                 heads = [well.outputs.index(output)]
                 if self.control_aware and output == "WOPR" and "WWCT" in well.outputs:
                     # Revision 12: the oil rate follows the corrected water cut.
@@ -553,6 +725,38 @@ class PGLSTMModel:
                     mask[head + k * h : head + (k + 1) * h, i] = True  # row k of fc_t.weight
                     mask[head + o * h + k, i] = True  # fc_t.bias[k]
         return mask
+
+    def _latent_mask(
+        self, mask: NDArray[np.bool_], keys: Sequence[DataKey], position: dict[str, int]
+    ) -> None:
+        """Fill the exact mask of the latent architectures (revision 13), in place.
+
+        ``"independent"``: latent ``(w, t, k)`` acts on output ``k`` of well ``w`` at ``t``
+        only; ``"constant"``: latent ``(w, k)`` on output ``k`` of ``w`` at every time. Under
+        ``"control_aware"`` the water cut's latent also acts on the oil rate (revision 12).
+
+        Raises
+        ------
+        ValueError
+            If a corrected key's date is not one of ``report_dates``.
+        """
+        for well, part in zip(self.wells, self._slices, strict=True):
+            o = len(well.outputs)
+            for i, key in enumerate(keys):
+                output, _, name = key.datatype.partition(":")
+                if key.index is not None or name != well.name or output not in well.outputs:
+                    continue
+                t = position.get(key.time[:10])
+                if t is None:
+                    raise ValueError(
+                        f"pg_lstm: {key} is not at one of the report dates {self.report_dates}"
+                    )
+                heads = [well.outputs.index(output)]
+                if self.control_aware and output == "WOPR" and "WWCT" in well.outputs:
+                    heads.append(well.outputs.index("WWCT"))
+                for k in heads:
+                    offset = t * o + k if self.architecture == "independent" else k
+                    mask[part.start + offset, i] = True
 
     @property
     def summary_vectors(self) -> list[tuple[str, str]]:
@@ -574,8 +778,8 @@ class PGLSTMModel:
 
     @property
     def n_params(self) -> int:
-        """Parameters of every network: the recurrent layers' and ``sum L(OH + O)``."""
-        return sum(n.n_params for n in self.networks)
+        """Parameters of every network (each shared one once), or the latents (revision 13)."""
+        return self._n_params
 
     def fit(self, observations: ObservationSet) -> None:
         """Set each output's scale ``u = 0.9999 max_t d_obs`` (PET-fork's upper bound).
@@ -611,6 +815,16 @@ class PGLSTMModel:
                     )
         if self.control_aware:
             self._check_reachable(observations)
+        # Revision 13: the scales and the reachability check read every observation, held-out
+        # (cv, test) data included. With the additive correction u scales every residual, so
+        # a held-out observation larger than the history's changes the forecasts and the
+        # update; with control_aware u is unused and the check can only refuse a run.
+        logger.info(
+            "pg_lstm fit: %d observation(s) read, held-out (cv, test) data included, for the "
+            "residual scales%s",
+            observations.n_data,
+            " and the reachability check" if self.control_aware else "",
+        )
         self.scales = scales
 
     def _check_reachable(self, observations: ObservationSet) -> None:
@@ -706,6 +920,11 @@ class PGLSTMModel:
             vectors.
         """
         steps = len(self.report_steps)
+        if self.architecture in LATENT_ARCHITECTURES:
+            # No network, no inputs: nothing is read from the member's states.
+            return [np.zeros((steps, 0)) for _ in self.wells]
+        if self.inputs in AGGREGATE_INPUTS:
+            return self._aggregate_inputs(files)
         if self.inputs == "time":
             # A ramp in every slot with that slot's physics mean and std (the PI's "scale to
             # physics": the physics inputs are raw, so a [0, 1] ramp would be orders of
@@ -755,6 +974,77 @@ class PGLSTMModel:
                 for w, x in zip(self.wells, physics, strict=True)
             ]
         return physics
+
+    def _aggregate_inputs(self, files: BlockStates) -> list[NDArray[np.float64]]:
+        """Return each well's shared-network inputs ``(n_steps, 10)`` (revision 13).
+
+        Slots 0-6 the aggregates (:mod:`apex.algorithms.model_error.aggregate`) standardized
+        by the well's kind's pooled statistics (a slot constant over them is 0), replaced by
+        seeded noise (``"aggregate_noise"``) or by the donor's (``"aggregate_shuffled"``),
+        and 0 where the well's own ``B`` is empty; slots 7-8 the time features; slot 9 the
+        open flag, 1 where the well is open and ``B`` is not empty.
+        """
+        steps = len(self.report_steps)
+        assert self._time is not None
+        names = feature_names(self.phases)
+        standardized: dict[str, NDArray[np.float64]] = {}
+        live: dict[str, NDArray[np.bool_]] = {}
+        if self.inputs == "aggregate_noise":
+            # Only the layout's B (perforated, not padding) is needed: padding is of the
+            # member's states (an inactive cell), so the states are read as for the others.
+            physics = well_features(files, self.wells, self.report_steps, self.phases)
+            for well, x in zip(self.wells, physics, strict=True):
+                try:
+                    _, live[well.name] = aggregate_features(x, well.perforated, names)
+                except ValueError as error:
+                    raise SimulationError(f"pg_lstm: {well.name}: {error}") from None
+                standardized[well.name] = self._aggregate_noise(well)
+        else:
+            physics = well_features(files, self.wells, self.report_steps, self.phases)
+            for well, x in zip(self.wells, physics, strict=True):
+                try:
+                    raw, live[well.name] = aggregate_features(x, well.perforated, names)
+                except ValueError as error:
+                    raise SimulationError(f"pg_lstm: {well.name}: {error}") from None
+                mean = self._statistics[f"aggregate:{well.kind}:mean"]
+                std = self._statistics[f"aggregate:{well.kind}:std"]
+                constant = std <= CONSTANT_RTOL * np.maximum(np.abs(mean), 1.0)
+                z = np.where(constant, 0.0, (raw - mean) / np.where(constant, 1.0, std))
+                standardized[well.name] = np.where(live[well.name][:, None], z, 0.0)
+        donors = dict(zip([w.name for w in self.wells], self.aggregate_donors, strict=False))
+        result = []
+        for well in self.wells:
+            source = donors[well.name] if self.inputs == "aggregate_shuffled" else well.name
+            own = live[well.name]
+            x = np.zeros((steps, N_INPUTS))
+            x[:, :N_AGGREGATES] = np.where(own[:, None], standardized[source], 0.0)
+            x[:, N_AGGREGATES : N_AGGREGATES + 2] = self._time
+            x[:, N_AGGREGATES + 2] = (np.asarray(well.open, dtype=bool) & own).astype(float)
+            result.append(x)
+        return result
+
+    def _aggregate_noise(self, well: WellSchedule) -> NDArray[np.float64]:
+        """Return a well's noise aggregates ``(n_steps, 7)``, the same every call and member.
+
+        The stream ``default_rng([inputs_seed, crc32(name)])`` draws 7 standard normals, the
+        static slots' (5 and 6, constant in time), then ``n_steps x 7`` in C order, the
+        dynamic slots' (0-4) per report time, as :meth:`_noise` does.
+        """
+        steps = len(self.report_steps)
+        static = np.isin(np.arange(N_AGGREGATES), STATIC_AGGREGATES)
+        rng = np.random.default_rng([self.inputs_seed, _key(well.name)])
+        once, every = rng.standard_normal(N_AGGREGATES), rng.standard_normal((steps, N_AGGREGATES))
+        return np.where(static, once, every)
+
+    def _bound_scale(self, well: WellSchedule, output: str) -> float:
+        """Return the bound ``c`` of a well's output (an injector's WBHP its own, revision 13)."""
+        if (
+            output == "WBHP"
+            and well.kind == "injector"
+            and self.bound_scale_wbhp_injector is not None
+        ):
+            return self.bound_scale_wbhp_injector
+        return self.bound_scales[output]
 
     def _standardized(
         self, well: WellSchedule, physics: NDArray[np.float64]
@@ -831,6 +1121,8 @@ class PGLSTMModel:
                 f"got {theta.shape}"
             )
         result = {}
+        if self.architecture in LATENT_ARCHITECTURES:
+            return self._latent_residuals(theta)
         for well, network, part, x in zip(
             self.wells, self.networks, self._slices, sequences, strict=True
         ):
@@ -841,13 +1133,35 @@ class PGLSTMModel:
                 every = np.ones((len(self.report_steps), len(well.outputs)), dtype=bool)
                 z = well_residuals(network, x[:, :, None], theta[part, None], unit, every)
                 for k, output in enumerate(well.outputs):
-                    result[f"{output}:{well.name}"] = self.bound_scales[output] * z[:, k, 0]
+                    result[f"{output}:{well.name}"] = self._bound_scale(well, output) * z[:, k, 0]
                 continue
             scale = self.output_scale(well)
             open_mask = self.open_mask(well)
             r = well_residuals(network, x[:, :, None], theta[part, None], scale, open_mask)[:, :, 0]
             for k, output in enumerate(well.outputs):
                 result[f"{output}:{well.name}"] = r[:, k]
+        return result
+
+    def _latent_residuals(self, theta: NDArray[np.float64]) -> dict[str, NDArray[np.float64]]:
+        """Each output's residuals from the latents themselves (revision 13), no network."""
+        steps = len(self.report_steps)
+        result = {}
+        for well, part in zip(self.wells, self._slices, strict=True):
+            o = len(well.outputs)
+            if self.architecture == "independent":
+                latents = theta[part].reshape(steps, o)  # report time, then output
+            else:
+                latents = np.broadcast_to(theta[part], (steps, o))
+            if self.control_aware:
+                unit = np.ones(o)
+                every = np.ones((steps, o), dtype=bool)
+                z = latent_residuals(latents[:, :, None], unit, every)[:, :, 0]
+                for k, output in enumerate(well.outputs):
+                    result[f"{output}:{well.name}"] = self._bound_scale(well, output) * z[:, k]
+                continue
+            r = latent_residuals(latents[:, :, None], self.output_scale(well), self.open_mask(well))
+            for k, output in enumerate(well.outputs):
+                result[f"{output}:{well.name}"] = r[:, k, 0]
         return result
 
     def control_aware_residuals(
@@ -1039,6 +1353,92 @@ class PGLSTMModel:
         return values
 
 
+def _check_architecture(
+    architecture: str,
+    inputs: str,
+    statistics: object,
+    save_inputs: bool,
+    phases: Sequence[str],
+    time_origin: object,
+    report_dates: Sequence[str],
+    donors: Sequence[str],
+    producers: Sequence[str],
+    injectors: Sequence[str],
+) -> None:
+    """Refuse what an architecture or the aggregate inputs cannot take (revision 13).
+
+    Raises
+    ------
+    ValueError
+        Naming the combination refused.
+    """
+    if architecture in LATENT_ARCHITECTURES:
+        if inputs != "physics" or statistics is not None or save_inputs:
+            raise ValueError(
+                f"pg_lstm: architecture = {architecture!r} has no network and takes no inputs: "
+                "leave out inputs, inputs_statistics_file and save_inputs"
+            )
+    elif architecture == "shared" and inputs not in AGGREGATE_INPUTS:
+        raise ValueError(
+            "pg_lstm: architecture = 'shared' takes inputs = 'aggregate', 'aggregate_noise' or "
+            f"'aggregate_shuffled' (one network over wells needs well-level inputs), not {inputs!r}"
+        )
+    elif architecture == "per_well" and inputs in AGGREGATE_INPUTS:
+        raise ValueError(f"pg_lstm: inputs = {inputs!r} needs architecture = 'shared'")
+    if inputs in AGGREGATE_INPUTS:
+        if time_origin is None:
+            raise ValueError(f"pg_lstm: inputs = {inputs!r} needs time_origin, an ISO date")
+        if not report_dates:
+            raise ValueError(f"pg_lstm: inputs = {inputs!r} needs report_dates")
+        if sorted(str(p).lower() for p in phases) != ["oil", "water"]:
+            raise ValueError(
+                f"pg_lstm: inputs = {inputs!r} aggregates an oil-water deck's water saturation "
+                f"and densities: phases must be oil and water, got {list(phases)}"
+            )
+    elif time_origin is not None:
+        raise ValueError("pg_lstm: time_origin is taken only with the aggregate inputs")
+    if (inputs == "aggregate_shuffled") != bool(donors):
+        raise ValueError(
+            "pg_lstm: aggregate_donors is needed by, and taken only with, "
+            "inputs = 'aggregate_shuffled'"
+        )
+    if donors:
+        _check_donors([str(d) for d in donors], [str(w) for w in producers],
+                      [str(w) for w in injectors])  # fmt: skip
+
+
+def _check_donors(donors: list[str], producers: list[str], injectors: list[str]) -> None:
+    """Refuse a donor list that is not a derangement within each kind (revision 13).
+
+    Raises
+    ------
+    ValueError
+        If the list's length is not the wells', a donor is the well itself or of the other
+        kind, or a donor is used twice.
+    """
+    wells = producers + injectors
+    if len(donors) != len(wells):
+        raise ValueError(
+            f"pg_lstm: aggregate_donors needs one donor per well ({len(wells)}, producers then "
+            f"injectors), got {len(donors)}"
+        )
+    for kind, names, given in (
+        ("producer", producers, donors[: len(producers)]),
+        ("injector", injectors, donors[len(producers) :]),
+    ):
+        for well, donor in zip(names, given, strict=True):
+            if donor == well:
+                raise ValueError(f"pg_lstm: aggregate_donors gives {well} itself as its donor")
+            if donor not in names:
+                raise ValueError(
+                    f"pg_lstm: aggregate_donors gives {well} the donor {donor!r}, which is not "
+                    f"a {kind}"
+                )
+        repeated = sorted({d for d in given if given.count(d) > 1})
+        if repeated:
+            raise ValueError(f"pg_lstm: aggregate_donors uses {repeated} more than once")
+
+
 def _report_dates(dates: Sequence[str], n_steps: int) -> tuple[str, ...]:
     """Return ``report_dates`` as ISO dates, one per report step, increasing (or none).
 
@@ -1070,7 +1470,7 @@ def _input_feature(key: DataKey) -> tuple[int, str] | None:
 
 
 #: The inputs that read inputs_statistics_file.
-SCALED_INPUTS = ("standardized", "noise", "time", "own")
+SCALED_INPUTS = ("standardized", "noise", "time", "own", *AGGREGATE_INPUTS)
 #: ``"standardized"``: a slot whose std is at most this fraction of ``max(|mean|, 1)`` is
 #: constant over the prior (the std of identical values is the mean's rounding error).
 CONSTANT_RTOL = 1e-10
@@ -1133,4 +1533,89 @@ def physics_input_statistics(run_dir: Path, iteration: int = 0) -> dict[str, NDA
         live = [r[r != 0.0] for r in rows]
         arrays[f"{well}:mean"] = np.array([v.mean() if v.size else 0.0 for v in live])
         arrays[f"{well}:std"] = np.array([v.std() if v.size else 0.0 for v in live])
+    return arrays
+
+
+def aggregate_input_statistics(
+    run_dir: Path,
+    wells: Sequence[WellSchedule],
+    report_dates: Sequence[str],
+    iteration: int = 0,
+    until: str | None = None,
+) -> dict[str, NDArray[np.float64]]:
+    """Return the shared networks' aggregate statistics from a run's saved inputs.
+
+    The run is one with ``save_inputs`` and the raw ``"physics"``
+    inputs (a run of the prior): its checkpoint ``iter_<iteration>.npz`` holds each well's
+    per-block inputs ``MEC:X<j>:<well>`` at every report date and member. For each kind of
+    well, the 7 aggregates (:func:`~apex.algorithms.model_error.aggregate.aggregate_features`,
+    an oil-water layout) are pooled over its wells, the report dates up to ``until``
+    (inclusive; every date without it) and the members, where the well's ``B`` is not
+    empty; their mean and std (ddof 0) are ``aggregate:<kind>:mean`` and
+    ``aggregate:<kind>:std``, each ``(7,)``.
+
+    Parameters
+    ----------
+    run_dir
+        The run's directory.
+    wells
+        The run's well layout (its model's ``wells``), giving each well's kind, blocks and
+        perforations at the report dates.
+    report_dates
+        The ISO date of each report step of the layout.
+    iteration
+        The checkpoint read.
+    until
+        The last ISO date pooled (a history cutoff), or ``None``.
+
+    Raises
+    ------
+    ConfigError
+        If the checkpoint is missing or lacks a well's saved inputs at a report date, or a
+        kind has no entry to pool.
+    """
+    path = run_dir / "checkpoints" / f"iter_{iteration}.npz"
+    if not path.is_file():
+        raise ConfigError(f"no checkpoint {path}")
+    with np.load(path, allow_pickle=False) as stored:
+        if "auxiliary_keys" not in stored:
+            raise ConfigError(f"{path} holds no model-error outputs")
+        keys = [str(k) for k in stored["auxiliary_keys"]]
+        values = np.asarray(stored["auxiliary_predicted"], dtype=np.float64)
+    rows = {key: i for i, key in enumerate(keys)}
+    last = None if until is None else dt.date.fromisoformat(str(until))
+    names = feature_names(("oil", "water"))
+    pooled: dict[str, list[NDArray[np.float64]]] = {}
+    for well in wells:
+        width = len(names) * len(well.blocks)
+        steps = [
+            t
+            for t, d in enumerate(report_dates)
+            if last is None or dt.date.fromisoformat(str(d)) <= last
+        ]
+        physics = np.empty((len(steps), width, values.shape[-1]))
+        for row, t in enumerate(steps):
+            for j in range(width):
+                key = f"{RESIDUAL_PREFIX}{INPUT_PREFIX}{j}:{well.name}@{report_dates[t]}"
+                if key not in rows:
+                    raise ConfigError(
+                        f"{path} has no saved input {key}: run the prior with save_inputs and "
+                        "inputs = 'physics' on the same layout"
+                    )
+                physics[row, j] = values[rows[key]]
+        if not np.all(np.isfinite(physics)):
+            raise ConfigError(f"{path}: {well.name}'s saved inputs are not all finite")
+        try:
+            raw, live = aggregate_features(physics, well.perforated[steps], names)
+        except ValueError as error:
+            raise ConfigError(f"{path}: {well.name}: {error}") from None
+        # Entries where B is not empty: (n_live, 7) over dates x members.
+        pooled.setdefault(well.kind, []).append(np.moveaxis(raw, 1, -1)[live])
+    arrays: dict[str, NDArray[np.float64]] = {}
+    for kind, parts in pooled.items():
+        entries = np.concatenate(parts)
+        if entries.shape[0] == 0:
+            raise ConfigError(f"{path}: no {kind} has an open block at the pooled dates")
+        arrays[f"aggregate:{kind}:mean"] = entries.mean(axis=0)
+        arrays[f"aggregate:{kind}:std"] = entries.std(axis=0)
     return arrays

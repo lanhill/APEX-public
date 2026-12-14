@@ -84,6 +84,8 @@ def _run(folder: Path, members: int = 12) -> tuple[Path, Path]:
     config = cases.write_case(
         folder, simulator="test_import_linear", members=members, method=cases.ESMDA
     )
+    # Every member's folder: the default keeps only the latest forecast's.
+    config.write_text(config.read_text() + '\n[output]\nkeep_simulations = "all"\n')
     cwd = Path.cwd()
     os.chdir(folder)
     try:

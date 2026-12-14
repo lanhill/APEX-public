@@ -101,6 +101,13 @@ def read_pretraining_data(
     section = config.model_error
     if section is None or section.name != "pg_lstm":
         raise ConfigError(f'{run_dir} ran without [model_error] name = "pg_lstm"')
+    if section.options.get("architecture", "per_well") != "per_well":
+        # Pre-training fits one network per well with one output layer
+        # per report time; the shared networks and the latents have neither.
+        raise ConfigError(
+            f"{run_dir}: pre-training fits pg_lstm's per-well networks; this run used "
+            f"architecture = {section.options['architecture']!r}"
+        )
     if section.options.get("correction", "additive") != "additive":
         # Pre-training fits the additive residual u (2 s - 1) to
         # targets; the control-aware correction's bounded shifts have no such targets yet.

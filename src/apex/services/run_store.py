@@ -553,6 +553,15 @@ def _member_states(
     checkpointed = (Path(run_dir) / "checkpoints" / f"iter_{iteration}.npz").is_file()
     if checkpointed and RunDirectory(run_dir).history():
         iterate = RunResults(run_dir, layout).iterate(iteration)  # its errors are loud
+        if iterate.state_float32:
+            # The members ran on the unrounded state; filing their
+            # outputs under the rounded inputs would give them inputs they were not run with.
+            raise ConfigError(
+                f"{run_dir}: iterate {iteration}'s state is stored in float32 (an intermediate "
+                "iterate, [output] intermediate_iterates), not the inputs its members ran with; "
+                "import the prior, the posterior or the last iterate, or give the members' "
+                "states (--ensemble)"
+            )
         return dict(iterate.state), [int(m) for m in iterate.member_ids]
     if iteration != 0:
         raise ConfigError(

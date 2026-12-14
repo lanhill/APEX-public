@@ -206,6 +206,9 @@ class TransformUpdate(_TransformUpdate):
     ``energy`` option. See the module docstring.
     """
 
+    #: The family page that teaches choosing a strategy (``plugin_doc_page``).
+    doc_page: ClassVar[str] = "update_strategies.md"
+
     name: ClassVar[str] = "subspace2"
 
 
@@ -225,6 +228,9 @@ class MarginalISUpdate(_TransformUpdate):
     s
         Prior scale of the whitened errors, 1 (PET's): ``C_d`` is right on average.
     """
+
+    #: The family page that teaches choosing a strategy (``plugin_doc_page``).
+    doc_page: ClassVar[str] = "update_strategies.md"
 
     name: ClassVar[str] = "margis"
 

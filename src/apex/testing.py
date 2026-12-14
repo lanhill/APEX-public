@@ -711,3 +711,19 @@ options = {{ workers = {workers} }}
         surrogate_models.remove(MEAN_AFFINE_FIELDS)
     gate = json.loads((result.path / "gate.json").read_text())
     return FieldBuild(result.path, result.complete, gate, seconds)
+
+
+def full_iterates(config: Path) -> Path:
+    """Keep every saved iterate in float64; return ``config``.
+
+    For tests that recompute exact values from intermediate iterates, which runs otherwise
+    store in float32. Adds the option to the configuration's ``[output]``, or that section.
+    """
+    text = config.read_text()
+    line = 'intermediate_iterates = "float64"\n'
+    if "\n[output]\n" in text:
+        text = text.replace("\n[output]\n", "\n[output]\n" + line, 1)
+    else:
+        text += "\n[output]\n" + line
+    config.write_text(text)
+    return config

@@ -83,6 +83,9 @@ class HybridUpdate(EmitsDiagnostics):
         Fraction of the singular-value sum kept per level, in ``(0, 1]`` (default 0.98).
     """
 
+    #: The family page that teaches choosing a strategy (``plugin_doc_page``).
+    doc_page: ClassVar[str] = "update_strategies.md"
+
     requires_reference_prediction = False
     relative_damping = False
     #: Needs each member's level: only multilevel ES-MDA provides them.

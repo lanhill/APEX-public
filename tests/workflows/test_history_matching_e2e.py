@@ -293,15 +293,17 @@ def test_localized_esmda_runs_and_resumes_identically(
 
     reference = composition.start(whole.config)
     composition.start(parts.config, max_steps=1)
+    # The prior taper is part of the algorithm's checkpointed state, read while
+    # the run is stopped: a complete run removes it.
+    [state_file] = (parts.directory / "runs" / "parts" / "checkpoints").glob(
+        "algorithm_state_*.npz"
+    )
+    with np.load(state_file) as data:
+        saved = set(data.files)
     resumed = composition.resume(parts.directory / "runs" / "parts")
 
     np.testing.assert_array_equal(resumed.posterior, reference.posterior)
     assert reference.history[-1].data_mismatch_mean < reference.history[0].data_mismatch_mean
-    # The prior taper is part of the algorithm's checkpointed state.
-    [state_file] = (parts.directory / "runs" / "parts" / "checkpoints").glob(
-        "algorithm_state_*.npz"
-    )
-    saved = np.load(state_file)
     # "adaptive" is the prior-only method (2026-09-28), as its alias "adaptive_prior". A soft
     # taper is recomputed by default since 2026-11-27: its inputs are
     # stored; a dense or packed one is packed exactly (localization.pack_taper).

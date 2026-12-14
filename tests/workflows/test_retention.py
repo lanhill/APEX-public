@@ -46,7 +46,12 @@ def _kept(case: Case, name: str) -> set[str]:
 def test_each_policy_keeps_what_it_says(
     linear_case: CaseFactory, policy: str, expected: set[str]
 ) -> None:
-    everything = linear_case(name="all", ensemble_size=8, simulator_extra=EXTRA, failures=FAILURES)
+    everything = linear_case(
+        name="all",
+        ensemble_size=8,
+        simulator_extra=EXTRA,
+        failures=f'{FAILURES}\n\n[output]\nkeep_simulations = "all"',
+    )
     pruned = linear_case(
         name=policy,
         ensemble_size=8,

@@ -140,6 +140,9 @@ class RLMMACUpdate(EmitsDiagnostics):
         theory.
     """
 
+    #: The family page that teaches choosing a strategy (``plugin_doc_page``).
+    doc_page: ClassVar[str] = "update_strategies.md"
+
     #: This strategy needs the forecast of the ensemble-mean state (an extra simulation).
     requires_reference_prediction = True
     #: ``lambda`` scales the spectrum (``gamma = lambda * mean(s^2)``): at 0 there is no

@@ -14,6 +14,7 @@ from apex.core.diagnostics import Item, RecordingDiagnostics
 from apex.core.errors import ConfigError
 from apex.services import composition
 from apex.storage.run_results import RunResults
+from apex.testing import full_iterates
 
 
 class Case(Protocol):
@@ -87,7 +88,7 @@ def test_the_saved_gain_is_the_update_of_that_step(linear_case: CaseFactory) -> 
     case = linear_case(
         ensemble_size=24, method=_method(ESMDA), failures='[output]\ndiagnostics = ["gain", "step"]'
     )
-    composition.start(case.config)
+    composition.start(full_iterates(case.config))
     results = composition.load_results(case.directory / "runs" / "case")
     items, _ = results.diagnostics(1)
     prior, first = results.iterate(0), results.iterate(1)

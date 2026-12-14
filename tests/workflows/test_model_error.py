@@ -635,6 +635,12 @@ def _halves_case(directory: Path, localization: str | None) -> Path:
     return config
 
 
+def _full_iterates(config: Path) -> Path:
+    """Keep every iterate in float64: a test that compares their bytes."""
+    config.write_text(config.read_text() + '\n[output]\nintermediate_iterates = "float64"\n')
+    return config
+
+
 def _saved_taper(state: "np.lib.npyio.NpzFile") -> np.ndarray:
     """The taper a checkpoint holds (packed since 2026-11-26, localization.unpack_taper)."""
     prefix = "method_state:"
@@ -653,7 +659,9 @@ def test_frozen_parameters_keep_their_prior_draw_through_a_run_and_a_resume(
     try:
         localization = ('localization = { name = "adaptive_prior", options = { frozen = '
                         '["nn_params"] } }')  # fmt: skip
-        composition.start(_halves_case(tmp_path / "whole", localization), max_steps=3)
+        composition.start(
+            _full_iterates(_halves_case(tmp_path / "whole", localization)), max_steps=3
+        )
         checkpoints = sorted(
             (tmp_path / "whole" / "runs" / "run" / "checkpoints").glob("iter_*.npz")
         )
@@ -662,7 +670,9 @@ def test_frozen_parameters_keep_their_prior_draw_through_a_run_and_a_resume(
         for state in states[1:]:
             assert state[N_STATE:].tobytes() == states[0][N_STATE:].tobytes()
         assert not np.array_equal(states[-1][:N_STATE], states[0][:N_STATE])
-        composition.start(_halves_case(tmp_path / "parts", localization), max_steps=2)
+        composition.start(
+            _full_iterates(_halves_case(tmp_path / "parts", localization)), max_steps=2
+        )
         composition.resume(tmp_path / "parts" / "runs" / "run", max_steps=1)
         last = sorted((tmp_path / "parts" / "runs" / "run" / "checkpoints").glob("iter_*.npz"))[-1]
         assert np.load(last)["state"].tobytes() == states[-1].tobytes()
@@ -1141,7 +1151,8 @@ def test_each_input_of_the_fit_names_its_own_state_file(
     from apex.services.prediction import predict
     from apex.storage.run_results import RunResults
 
-    composition.start(_steps_case(tmp_path))
+    # Iterate 1 is predicted below as the posterior: kept in float64.
+    composition.start(_full_iterates(_steps_case(tmp_path)))
 
     def state_file(name: str, body: str) -> str:
         predict(_future(tmp_path, name, f'output_dir = "out"\n{body}'))

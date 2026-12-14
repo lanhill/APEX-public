@@ -138,11 +138,12 @@ causal_mask = true
 | `report_steps` | required | 1-based report steps of the network's report times. |
 | `producers`, `injectors` | none | Well names; at least one well. |
 | `producer_data`, `injector_data` | `WOPR, WBHP, WWCT`; `WBHP` | Their data types; each must be observed. |
-| `hidden_size` | 20 | The LSTM's hidden size. |
+| `hidden_size` | 20 (6 with `shared`) | The LSTM's hidden size. |
+| `architecture` | `per_well` | `per_well`: one network per well, one output layer per report time (the method's). `shared`, `independent`, `constant`: see [Shared networks and latents](#shared-networks-and-latents). |
 | `cell` | `lstm` | The recurrent layer: `lstm` (the PG-LSTM) or `gru`, a GRU of the same hidden size and output layers (`3H(I + H) + 6H + L(OH + O)` parameters per well, with H the hidden size, I the input width, L the report times and O the outputs), as a baseline. |
-| `inputs` | `physics` | The networks' inputs: `physics` (the Peaceman features, raw); `standardized` (the same features, each slot `(x − mean) / std` by the prior's statistics, 0 where a block is not perforated or a slot is constant); controls `noise` (seeded Gaussian inputs of the same size and scale, the same for every member), `shuffled` (the physics inputs with the report times permuted), `time` (a ramp in every slot with the slot's physics mean and std) and `own` (the well's own simulated outputs, standardized and scaled to the physics inputs; a deck's run). |
-| `inputs_seed` | 0 | The seed of `noise` and `shuffled`. |
-| `inputs_statistics_file` | none | For `standardized`, `noise`, `time` and `own`: the statistics of a run of the prior with `save_inputs`, written by `apex.services.model_error_inputs.write_input_statistics` (from a run with `inputs = "physics"`). |
+| `inputs` | `physics` | The networks' inputs: `physics` (the Peaceman features, raw); `standardized` (the same features, each slot `(x − mean) / std` by the prior's statistics, 0 where a block is not perforated or a slot is constant); controls `noise` (seeded Gaussian inputs of the same size and scale, the same for every member), `shuffled` (the physics inputs with the report times permuted), `time` (a ramp in every slot with the slot's physics mean and std) and `own` (the well's own simulated outputs, standardized and scaled to the physics inputs; a deck's run); with `architecture = "shared"`, `aggregate`, `aggregate_noise` or `aggregate_shuffled` (see [Shared networks and latents](#shared-networks-and-latents)). |
+| `inputs_seed` | 0 | The seed of `noise`, `shuffled` and `aggregate_noise`. |
+| `inputs_statistics_file` | none | For the aggregate inputs, the per-kind statistics of `write_aggregate_input_statistics` (see [Shared networks and latents](#shared-networks-and-latents)). For `standardized`, `noise`, `time` and `own`: the statistics of a run of the prior with `save_inputs`, written by `apex.services.model_error_inputs.write_input_statistics` (from a run with `inputs = "physics"`). |
 | `state_variable` | `nn_params` | The state variable that holds θ: producers' networks first, then injectors', each in torch's parameter order. |
 | `shut_wells` | `zero` | `zero`: no residual for a shut well's rates (WBHP is kept). `ignore`: residuals at every report time, as the published runs of the reference implementation (the method author's Python code), which never zeroes them. |
 | `report_dates` | none | The ISO date of each report step, in order. Needed by `causal_mask` and `save_inputs`. `apex validate` checks them against the deck's text when it can read the schedule (OPM Flow's rules); a deck whose schedule the text cannot tell (template expressions, unread includes) is checked only when each case runs, which refuses a member reporting other dates. |
@@ -150,6 +151,8 @@ causal_mask = true
 | `save_inputs` | `false` | Also save the networks' inputs with the residuals, keys `MEC:X<j>:<well>` (feature `j` of the well's inputs) at each report date: a run of the prior then shows what the networks see. They add wells × report dates × inputs rows to every saved ensemble (each input is a feature of a perforated block, so Brugge's 30 wells at 20 report dates add 67,680 rows, about 56 MB per iterate of 103 members): use it for a run of the prior, not a full history match. The residual figures leave them out. |
 | `correction` | `additive` | `additive`: `y = g + u (2s − 1)`. `control_aware`: bounded corrections by each producer's active control, read from its simulated BHP: on its liquid-rate target the water cut is shifted on the logit scale and the oil rate is the target times one minus it (the liquid rate stays the target), the BHP multiplicatively above the 1 atm floor; at the floor the BHP is the simulated one and the liquid rate's share of the target is shifted on the logit scale; a shut producer's rates are left as simulated. An injector's BHP is multiplicative above 0. The targets and the floor come from the schedule (`WCONHIST` under `WHISTCTL LRAT`; anything else that could change them is refused), on `opm_flow` and `eclipse`; the deck's SUMMARY must hold every producer's `WOPR`, `WWCT` and `WBHP`. The saved residual is `y − g`. A member cannot switch control, so model error in which control is active is not corrected. Not with pre-training. |
 | `bound_scale_wopr`, `bound_scale_wwct`, `bound_scale_wbhp` | ln 2, ln 2, 0.05 | `control_aware`: the largest shift of each type, `r' = c (2s − 1)`: on the logit scale (odds at most doubled or halved) and the log scale of the BHP above its floor (about ±5 %). |
+| `bound_scale_wbhp_injector` | none | `control_aware`: the injectors' BHP bound; unset, `bound_scale_wbhp` bounds both kinds, set, `bound_scale_wbhp` the producers' only. In (0, 20]; refused with the additive correction. |
+| `time_origin`, `aggregate_donors` | none | The aggregate inputs' time origin and `aggregate_shuffled`'s donors: see [Shared networks and latents](#shared-networks-and-latents). |
 | `floor_tolerance`, `target_tolerance` | 1e-3, 1e-3 | `control_aware`: a producer is at its floor within `floor_tolerance` of it, on its target within `target_tolerance` of it (relative); one in neither state has its rates left as simulated (its BHP is corrected), counted in the log. |
 | `reach_sigmas` | 3 | `control_aware`: an observation outside its bounds (which no corrected value reaches) by more than this many standard deviations is refused when the run is built; nearer ones (noise) are counted in a warning. |
 
@@ -211,7 +214,36 @@ with Adam (step size 1e-3 by default, full batch over the members, one step per 
   - **A model that extrapolates its parameters** past the history (it declares `extrapolates`, e.g. one block of parameters per history report step) has them fitted once from the run's prior and posterior. The prediction writes them, with its seed, to `forecast_state-<digest>.npz` in its folder (reused on a resume), and every member draws from its own key, so a resume, a rerun or a member run on another host draws the same. A prediction may set the model's own forecast options in `[model_error.options]` (those the model declares, e.g. how its parameters are extrapolated), so one run can be forecast several ways; any other option is refused. `seed` in `[prediction]` sets the seed; by default it comes from the run's seed and the prediction's name. Either way it is recorded in the prediction's provenance. A `seed` is refused when nothing in the prediction draws, and `truth` is refused with such a model: the truth has no stored parameters to extrapolate.
 - No parameterizations, adjoint update, multilevel methods (fidelity levels) or ERT export yet. A multilevel run's coarse level would feed the networks coarse-grid inputs, so one θ would give different residuals per level.
 - An output whose observations are never positive cannot be modelled: its scale u would not be positive.
-- The θ ensemble can be large: 352,920 values for Brugge's 30 wells. An adaptive taper over the whole state is then about 6 GB.
+- The θ ensemble can be large: 352,920 values for Brugge's 30 wells. An adaptive taper over the whole state is then about 6 GB. The shared networks have 892 (hidden size 6).
+- `fit()` reads every observation, held-out (`[validation]` cv and test) data included, for the residual scales and, with `control_aware`, the reachability check (logged). With the additive correction the scale `u` multiplies every residual, so a held-out observation larger than any history one changes the forecasts and the update; with `control_aware` `u` is unused, and a test observation outside its bounds by more than `reach_sigmas` refuses the run. Held-out rows are never assimilated.
+
+## Shared networks and latents
+
+`architecture` changes how the residuals are formed; the corrections after them (`additive`, `control_aware`), the shut-well rule and the saved residuals are unchanged.
+
+- **`shared`**: one network per kind of well, the producers' and the injectors', each shared by that kind's wells and by every report time, with one output layer (`fc`) instead of one per report time. Each well's recurrence runs over its own inputs from `h_0 = c_0 = 0`. θ holds the producers' network, then the injectors', each in torch's order (`weight_ih`, `weight_hh`, `bias_ih`, `bias_hh`, `fc.weight`, `fc.bias`): `G H (I + H) + 2 G H + O H + O` parameters per network (G = 4 for the LSTM, 3 for the GRU), 892 for Brugge's 20 producers and 10 injectors at H = 6. A kind without wells has no network. Its inputs, `I = 10` per well and report time:
+  - slots 0–6, seven aggregates over the well's open blocks `B` (perforated, not padding): the mean water saturation, the `kh`-weighted water saturation (`kh = PERMX · DZ`), the mean `PRESS_DIFF`, the mean oil and water densities, `ln Σ kh` and the mean porosity, standardized per kind of well with the statistics file's `aggregate:<kind>:mean` and `:std` (a slot without spread is 0), and 0 where `B` is empty;
+  - slots 7–8, the years `y` from `time_origin` to each report date and `ln y`, each standardized over all `report_dates`;
+  - slot 9, 1 where the well is open and `B` is not empty.
+
+  `inputs` is one of `aggregate` (as above), `aggregate_noise` (slots 0–6 seeded standard normal values, the same for every member; the static slots 5–6 one draw per well, the others one per well and report time; 0 where `B` is empty) and `aggregate_shuffled` (slots 0–6 the donor well's, from the same member: `aggregate_donors` names one donor per well, producers then injectors, of the same kind, never the well itself, each once). They need `time_origin`, `report_dates`, `inputs_statistics_file` and an oil-water deck. `save_inputs` saves the 10 standardized inputs. The causal mask: the producers' recurrent layer acts on every producer datum, its output row `k` on output `k` at every report time (with `control_aware`, the water cut's also on the oil rate), the injectors' network on the injectors' WBHP only.
+- **`independent`**: no network; θ is one latent per corrected datum (wells in order, then report time, then output), `z = 2σ(θ) − 1`: 1,400 values for Brugge. Its state variable must be in `adaptive_prior`'s `frozen` list (refused otherwise when the run is built): updated, it would be a free bias per datum. Matched to a network's spread through its prior, it tests variance damping without learning.
+- **`constant`**: no network; one latent per well and output, the same at every report time (70 for Brugge), updated.
+
+Pre-training and calibrated priors are for the per-well networks only (refused with the other architectures). The latent architectures take no `inputs`, `inputs_statistics_file` or `save_inputs`; `hidden_size` and `cell` are ignored (logged). Their causal mask is exact: a latent acts on its own datum (or its well's output at every time), the water cut's also on the oil rate with `control_aware`.
+
+The statistics file of the aggregate inputs comes from a run of the prior with `save_inputs = true` and `inputs = "physics"` (the raw per-block inputs):
+
+```python
+from pathlib import Path
+from apex.services.model_error_inputs import write_aggregate_input_statistics
+
+write_aggregate_input_statistics(
+    Path("runs/prior"), Path("aggregate_statistics.npz"), until="2010-05-19"
+)  # the last date pooled, optional
+```
+
+It pools each kind's wells, the report dates up to `until` and the members where `B` is not empty.
 
 ## Model error on a surrogate
 

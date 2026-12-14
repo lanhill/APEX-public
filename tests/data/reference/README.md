@@ -13,6 +13,8 @@ The model error characterization cases in `pet/`, `mec_lstm_forward` and `mec_br
 
 `mec_gru_forward` (pg_lstm's `cell = "gru"`, the MEC revision's GRU baseline) is torch's own `nn.GRU` forward of one well's network with per-report-time linear heads, the sigmoid and the scale: `tools/model_error_reference/generate_gru.py`, torch 2.14.1+cpu, seed 2026, run in a torch environment outside APEX's (`env -u PYTHONPATH <torch env>/bin/python tools/model_error_reference/generate_gru.py`).
 
+`mec_shared_forward` (pg_lstm's `architecture = "shared"`) is torch's own forward of one `nn.LSTM` or `nn.GRU` with a single `nn.Linear` head shared by three wells and every report time (I = 10, H = 6, O = 3 and 1, two members), the sigmoid and the scale: `tools/model_error_reference/generate_shared.py`, torch 2.14.1+cpu, seed 2026, run in a torch environment outside APEX's.
+
 For any other reference file, add a row stating the tool, its version or commit, and the seed used.
 
 ## Reference environments

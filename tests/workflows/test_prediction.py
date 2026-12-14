@@ -389,3 +389,19 @@ def test_a_prediction_that_failed_its_check_keeps_its_members(finished: Case) ->
     ):
         prediction.predict(path)
     assert sorted((out / "members").glob("*.npz")) == members
+
+
+def test_an_intermediate_iterate_in_float32_is_predicted_only_unchecked(finished: Case) -> None:
+    """Iterate 2 of 4 is stored in float32. The history check is refused
+    before any simulation, and without it the rounded state is forecast."""
+    path, g_pred = _prediction(finished, ensembles='["iteration:2"]')
+    with pytest.raises(ConfigError, match=r"iterate 2's state is stored in float32"):
+        prediction.predict(path)
+
+    path, g_pred = _prediction(
+        finished, ensembles='["iteration:2"]', body="check_history = false", name="unchecked"
+    )
+    forecast = prediction.predict(path).forecasts["iteration:2"]
+    state = composition.load_results(finished.directory / "runs" / "case").iterate(2)
+    assert state.state_float32
+    np.testing.assert_allclose(forecast.values[0], g_pred @ state.state["x"], rtol=1e-12)

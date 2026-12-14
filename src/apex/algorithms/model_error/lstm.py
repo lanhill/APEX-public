@@ -46,6 +46,12 @@ with ``weight_ih`` (3H, I), ``weight_hh`` (3H, H), ``bias_ih`` (3H), ``bias_hh``
 (r, z, n), and the same output layers: ``3H(I + H) + 6H + L(OH + O)`` parameters. Checked
 against torch's ``nn.GRU`` (``tests/data/reference/mec_gru_forward.npz``).
 
+With ``shared_head = True`` (``architecture = "shared"``) the network
+has one output layer for every report time, ``fc.weight`` (O, H) and ``fc.bias`` (O) after the
+recurrent layer: ``G H (I + H) + 2 G H + O H + O`` parameters whatever ``L``, so one network
+can serve several wells' sequences. :func:`latent_residuals` is the same "Scale" function on
+latents given directly (``architecture = "independent"`` and ``"constant"``), no network.
+
 Cho, K., van Merriënboer, B., Gulcehre, C., Bahdanau, D., Bougares, F., Schwenk, H. &
 Bengio, Y. (2014). Learning phrase representations using RNN encoder-decoder for statistical
 machine translation. EMNLP 2014, 1724-1734.
@@ -57,7 +63,7 @@ from typing import Literal
 import numpy as np
 from numpy.typing import NDArray
 
-__all__ = ["Cell", "WellNetwork", "well_residuals"]
+__all__ = ["Cell", "WellNetwork", "latent_residuals", "well_residuals"]
 
 #: The recurrent layer: ``"lstm"`` (the PG-LSTM) or ``"gru"``.
 Cell = Literal["lstm", "gru"]
@@ -81,6 +87,9 @@ class WellNetwork:
         Report times, ``L``.
     cell
         The recurrent layer, ``"lstm"`` (default) or ``"gru"``.
+    shared_head
+        One output layer for every report time (``fc``) rather than one per time
+        (``fc_t``), ``n_steps`` then only checks the sequences.
     """
 
     input_size: int
@@ -88,6 +97,7 @@ class WellNetwork:
     output_size: int
     n_steps: int
     cell: Cell = "lstm"
+    shared_head: bool = False
 
     def __post_init__(self) -> None:
         """Validate the sizes and the cell."""
@@ -105,9 +115,18 @@ class WellNetwork:
 
     @property
     def n_params(self) -> int:
-        """Number of parameters: the recurrent layer's plus ``L(OH + O)``."""
+        """Number of parameters: the recurrent layer's plus ``L(OH + O)`` (``OH + O`` shared)."""
         h, o = self.hidden_size, self.output_size
-        return self.recurrent_params + self.n_steps * (o * h + o)
+        return self.recurrent_params + self.n_heads * (o * h + o)
+
+    @property
+    def n_heads(self) -> int:
+        """Output layers: one per report time, or one shared by all (``shared_head``)."""
+        return 1 if self.shared_head else self.n_steps
+
+    def head(self, t: int) -> str:
+        """Return the name of report time ``t``'s output layer, ``fc_t`` or the shared ``fc``."""
+        return "fc" if self.shared_head else f"fc_{t}"
 
     def unpack(self, theta: NDArray[np.floating]) -> dict[str, NDArray[np.float32]]:
         """Split ``theta`` ``(n_params,)`` into the named float32 arrays (torch's layout)."""
@@ -124,8 +143,8 @@ class WellNetwork:
             ("bias_ih", (g * h,)),
             ("bias_hh", (g * h,)),
         ]
-        for t in range(self.n_steps):
-            shapes += [(f"fc_{t}.weight", (o, h)), (f"fc_{t}.bias", (o,))]
+        for t in range(self.n_heads):
+            shapes += [(f"{self.head(t)}.weight", (o, h)), (f"{self.head(t)}.bias", (o,))]
         arrays: dict[str, NDArray[np.float32]] = {}
         start = 0
         for name, shape in shapes:
@@ -213,8 +232,46 @@ def well_residuals(
                 o_gate = _sigmoid(gates[3 * h_size :])
                 c = f_gate * c + i_gate * g_gate
                 h = o_gate * np.tanh(c)
-            s = _sigmoid(p[f"fc_{t}.weight"] @ h + p[f"fc_{t}.bias"])
+            head = network.head(t)
+            s = _sigmoid(p[f"{head}.weight"] @ h + p[f"{head}.bias"])
             # The "Scale" function: u (2 s - 1), in (-u, u); torch computes 2 (s - 0.5).
             r = scale * (np.float32(2) * (s - np.float32(0.5)))
             result[t, :, j] = np.where(open_mask[t], r, np.float32(0))
     return result
+
+
+def latent_residuals(
+    latents: NDArray[np.floating], scale: NDArray[np.floating], open_mask: NDArray[np.bool_]
+) -> NDArray[np.float64]:
+    """Return residuals from latents given directly, no network.
+
+    The output layers' "Scale" function on ``theta`` itself: ``r = u (2 sigma(theta) - 1)``
+    in float32, zero where an output is masked, as :func:`well_residuals` forms it.
+
+    Parameters
+    ----------
+    latents
+        ``theta`` per report time and output, ``(L, O, n)``.
+    scale
+        ``u`` per output, ``(O,)``.
+    open_mask
+        Whether each output counts at each report time, ``(L, O)``.
+
+    Returns
+    -------
+    NDArray
+        The residuals ``(L, O, n)``, float64 values of float32 arithmetic.
+    """
+    latents = np.asarray(latents)
+    if latents.ndim != 3:
+        raise ValueError(f"latents must be (L, O, n), got {latents.shape}")
+    n_steps, n_out = latents.shape[:2]
+    scale = np.asarray(scale, dtype=np.float32)
+    if scale.shape != (n_out,):
+        raise ValueError(f"scale must be ({n_out},), got {scale.shape}")
+    open_mask = np.asarray(open_mask, dtype=bool)
+    if open_mask.shape != (n_steps, n_out):
+        raise ValueError(f"open_mask must be ({n_steps}, {n_out}), got {open_mask.shape}")
+    s = _sigmoid(latents.astype(np.float32))
+    r = scale[:, None] * (np.float32(2) * (s - np.float32(0.5)))
+    return np.where(open_mask[:, :, None], r, np.float32(0)).astype(np.float64)

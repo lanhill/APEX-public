@@ -79,6 +79,9 @@ class ApproxUpdate(EmitsDiagnostics):
         as ``sensitivity`` ``(n_data, n_state)``. Not with localization.
     """
 
+    #: The family page that teaches choosing a strategy (``plugin_doc_page``).
+    doc_page: ClassVar[str] = "update_strategies.md"
+
     #: Centres on the ensemble mean, so no extra forecast is needed.
     requires_reference_prediction = False
     relative_damping = False

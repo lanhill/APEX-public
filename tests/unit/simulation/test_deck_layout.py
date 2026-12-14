@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from apex.core.errors import ConfigError
 from apex.simulation import deck as deck_module
 from apex.simulation.deck import deck_keywords, deck_layout, schedule_summary
 
@@ -208,3 +209,74 @@ def test_the_public_reader_and_text_after_a_records_slash() -> None:
     assert include_path(found["INCLUDE"][0]) == "${case_dir}/a.inc"
     assert include_path("grid.inc") == "grid.inc"
     assert include_path("") is None
+
+
+def test_a_deck_over_the_size_bound_is_read_and_a_large_include_is_named(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The deck itself is read whatever its size; a large include is left out, and said.
+
+    The bug (2026-12-13): a rendered deck over the bound (13 MB, its arrays inline) was
+    skipped silently by every reader, leaving no START, tables or wells.
+    """
+    monkeypatch.setattr(deck_module, "_SCAN_MAX_BYTES", 400)
+    poro = "PORO\n" + "0.25 " * 200 + "/\n"  # the deck's inline array: over the bound
+    template = tmp_path / "MODEL.DATA"
+    template.write_text(
+        "RUNSPEC\nDIMENS\n 10 12 3 /\nSTART\n 1 JAN 2000 /\nGRID\n" + poro
+        + "INCLUDE\n 'ZCORN.inc' /\nPROPS\nSWOF\n 0.2 0 1 0 /\n 1 1 0 0 /\n/\n"
+        "SCHEDULE\nWELSPECS\n P1 G1 2 3 1* OIL /\n/\nCOMPDAT\n P1 2* 1 1 OPEN /\n/\n"
+        "WCONPROD\n P1 OPEN ORAT 100 /\n/\nDATES\n 1 FEB 2000 /\n/\nEND\n"
+    )  # fmt: skip
+    (tmp_path / "ZCORN.inc").write_text("ZCORN\n" + "1.0 " * 200 + "/\n")
+    assert template.stat().st_size > 400
+
+    layout = deck_layout(template)
+    assert layout["grid"] == [10, 12, 3]
+    assert layout["wells"] == {"P1": [[2, 3, 1]]}
+    note = "ZCORN.inc (0.0 MB) is over 0.0004 MB and is not read"
+    assert layout["unread"] == [note]
+
+    unread: list[str] = []
+    keywords = [k for k, _ in deck_keywords(template, unread=unread)]
+    assert {"START", "SWOF", "PORO", "COMPDAT"} <= set(keywords)
+    assert "ZCORN" not in keywords
+    assert unread == [note]
+
+    summary = schedule_summary(template)
+    assert str(summary["start"]) == "2000-01-01"
+    assert list(summary["producers"]) == ["P1"]  # type: ignore[call-overload]
+    assert summary["unread"] == [note]
+
+    ordered, notes = deck_module.schedule_keywords(template)
+    assert [k for k, _ in ordered][:1] == ["START"]
+    # A large grid include cannot change the report times: no note there (a model-error
+    # run refuses a deck whose restart schedule has notes).
+    assert notes == []
+    assert deck_module.restart_schedule(template).unresolved == ()
+
+
+def test_a_large_include_in_the_schedule_is_noted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(deck_module, "_SCAN_MAX_BYTES", 400)
+    template = tmp_path / "MODEL.DATA"
+    template.write_text("START\n 1 JAN 2000 /\nSCHEDULE\nINCLUDE\n 'big.sch' /\nEND\n")
+    (tmp_path / "big.sch").write_text("DATES\n 1 FEB 2000 /\n/\n" + "-- pad\n" * 100)
+    _, notes = deck_module.schedule_keywords(template)
+    assert notes == ["big.sch (0.0 MB) is over 0.0004 MB and is not read"]
+
+
+def test_a_deck_over_its_own_bound_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Beyond the deck's own bound every reader refuses it, naming the fix, never skips it."""
+    monkeypatch.setattr(deck_module, "_DECK_MAX_BYTES", 100)
+    template = tmp_path / "MODEL.DATA"
+    template.write_text("RUNSPEC\nPORO\n" + "0.25 " * 50 + "/\n")
+    for read in (deck_layout, deck_keywords, schedule_summary, deck_module.schedule_keywords):
+        with pytest.raises(deck_module.DeckTooLargeError, match=r"MODEL\.DATA .* move its"):
+            read(template)
+    # Every validation reports a ConfigError as invalid; the readers' callers catch ValueError.
+    assert issubclass(deck_module.DeckTooLargeError, ConfigError)
+    assert issubclass(deck_module.DeckTooLargeError, ValueError)

@@ -39,7 +39,7 @@ from apex.simulation.model_error import (
     well_features,
 )
 from apex.storage.surrogate_files import read_surrogate
-from apex.testing import assert_block_states_conform
+from apex.testing import assert_block_states_conform, full_iterates
 
 
 def _load_cases() -> ModuleType:
@@ -386,7 +386,9 @@ def test_each_member_takes_g_and_r_from_one_source(tmp_path: Path, built: Path) 
     """Members inside the domain: the surrogate's p and r from its states; outside it (the
     box is [-2, 2], the prior's spread 1.5, so some members leave it): the deck's g and r
     from its files. Never mixed."""
-    config = _case(tmp_path, surrogate=_section(built, outside="simulator", check_members=4))
+    config = full_iterates(
+        _case(tmp_path, surrogate=_section(built, outside="simulator", check_members=4))
+    )
     composition.start(config)
     checkpoints = tmp_path / "runs" / "hm" / "checkpoints"
     seen = set()
@@ -410,7 +412,9 @@ def test_outside_surrogate_answers_every_member_by_the_surrogate(
     p and r too, never the deck's; each forecast with members outside logs them with the
     policy, and the summary counts them (member forecasts: a member outside at several
     forecasts counts each time). The checks and the posterior stay the deck's."""
-    config = _case(tmp_path, surrogate=_section(built, outside="surrogate", check_members=4))
+    config = full_iterates(
+        _case(tmp_path, surrogate=_section(built, outside="surrogate", check_members=4))
+    )
     composition.start(config)
     run = tmp_path / "runs" / "hm"
     for path in sorted((run / "checkpoints").glob("iter_*.npz")):
@@ -444,7 +448,9 @@ def test_outside_surrogate_answers_every_member_by_the_surrogate(
 def test_the_checks_and_the_posterior_are_the_decks(tmp_path: Path, built: Path) -> None:
     """The posterior is forecast again by the deck: its r comes from the deck's files, and
     is saved for every member (the only residuals a surrogate run saves)."""
-    config = _case(tmp_path, surrogate=_section(built, outside="simulator", check_members=4))
+    config = full_iterates(
+        _case(tmp_path, surrogate=_section(built, outside="simulator", check_members=4))
+    )
     composition.start(config)
     full = sorted((tmp_path / "runs" / "hm" / "checkpoints").glob("full_*.npz"))
     assert full
@@ -549,7 +555,9 @@ def test_a_deck_reporting_other_dates_is_refused(
 ) -> None:
     """The deck's runs report other dates than its text: the first deck run stops the run."""
     monkeypatch.setattr(StatesDeck, "date_shift", 1)
-    config = _case(tmp_path, surrogate=_section(built, outside="simulator", check_members=4))
+    config = full_iterates(
+        _case(tmp_path, surrogate=_section(built, outside="simulator", check_members=4))
+    )
     with pytest.raises(ConfigError, match="report dates read from its text differ"):
         composition.start(config)
 

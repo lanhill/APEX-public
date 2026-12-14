@@ -55,7 +55,7 @@ Select it with:
 name = "adaptive_rows"
 ```
 
-Its options: [the reference](../../reference/plugins/update_strategies.md#adaptive_rows).
+How to choose and use it: [its family page](../../update_strategies.md). Its options: [the reference](../../reference/plugins/update_strategies.md#adaptive_rows).
 
 ## `approx`
 
@@ -68,7 +68,7 @@ Select it with:
 name = "approx"
 ```
 
-Its options: [the reference](../../reference/plugins/update_strategies.md#approx).
+How to choose and use it: [its family page](../../update_strategies.md). Its options: [the reference](../../reference/plugins/update_strategies.md#approx).
 
 ## `ert_adaptive`
 
@@ -81,7 +81,7 @@ Select it with:
 name = "ert_adaptive"
 ```
 
-Its options: [the reference](../../reference/plugins/update_strategies.md#ert_adaptive).
+How to choose and use it: [its family page](../../update_strategies.md). Its options: [the reference](../../reference/plugins/update_strategies.md#ert_adaptive).
 
 ## `ert_esmda`
 
@@ -94,7 +94,7 @@ Select it with:
 name = "ert_esmda"
 ```
 
-Its options: [the reference](../../reference/plugins/update_strategies.md#ert_esmda).
+How to choose and use it: [its family page](../../update_strategies.md). Its options: [the reference](../../reference/plugins/update_strategies.md#ert_esmda).
 
 ## `ert_localized`
 
@@ -107,7 +107,7 @@ Select it with:
 name = "ert_localized"
 ```
 
-Its options: [the reference](../../reference/plugins/update_strategies.md#ert_localized).
+How to choose and use it: [its family page](../../update_strategies.md). Its options: [the reference](../../reference/plugins/update_strategies.md#ert_localized).
 
 ## `full`
 
@@ -120,7 +120,7 @@ Select it with:
 name = "full"
 ```
 
-Its options: [the reference](../../reference/plugins/update_strategies.md#full).
+How to choose and use it: [its family page](../../update_strategies.md). Its options: [the reference](../../reference/plugins/update_strategies.md#full).
 
 ## `gmac`
 
@@ -133,7 +133,7 @@ Select it with:
 name = "gmac"
 ```
 
-Its options: [the reference](../../reference/plugins/update_strategies.md#gmac).
+How to choose and use it: [its family page](../../update_strategies.md). Its options: [the reference](../../reference/plugins/update_strategies.md#gmac).
 
 ## `hybrid`
 
@@ -146,7 +146,7 @@ Select it with:
 name = "hybrid"
 ```
 
-Its options: [the reference](../../reference/plugins/update_strategies.md#hybrid).
+How to choose and use it: [its family page](../../update_strategies.md). Its options: [the reference](../../reference/plugins/update_strategies.md#hybrid).
 
 ## `local_analysis`
 
@@ -159,7 +159,7 @@ Select it with:
 name = "local_analysis"
 ```
 
-Its options: [the reference](../../reference/plugins/update_strategies.md#local_analysis).
+How to choose and use it: [its family page](../../update_strategies.md). Its options: [the reference](../../reference/plugins/update_strategies.md#local_analysis).
 
 ## `local_rlmmac`
 
@@ -172,7 +172,7 @@ Select it with:
 name = "local_rlmmac"
 ```
 
-Its options: [the reference](../../reference/plugins/update_strategies.md#local_rlmmac).
+How to choose and use it: [its family page](../../update_strategies.md). Its options: [the reference](../../reference/plugins/update_strategies.md#local_rlmmac).
 
 ## `margis`
 
@@ -185,7 +185,7 @@ Select it with:
 name = "margis"
 ```
 
-Its options: [the reference](../../reference/plugins/update_strategies.md#margis).
+How to choose and use it: [its family page](../../update_strategies.md). Its options: [the reference](../../reference/plugins/update_strategies.md#margis).
 
 ## `rlmmac`
 
@@ -198,7 +198,7 @@ Select it with:
 name = "rlmmac"
 ```
 
-Its options: [the reference](../../reference/plugins/update_strategies.md#rlmmac).
+How to choose and use it: [its family page](../../update_strategies.md). Its options: [the reference](../../reference/plugins/update_strategies.md#rlmmac).
 
 ## `subspace`
 
@@ -211,7 +211,7 @@ Select it with:
 name = "subspace"
 ```
 
-Its options: [the reference](../../reference/plugins/update_strategies.md#subspace).
+How to choose and use it: [its family page](../../update_strategies.md). Its options: [the reference](../../reference/plugins/update_strategies.md#subspace).
 
 ## `subspace2`
 
@@ -224,7 +224,7 @@ Select it with:
 name = "subspace2"
 ```
 
-Its options: [the reference](../../reference/plugins/update_strategies.md#subspace2).
+How to choose and use it: [its family page](../../update_strategies.md). Its options: [the reference](../../reference/plugins/update_strategies.md#subspace2).
 
 ## See also
 

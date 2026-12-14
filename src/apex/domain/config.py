@@ -402,11 +402,26 @@ class OutputSection(_Strict):
         "(checkpoints/trial_<k>.npz).",
     )
     keep_simulations: Literal["all", "failed", "last", "failed_and_last", "none"] = Field(
-        default="all",
+        default="failed_and_last",
         description="Which simulator work directories (runs/<name>/simulations/iter_<k>/) to "
-        "keep: all (default); failed (only failed members'); last (only the latest "
-        "forecast's); failed_and_last (the latest forecast's and every failed member's); "
-        "none. Results never depend on them.",
+        "keep: all; failed (only failed members'); last (only the latest forecast's); "
+        "failed_and_last (the latest forecast's and every failed member's; the default since "
+        "2026-12-14, was all); none. Results never depend on them.",
+    )
+    intermediate_iterates: Literal["float32", "float64"] = Field(
+        default="float32",
+        description="Precision of the state in saved iterates the run cannot need again "
+        ": float32 (default) rewrites them in single precision once a "
+        "later checkpoint is written (relative error about 6e-8; the forecasts stay float64; "
+        "the prior, the latest iterate and cross validation's current selection are never "
+        "rewritten); float64 keeps every iterate as computed.",
+    )
+    keep_resume_state: bool = Field(
+        default=False,
+        description="Keep the algorithm's resume state (checkpoints/algorithm_state_<n>.npz) "
+        "after the run completes. Off by default: a complete run has "
+        "nothing to continue (its resume gives its result, unchanged, either way), and its "
+        "results never read it. A run stopped before the end always keeps it.",
     )
     save_raw_forecasts: bool = Field(
         default=False,

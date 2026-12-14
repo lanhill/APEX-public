@@ -957,6 +957,8 @@ def build_run(
             transforms=transforms,
             save_rejected_trials=config.output.save_rejected_trials,
             keep_simulations=config.output.keep_simulations,
+            intermediate_iterates=config.output.intermediate_iterates,
+            keep_resume_state=config.output.keep_resume_state,
             save_raw_forecasts=config.output.save_raw_forecasts,
             metrics=performance,
             truth=truth,
@@ -1826,6 +1828,7 @@ def build_model_error(
             f"[model_error] {section.name}: no schedule_file, and the {config.simulator.name!r} "
             "simulator gives no wells' layout of its own: give the deck's schedule_file"
         )
+    _check_frozen_parameters(config, model)
     sizes = {v.name: v.size for v in layout.variables}
     name = model.state_variable
     if name not in sizes:
@@ -1866,6 +1869,34 @@ def build_model_error(
         # once by the workflow and read by every other build of the model (workers).
         model.initialization_file = Path(config.run.output_dir) / INITIALIZATION_FILE  # type: ignore[attr-defined]
     return model
+
+
+def _check_frozen_parameters(config: HistoryMatchConfig, model: ModelErrorModel) -> None:
+    """Refuse a model whose parameters must stay fixed unless the localization freezes them.
+
+    ``pg_lstm``'s ``architecture = "independent"`` has one latent per
+    datum: updated, it would be a free bias per datum, another method. Its state variable
+    must be in the localization's ``frozen`` list (``adaptive_prior``'s), checked here where
+    the model and the localization are both known.
+
+    Raises
+    ------
+    ConfigError
+        If the model says so (``requires_frozen_parameters``) and its state variable is not
+        frozen.
+    """
+    if not getattr(model, "requires_frozen_parameters", False):
+        return
+    localization = config.method.localization
+    frozen = () if localization is None else localization.options.get("frozen", ())
+    names = {str(n).lower() for n in frozen} if isinstance(frozen, list | tuple) else set()
+    if model.state_variable.lower() not in names:
+        raise ConfigError(
+            f"[model_error] {config.model_error.name if config.model_error else ''}: its "
+            f"parameters ({model.state_variable}) must stay fixed: put them in the "
+            'localization\'s frozen list ([method.localization] name = "adaptive_prior", '
+            f'frozen = ["{model.state_variable}"])'
+        )
 
 
 def check_initialized_model(
@@ -3033,6 +3064,8 @@ def snapshot_config(run_dir: RunDirectory) -> HistoryMatchConfig:
             _migrate_lm_confirmation(raw)
         if isinstance(raw, dict) and run_dir.snapshot_version() < 7:
             _migrate_taper_storage(raw)
+        if isinstance(raw, dict) and run_dir.snapshot_version() < 8:
+            _migrate_run_files(raw)
         return HistoryMatchConfig.model_validate(raw)
     except (OSError, ValueError, ValidationError) as error:
         raise ConfigError(
@@ -3071,6 +3104,21 @@ def _migrate_damping_reduction(raw: dict[str, Any]) -> None:
 
 #: The prior adaptive localization's names (``localizations``), whose taper options changed.
 _PRIOR_ADAPTIVE = ("adaptive", "adaptive_prior")
+
+
+def _migrate_run_files(raw: dict[str, Any]) -> None:
+    """Keep every file of a snapshot older than 2026-12-14 (version 8) as it was written.
+
+    New runs store intermediate iterates in float32 and remove the resume state when they
+    complete (``[output] intermediate_iterates``, ``keep_resume_state``
+    2). An older run, resumed, keeps its iterates in float64 and its resume state, so that
+    it ends with the files its first part promised. Its ``keep_simulations`` is in its
+    snapshot already.
+    """
+    output = raw.setdefault("output", {})
+    if isinstance(output, dict):
+        output.setdefault("intermediate_iterates", "float64")
+        output.setdefault("keep_resume_state", True)
 
 
 def _migrate_taper_storage(raw: dict[str, Any]) -> None:

@@ -250,6 +250,9 @@ class GMACUpdate(EmitsDiagnostics):
         box's toward its centre; the user's option, 2026-10-05).
     """
 
+    #: The family page that teaches choosing a strategy (``plugin_doc_page``).
+    doc_page: ClassVar[str] = "update_strategies.md"
+
     requires_reference_prediction = True
     relative_damping = True
 

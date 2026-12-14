@@ -154,6 +154,12 @@ Running the same configuration again is refused while that folder holds a run: r
 
 With OPM Flow, `uv run apex run examples/3dbox_production_avo/config_esmda.toml` history-matches the 3dBox case on its rates and seismic maps (500 OPM Flow simulations: hours on a workstation). The `examples/` folder has more; most are described by their `example.toml`.
 
+The guide's notebooks (in `docs/guide/notebooks/`) run in JupyterLab, which the installation does not include. Start it from the APEX folder with:
+
+```bash
+uv run --with jupyterlab jupyter lab
+```
+
 </details>
 
 <!--

@@ -27,7 +27,7 @@ name = "opm_flow"
 options = { deck_template_file = "deck_forecast.mako" }
 ```
 
-- **The ensembles:** `posterior` is the run's selected iterate (the minimum-CV one with cross validation, else the last), `prior` its prior, `iteration:<k>` any accepted iterate, and `truth` the true model of a synthetic case.
+- **The ensembles:** `posterior` is the run's selected iterate (the minimum-CV one with cross validation, else the last), `prior` its prior, `iteration:<k>` any accepted iterate, and `truth` the true model of a synthetic case. A run keeps its intermediate iterates' state in single precision (`[output] intermediate_iterates = "float32"`, the default; relative error about 6e-8). A simulator need not reproduce its forecasts of the unrounded state within the history check's tolerance. An `iteration:<k>` other than the prior, the posterior and the last is therefore refused while `check_history` is on. Set `check_history = false` to forecast the rounded state, or set `intermediate_iterates = "float64"` in a new run's configuration to keep every iterate exact.
 - **Its run must exist:** a prediction of a `run_dir` that holds no run (no `config.json`; a typo, or a run not started yet) is refused before anything is made. `apex validate` accepts its form and says in a note that the run is missing; a study's predictions wait for their runs.
 - **The history check:** a prediction fails unless it reproduces the run's stored forecasts over the history (`check_history`, on by default), so the forecast deck must keep the run's schedule up to the last observation.
 - **Percentiles:** `p10` is the 10th percentile, unless `percentile_convention = "exceedance"` (the SPE-PRMS labels).

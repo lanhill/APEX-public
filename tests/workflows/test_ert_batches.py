@@ -79,7 +79,9 @@ def _ert_case(
         text,
         flags=re.DOTALL,
     )
-    case.config.write_text(text)
+    # The tests read early batches' folders: keep them all (the default keeps only the
+    # latest forecast's).
+    case.config.write_text(text + '\n[output]\nkeep_simulations = "all"\n')
     return case
 
 

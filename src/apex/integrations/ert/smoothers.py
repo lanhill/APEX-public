@@ -168,6 +168,9 @@ class ErtEsmda(_ErtSmoother):
         Memory budget of one batch of state rows.
     """
 
+    #: The family page that teaches choosing a strategy (``plugin_doc_page``).
+    doc_page: ClassVar[str] = "update_strategies.md"
+
     kind = "ESMDA"
 
 
@@ -191,6 +194,9 @@ class ErtAdaptive(_ErtSmoother):
     max_batch_mb
         Memory budget of one batch of state rows.
     """
+
+    #: The family page that teaches choosing a strategy (``plugin_doc_page``).
+    doc_page: ClassVar[str] = "update_strategies.md"
 
     #: Localized by the strategy itself (see ``LocalAnalysisUpdate.localizes``; #261).
     localizes: ClassVar[bool] = True
@@ -278,6 +284,9 @@ class ErtLocalized(_ErtSmoother):
     max_batch_mb
         Memory budget of one batch of state rows.
     """
+
+    #: The family page that teaches choosing a strategy (``plugin_doc_page``).
+    doc_page: ClassVar[str] = "update_strategies.md"
 
     #: Localized by the strategy itself (see ``LocalAnalysisUpdate.localizes``; #261).
     localizes: ClassVar[bool] = True

@@ -370,6 +370,17 @@ def _ensembles(
             iterate = results.iterate(iteration)
         except FileNotFoundError as error:
             raise ConfigError(f"ensemble {name!r}: {error}") from error
+        if iterate.state_float32 and config.prediction.check_history:
+            # A simulator need not reproduce its forecast of the
+            # unrounded state within the check's tolerance; refused before any simulation.
+            raise ConfigError(
+                f"ensemble {name!r}: iterate {iteration}'s state is stored in float32 (an "
+                "intermediate iterate, the run's [output] intermediate_iterates), so its "
+                "history cannot be checked against the run's forecasts: set check_history = "
+                "false to forecast the rounded state (relative error about 6e-8), or predict "
+                "the prior, the posterior or the last iterate, which are kept in float64 "
+                '(a new run with intermediate_iterates = "float64" keeps them all)'
+            )
         ensembles.append(
             EnsembleInput(
                 name,

@@ -16,11 +16,18 @@ import numpy as np
 from numpy.typing import NDArray
 
 from apex.core.errors import ConfigError
+from apex.core.plugins import model_error_models
 from apex.domain.observations import DataKey
 from apex.services import composition
 from apex.simulation.model_error import RESIDUAL_PREFIX
 from apex.storage.run_directory import RunDirectory
-from apex.workflows.model_error import INJECTOR_DATA, PRODUCER_DATA, physics_input_statistics
+from apex.workflows.model_error import (
+    INJECTOR_DATA,
+    PRODUCER_DATA,
+    PGLSTMModel,
+    aggregate_input_statistics,
+    physics_input_statistics,
+)
 
 
 def write_input_statistics(run_dir: Path, output: Path, iteration: int = 0) -> list[str]:
@@ -78,6 +85,49 @@ def write_input_statistics(run_dir: Path, output: Path, iteration: int = 0) -> l
     output.parent.mkdir(parents=True, exist_ok=True)
     np.savez(output, **arrays)  # type: ignore[arg-type]
     return sorted(outputs)
+
+
+def write_aggregate_input_statistics(
+    run_dir: Path, output: Path, iteration: int = 0, until: str | None = None
+) -> dict[str, list[float]]:
+    """Write the shared networks' statistics file from a run of the prior (revision 13).
+
+    The run is one with ``pg_lstm``, ``save_inputs`` and ``inputs = "physics"`` (its saved
+    inputs the raw per-block ones) on an oil-water deck; the layout is its own model's (its
+    schedule and report dates). The file holds ``aggregate:<kind>:mean`` and ``:std``
+    (:func:`apex.workflows.model_error.aggregate_input_statistics`) over the report dates up
+    to ``until``.
+
+    Returns
+    -------
+    dict
+        The arrays written, as lists.
+
+    Raises
+    ------
+    ConfigError
+        If the run has no ``pg_lstm`` model, ran it with other inputs or without
+        ``save_inputs`` or ``report_dates``, or its checkpoint lacks the saved inputs.
+    """
+    config = composition.snapshot_config(RunDirectory(run_dir))
+    if config.model_error is None or config.model_error.name != "pg_lstm":
+        raise ConfigError(f"{run_dir} ran without [model_error] pg_lstm")
+    options = dict(config.model_error.options)
+    if str(options.get("inputs", "physics")) != "physics" or not options.get("save_inputs"):
+        raise ConfigError(
+            f"{run_dir}: the aggregate statistics are of the raw per-block inputs: write them "
+            "from a run of the prior with save_inputs = true and inputs = 'physics'"
+        )
+    model = model_error_models.create("pg_lstm", **options)
+    assert isinstance(model, PGLSTMModel)
+    if not model.wells or not model.report_dates:
+        raise ConfigError(f"{run_dir}: the run's pg_lstm has no schedule_file or report_dates")
+    if sorted(model.phases) != ["oil", "water"]:
+        raise ConfigError(f"{run_dir}: the aggregates need an oil-water deck, not {model.phases}")
+    arrays = aggregate_input_statistics(run_dir, model.wells, model.report_dates, iteration, until)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(output, **arrays)  # type: ignore[arg-type]
+    return {k: [float(x) for x in v] for k, v in arrays.items()}
 
 
 def _residuals(

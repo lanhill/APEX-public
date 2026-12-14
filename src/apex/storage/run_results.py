@@ -17,7 +17,13 @@ from numpy.typing import NDArray
 
 from apex.domain.results import IterationRecord
 from apex.domain.state import StateLayout
-from apex.storage.run_directory import SIMULATOR, SURROGATE, RunDirectory, upgrade_iterate
+from apex.storage.run_directory import (
+    FLOAT32_KEY,
+    SIMULATOR,
+    SURROGATE,
+    RunDirectory,
+    upgrade_iterate,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +60,9 @@ class Iterate:
         directories, are the simulator's throughout.
     surrogate_id
         The identity of the surrogate that forecast them, if any (``None``: none did).
+    state_float32
+        Whether the state was stored in float32 (an intermediate iterate
+        2): ``state`` holds the rounded values, widened to float64.
     """
 
     iteration: int
@@ -69,6 +78,7 @@ class Iterate:
     auxiliary_keys: tuple[str, ...] = ()
     forecast_source: tuple[str, ...] = ()
     surrogate_id: str | None = None
+    state_float32: bool = False
 
     @property
     def by_surrogate(self) -> bool:
@@ -194,6 +204,7 @@ class RunResults:
             auxiliary_keys=tuple(str(k) for k in arrays.get("auxiliary_keys", ())),
             forecast_source=tuple(str(s) for s in arrays["forecast_source"]),
             surrogate_id=identity or None,
+            state_float32="state" in {str(k) for k in arrays.get(FLOAT32_KEY, ())},
         )
 
     def per_member(self, iteration: int) -> dict[str, NDArray[np.float64]]:

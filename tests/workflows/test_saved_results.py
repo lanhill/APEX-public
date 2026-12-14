@@ -39,6 +39,10 @@ ESMDA = (
 )
 
 
+#: Every file as computed: these tests recompute from saved iterates.
+KEEP = '[output]\nintermediate_iterates = "float64"\nkeep_resume_state = true'
+
+
 def _checkpoints(case: Case) -> Path:
     [run_dir] = (case.directory / "runs").iterdir()  # named after the case
     return run_dir / "checkpoints"
@@ -51,7 +55,9 @@ def _files(case: Case, prefix: str) -> set[int]:
 @pytest.mark.parametrize("method", [ESMDA, GIES], ids=["esmda", "gies"])
 def test_the_once_drawn_perturbations_are_saved_once(linear_case: CaseFactory, method: str) -> None:
     """GIES's perturbed observations, or ES-MDA's un-inflated scoring draw (enObs_conv)."""
-    case = linear_case(ensemble_size=20, method=method, simulator_extra="fail_members = [5]")
+    case = linear_case(
+        ensemble_size=20, method=method, simulator_extra="fail_members = [5]", failures=KEEP
+    )
     result = composition.start(case.config)
     run = RunDirectory(case.directory / "runs" / "case")
 
@@ -73,7 +79,7 @@ def test_esmda_saves_the_perturbations_each_step_drew(linear_case: CaseFactory) 
     """Each step's saved perturbations reproduce that step's update (PET's enObs)."""
     from apex.algorithms.data_assimilation import ESMDA, ApproxUpdate, DataErrorCovariance
 
-    case = linear_case(ensemble_size=20, simulator_extra="fail_members = [5]")
+    case = linear_case(ensemble_size=20, simulator_extra="fail_members = [5]", failures=KEEP)
     composition.start(case.config)
     run = RunDirectory(case.directory / "runs" / "case")
     esmda = ESMDA(inflation=[4.0] * 4, strategy=ApproxUpdate(energy=1.0))
@@ -140,7 +146,7 @@ def test_gies_saves_every_accepted_iterate_and_optionally_the_rejected_trials(
 
 def test_default_metrics_of_a_synthetic_case(linear_case: CaseFactory) -> None:
     """Normalized data mismatch against the observations and model RMSE against the true model."""
-    case = linear_case(ensemble_size=30)
+    case = linear_case(ensemble_size=30, failures=KEEP)
     result = composition.start(case.config)
     run = RunDirectory(case.directory / "runs" / "case")
     truth = np.load(case.directory / "truth.npz")["x"]
@@ -288,7 +294,7 @@ def test_a_crash_before_state_json_resumes_identically(
 def test_gies_keeps_one_resume_pointer_and_saves_the_mean_model_forecast(
     linear_case: CaseFactory,
 ) -> None:
-    case = linear_case(ensemble_size=20, method=GIES, simulator_extra=TANH)
+    case = linear_case(ensemble_size=20, method=GIES, simulator_extra=TANH, failures=KEEP)
     result = composition.start(case.config)
     checkpoints = _checkpoints(case)
     state = json.loads((checkpoints.parent / "state.json").read_text())
@@ -400,7 +406,8 @@ def test_model_change_compares_each_forecast_with_its_starting_iterate(
         ensemble_size=20,
         method=GIES,
         simulator_extra=TANH,
-        failures='[output]\nsave_rejected_trials = true\n\n[[metrics]]\nname = "model_change"',
+        failures='[output]\nsave_rejected_trials = true\nintermediate_iterates = "float64"\n\n'
+        '[[metrics]]\nname = "model_change"',
     )
     result = composition.start(case.config)
     run = RunDirectory(case.directory / "runs" / "case")
@@ -428,7 +435,10 @@ def test_model_change_follows_members_across_drops_and_resume(
 ) -> None:
     """Members dropped mid-run are matched by id, and a resumed run records the same values."""
     extra = 'nonlinearity = "tanh"\nfail_above = 1.6'
-    metrics = '[failures]\nmin_success_fraction = 0.5\n\n[[metrics]]\nname = "model_change"'
+    metrics = (
+        '[output]\nintermediate_iterates = "float64"\n\n[failures]\nmin_success_fraction = 0.5'
+        '\n\n[[metrics]]\nname = "model_change"'
+    )
     whole = linear_case(
         name="whole", ensemble_size=24, method=method, simulator_extra=extra, failures=metrics
     )
@@ -467,6 +477,7 @@ def test_model_change_is_always_recorded_over_the_rmse_actnum(linear_case: CaseF
     case.config.write_text(
         case.config.read_text()
         + '\n[[metrics]]\nname = "rmse"\noptions = { actnum_file = "actnum.npz" }\n'
+        + '\n[output]\nintermediate_iterates = "float64"\n'
     )
 
     built = composition.build_metrics(composition.load_config(case.config))

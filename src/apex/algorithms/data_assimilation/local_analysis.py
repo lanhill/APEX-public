@@ -101,6 +101,9 @@ class LocalAnalysisUpdate(EmitsDiagnostics):
         support).
     """
 
+    #: The family page that teaches choosing a strategy (``plugin_doc_page``).
+    doc_page: ClassVar[str] = "update_strategies.md"
+
     #: Centres on the ensemble mean: no mean-model forecast.
     requires_reference_prediction = False
     relative_damping = False
@@ -284,6 +287,9 @@ class LocalRLMMACUpdate(LocalAnalysisUpdate):
         taper only decides which data each group uses).
     """
 
+    #: The family page that teaches choosing a strategy (``plugin_doc_page``).
+    doc_page: ClassVar[str] = "update_strategies.md"
+
     #: RLM-MAC centres on the forecast of the ensemble-mean state.
     requires_reference_prediction = True
     #: As RLM-MAC's: ``gamma_g = lambda * mean(s^2)``, no regularisation at ``lambda = 0``.
@@ -361,6 +367,9 @@ class AdaptiveRowsUpdate(LocalAnalysisUpdate):
     max_batch_mb
         Memory budget of one batch's ``(rows, n_data)`` correlations.
     """
+
+    #: The family page that teaches choosing a strategy (``plugin_doc_page``).
+    doc_page: ClassVar[str] = "update_strategies.md"
 
     available_diagnostics: ClassVar[Mapping[str, str]] = {
         "groups": "number of parameter groups (distinct data subsets) at this update, ()",

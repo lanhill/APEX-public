@@ -21,15 +21,16 @@ items:
 
 A **history-matching run** adjusts a model until its results agree with the data you match against. The `avo_attributes` plugins decide which quantity APEX computes from the model's data for that comparison. The difference between that quantity and the same quantity from your data is the **data mismatch**. A different attribute gives a different mismatch.
 
-`uv run apex plugins` lists every plugin with its options. The `avo_attributes` registry holds seven plugins: `max`, `mean`, `min`, `rms`, `sum_negative`, `time_shift` and `trace`. Most of them reduce the samples of a trace inside a window to one amplitude attribute. `trace` returns the windowed trace itself. `time_shift` returns a **two-way time** instead of an amplitude. Two-way time is the time a wave takes to travel down to a reflector and back up.
+`uv run apex plugins` lists every plugin with its options. The `avo_attributes` registry holds seven plugins: `max`, `mean`, `min`, `rms`, `sum_negative`, `time_shift` and `trace`. Most of them reduce the samples of a trace inside a **window** to one amplitude attribute. The window is the contiguous range of samples the attribute looks at. Your run configuration sets it, not the plugin. `trace` returns the windowed trace itself. `time_shift` returns a **two-way time** instead of an amplitude. Two-way time is the time a wave takes to travel down to a reflector and back up.
 
 Terms used below:
 
 - The **reservoir's base** is the lower boundary of the reservoir layer.
 - A **time shift** is how much earlier or later that base appears, in two-way time, in the model than in the data. The `time_shift` plugin supplies the model's side of that comparison.
-- An **analysis step** is one pass of the run's analysis, the unit that `--max-steps` counts. This lesson does not assume how many mismatch values one step adds to the history. You always read that from the report.
+- An **analysis step** is one pass of the run's analysis, the unit that `--max-steps` counts. You do not need to know how many mismatch values one step adds to the history. You only compare the history lengths in the report.
 - A **checkpoint** is a point where the run saves its state. `apex resume` continues from the last checkpoint, and `apex stop` takes effect at the next one.
 - The **mismatch history** is the list of data mismatch values that `apex report` prints for a run.
+- The **services root** is the folder where APEX records the runs it has started. `apex runs list` reads its list from there.
 
 ## Goal
 
@@ -117,11 +118,13 @@ There is nothing to tune: you choose the behaviour by choosing the plugin. Six o
 
    Because the terminal that started the run is busy, run this command from a second terminal opened in the APEX folder while the run is in progress, or in the first terminal once the run has finished. Either way the list is oldest first, so the run you just started is the last entry, even after it has finished. Look at the list right after you start each run and write down its directory next to the configuration file name you used, so that runs and configurations stay paired.
 
-   The list is read from the services root, by default `$APEX_HOME`, or `~/.apex/service` when that variable is not set. If your runs are catalogued elsewhere, give that folder with `--root`:
+   The list is read from the services root. By default that is the folder in the environment variable `$APEX_HOME`, or `~/.apex/service` when that variable is not set. If printing `$APEX_HOME` in your shell gives a folder, that is your services root; if it gives an empty line, the default `~/.apex/service` is used. If `apex runs list` prints no runs even though you have started some, you are most likely looking at the wrong services root. Runs started in another session, or with another `$APEX_HOME`, are catalogued elsewhere. Give that folder with `--root`:
 
    ```
    uv run apex runs list --root ~/.apex/service
    ```
+
+   `apex runs list` also accepts `--annotation` with a `key=value` pair to show only runs with that annotation.
 
    To pause a running run, use that second terminal as well:
 
@@ -143,7 +146,7 @@ There is nothing to tune: you choose the behaviour by choosing the plugin. Six o
    uv run apex resume RUN_DIR --max-steps 8
    ```
 
-   The option stops the run after that many analysis steps. Check for your own run whether the number counts all steps of the run or only the steps of this resume. Run `apex report` before the resume and note how many values its mismatch history has. Run it again afterwards and compare the two counts. The count in the report is what tells you how much history the run holds, whatever the relation between steps and values is.
+   The option stops the run after that many analysis steps. You do not need to work out whether the number counts all steps of the run or only the steps of this resume, and you do not need to know how many values one step adds. All you need is the length of the mismatch history, which the report shows. Run `apex report` before the resume and note how many values its mismatch history has. Run it again afterwards and compare the two counts. If the second count is larger, the resume added history. If it is the same, resume again with a larger limit.
 
 8. Look at the result. `apex report` prints the mismatch history and the performance metrics of a run:
 
@@ -207,13 +210,24 @@ The last value is the 6th, so compare it with the 3rd:
 
 Do not conclude that `max` is the better attribute because its final value is lower: the two values are different statistics. The only safe conclusion is that the `max` run has not flattened yet and the `rms` run has.
 
-So continue the `max` run:
+So continue the `max` run. Do it in three moves:
 
-```
-uv run apex resume RUN_DIR_MAX --max-steps 10
-```
+1. **Note the length before.** You already counted six values in the `max` history above. Write that number down.
+2. **Resume.** The limit 10 is only an illustration, not a recommended value.
 
-Afterwards run `uv run apex report RUN_DIR_MAX` and count the values in the mismatch history. Apply the 5% rule again: if the last value changed by less than 5% compared with the one three places earlier, the history has flattened; if not, resume again. Because only the `max` run was continued, compare it with the `rms` run only over the values both have (here, the first six).
+   ```
+   uv run apex resume RUN_DIR_MAX --max-steps 10
+   ```
+
+3. **Count again.** Run the report and count the values in the mismatch history:
+
+   ```
+   uv run apex report RUN_DIR_MAX
+   ```
+
+   What you should see is a history longer than the six values you noted. If the count did not grow, the limit 10 did not take the run beyond what it had already done. Resume again with a larger limit, for example 20, and count once more. Repeat until the history has grown.
+
+When the history has grown, apply the 5% rule again: if the last value changed by less than 5% compared with the one three places earlier, the history has flattened; if not, resume again. Because only the `max` run was continued, compare it with the `rms` run only over the values both have (here, the first six).
 
 ### Amplitude attributes by hand
 
@@ -266,10 +280,11 @@ Choose it when your question is about *when* the reservoir's base appears, rathe
 - **Mixing up `time_shift` with an amplitude attribute.** It returns a two-way time, so do not average it with, or plot it on the same scale as, amplitudes.
 - **Comparing mismatch values across attributes.** Compare the shape of the histories, and never compare `trace` or `time_shift` runs with amplitude runs.
 - **Comparing runs of different length.** Count the values in each report, resume both runs with the same limit, and compare only the values both have.
-- **Assuming what `--max-steps` counts on resume, or how many values a step adds.** Count the values in the report before and after, as in step 7.
+- **Trying to work out what `--max-steps` counts.** You do not need to. Count the values in the report before and after the resume, as in step 7 and the worked example. The limit 10 there is only an illustration.
 - **Applying the flattening rule too early.** The rule of thumb needs at least four values in the history.
 - **Letting two runs get mixed up.** Give each configuration its own name, and note the run directory right after you start each run.
 - **Running `apex runs list` in the busy terminal.** While a run is in the foreground, open a second terminal for it, or wait until the run has ended.
+- **Reading an empty `apex runs list` as "no runs exist".** It more likely means the wrong services root. Check the value of `$APEX_HOME` and, if needed, pass `--root`.
 - **Treating `sum_negative` as proof.** It is an indicator of soft sand or gas, not a confirmation. Compare it with other evidence.
 - **Picking a plugin from another registry.** `uv run apex plugins` lists plugins from every registry. For example, `run` in the `surrogate_designs` registry is not an AVO attribute. Only plugins in the `avo_attributes` registry belong where your configuration names the attribute.
 

@@ -16,6 +16,7 @@ from apex.core.errors import ConfigError
 from apex.reporting.run_summary import summary_csv, summary_markdown
 from apex.services import composition
 from apex.services.summaries import find_runs, summarize
+from apex.testing import full_iterates
 
 LM = (
     'name = "lm_enrml"\nstrategy = { name = "approx", options = { energy = 1.0 } }\n'
@@ -39,7 +40,8 @@ def _run(linear_case: CaseFactory, name: str, failures: str = "") -> Path:
     case = linear_case(
         name=name, method=LM, ensemble_size=20, simulator_extra=TANH, failures=failures
     )
-    composition.start(case.config)
+    # The summary recomputes model change from exact iterates.
+    composition.start(full_iterates(case.config))
     return case.directory / "runs" / name
 
 

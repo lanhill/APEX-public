@@ -29,14 +29,22 @@
                               forecast_source per member ("surrogate" or
                               "simulator") and surrogate_id (the model's identity);
                               runs before snapshot version 6 hold neither and were
-                              forecast by the simulator (upgrade_iterate)
+                              forecast by the simulator (upgrade_iterate); an iterate the
+                              run cannot need again holds its state in float32, listed in
+                              stored_float32 ([output] intermediate_iterates, read
+                              back as float64)
         trial_<k>.npz         rejected trials, with [output] save_rejected_trials
         data_mismatch_<k>.npz every forecast's per-member data mismatch, its share per data type,
                               and performance metrics as metric:<key>:<label>
         algorithm_state_<n>.npz   the algorithm's loop state after checkpoint n,
                               for resume, not a result: e.g. the members still in the
                               run, the mean-model forecast, a localization taper drawn
-                              from the prior; named in state.json, older ones deleted
+                              from the prior; named in state.json, older ones deleted;
+                              an array identical to one of the latest iterate is a
+                              reference ref:<key> = "iter_<k>:<array>"; deleted
+                              when the run completes unless
+                              [output] keep_resume_state (state.json: resume_state
+                              "removed")
         diagnostics_<k>.npz   optional internals of the update producing iteration k
                               (gain, taper, singular values, ...), saved only when
                               requested by [output] diagnostics or a plugin's own
@@ -85,7 +93,12 @@ from apex.core.errors import WorkflowError
 from apex.domain.results import IterationRecord
 
 #: Version of new runs' configuration snapshots (see :meth:`RunDirectory.snapshot_version`).
-SNAPSHOT_VERSION = 7
+SNAPSHOT_VERSION = 8
+
+#: The key prefix of an array stored as a reference to another file's.
+REFERENCE_PREFIX = "ref:"
+#: The key listing an iterate's arrays stored in float32.
+FLOAT32_KEY = "stored_float32"
 
 #: Where a member's forecast came: the simulator, or a surrogate.
 SIMULATOR, SURROGATE = "simulator", "surrogate"
@@ -129,6 +142,21 @@ def upgrade_record(record: dict[str, Any]) -> dict[str, Any]:
     }
     upgraded["metrics"] = metrics
     return upgraded
+
+
+def _fits_float32(value: NDArray[Any], chunk: int = 1 << 21) -> bool:
+    """Whether every finite value is zero or within float32's normal range (in chunks)."""
+    limits = np.finfo(np.float32)
+    flat = value.reshape(-1)
+    for start in range(0, flat.size, chunk):
+        magnitude = np.abs(flat[start : start + chunk])
+        finite = magnitude[np.isfinite(magnitude)]
+        if finite.size and (
+            float(finite.max()) > float(limits.max)
+            or bool(np.any((finite > 0) & (finite < limits.smallest_normal)))
+        ):
+            return False
+    return True
 
 
 def upgrade_scores(arrays: dict[str, Any]) -> dict[str, Any]:
@@ -228,6 +256,9 @@ class RunDirectory:
         Version 7 (2026-11-27): the prior adaptive localization keeps its taper packed or
         recomputed and forms the gain in blocks by default (``taper_storage``,
         ``block_rows``); older snapshots keep the dense, whole computation.
+        Version 8 (2026-12-14): intermediate iterates in float32 and no resume state after
+        the end by default (``[output] intermediate_iterates``, ``keep_resume_state``; ADR
+        0009 revision 2); older snapshots keep every file as it was written.
         """
         marker = self.path / "snapshot_version"
         return int(marker.read_text().strip()) if marker.exists() else 1
@@ -320,13 +351,32 @@ class RunDirectory:
         member = "mean" if member_id < 0 else f"member_{member_id}"
         return self.path / "simulations" / (folder or f"iter_{iteration}") / member
 
-    def save_arrays(self, name: str, arrays: Mapping[str, NDArray[Any]]) -> None:
-        """Write ``checkpoints/<name>.npz`` atomically."""
+    def save_arrays(
+        self,
+        name: str,
+        arrays: Mapping[str, NDArray[Any]],
+        references: Mapping[str, str] | None = None,
+    ) -> None:
+        """Write ``checkpoints/<name>.npz`` atomically.
+
+        ``references`` maps a key to ``"<file>:<array>"``, another checkpoint file's array
+        that :meth:`load_arrays` reads in its place.
+
+        Raises
+        ------
+        ValueError
+            If a key starts with the reserved :data:`REFERENCE_PREFIX`.
+        """
+        references = references or {}
+        reserved = [k for k in [*arrays, *references] if k.startswith(REFERENCE_PREFIX)]
+        if reserved:
+            raise ValueError(f"array keys may not start with {REFERENCE_PREFIX!r}: {reserved}")
         self.checkpoints.mkdir(parents=True, exist_ok=True)
         target = self.checkpoints / f"{name}.npz"
         with tempfile.NamedTemporaryFile(dir=self.checkpoints, suffix=".npz", delete=False) as tmp:
             # Typed as Any: numpy's stubs confuse **arrays with the allow_pickle keyword.
             payload: dict[str, Any] = dict(arrays)
+            payload.update({REFERENCE_PREFIX + k: np.array(v) for k, v in references.items()})
             np.savez(tmp, **payload)
         os.replace(tmp.name, target)
 
@@ -334,7 +384,13 @@ class RunDirectory:
         """Read ``checkpoints/<name>.npz``.
 
         ``data_mismatch_<k>`` falls back to an old run's ``misfit_<k>.npz``, read in the
-        current names (:func:`upgrade_scores`).
+        current names (:func:`upgrade_scores`). References are resolved, and arrays stored
+        in float32 (listed in :data:`FLOAT32_KEY`) are returned as float64, the list kept.
+
+        Raises
+        ------
+        WorkflowError
+            If a reference's file or array is missing, or not float64.
         """
         path = self.checkpoints / f"{name}.npz"
         if not path.exists() and name.startswith("data_mismatch_"):
@@ -343,7 +399,57 @@ class RunDirectory:
                 with np.load(old) as data:
                     return upgrade_scores({key: data[key] for key in data.files})
         with np.load(path) as data:
-            return {key: data[key] for key in data.files}
+            arrays = {key: data[key] for key in data.files}
+        for key in [k for k in arrays if k.startswith(REFERENCE_PREFIX)]:
+            arrays[key.removeprefix(REFERENCE_PREFIX)] = self._referenced(
+                name, str(arrays.pop(key))
+            )
+        for key in (str(k) for k in arrays.get(FLOAT32_KEY, ())):
+            arrays[key] = arrays[key].astype(np.float64)
+        return arrays
+
+    def _referenced(self, name: str, reference: str) -> NDArray[Any]:
+        """Read the array ``"<file>:<array>"`` that ``name`` refers to (full precision only)."""
+        target, _, key = reference.partition(":")
+        path = self.checkpoints / f"{target}.npz"
+        try:
+            with np.load(path) as data:
+                rounded = key in {str(k) for k in data.get(FLOAT32_KEY, ())}
+                value: NDArray[Any] = data[key]
+        except (OSError, KeyError) as error:
+            raise WorkflowError(
+                f"{name}.npz refers to {reference}, which cannot be read ({error}): the run's "
+                "checkpoint is incomplete"
+            ) from error
+        if rounded or value.dtype != np.float64:
+            raise WorkflowError(
+                f"{name}.npz refers to {reference}, stored as "
+                f"{'float32 (compacted)' if rounded else value.dtype}: the run's checkpoint is "
+                "inconsistent"
+            )
+        return value
+
+    def compact_iterate(self, name: str, key: str = "state") -> bool:
+        """Rewrite ``name``'s array ``key`` in float32, if it is float64.
+
+        Atomic; the file lists it in :data:`FLOAT32_KEY`. Left as it is (``False``) when
+        already compacted, not float64, or holding finite values beyond float32's normal
+        range: above its maximum (they would become infinite) or nonzero below its smallest
+        normal number (they would lose their relative precision).
+        """
+        path = self.checkpoints / f"{name}.npz"
+        with np.load(path) as data:
+            arrays = {k: data[k] for k in data.files}
+        value = arrays.get(key)
+        if value is None or value.dtype != np.float64 or key in arrays.get(FLOAT32_KEY, ()):
+            return False
+        if not _fits_float32(value):
+            return False
+        arrays[key] = value.astype(np.float32)
+        listed = [str(k) for k in arrays.get(FLOAT32_KEY, ())]
+        arrays[FLOAT32_KEY] = np.array([*listed, key])
+        self.save_arrays(name, arrays)
+        return True
 
     def has_arrays(self, name: str) -> bool:
         """Whether ``checkpoints/<name>.npz`` exists (or an old run's ``misfit_<k>.npz``)."""

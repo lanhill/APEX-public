@@ -289,8 +289,13 @@ def test_a_failing_check_switches_to_the_simulator(tmp_path: Path, built: Path) 
     assert np.abs(result.posterior - plain.posterior).max() > 1e-3
     # From iteration 2 on, the forecasts are the simulator's: G x exactly.
     forward = cases.forward_matrix()
+    last = results.iterate(4)
+    np.testing.assert_allclose(last.predicted, forward @ last.state["x"], atol=1e-12)
+    # An intermediate iterate's state is kept in float32: its
+    # forecast is G x of the unrounded state, to float32's rounding.
     iterate = results.iterate(3)
-    np.testing.assert_allclose(iterate.predicted, forward @ iterate.state["x"], atol=1e-12)
+    assert iterate.state_float32
+    np.testing.assert_allclose(iterate.predicted, forward @ iterate.state["x"], atol=1e-6)
 
 
 def test_a_failing_check_refits_and_repeats_the_forecast(tmp_path: Path, built: Path) -> None:

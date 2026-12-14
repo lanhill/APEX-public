@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, cast
 import numpy as np
 from numpy.typing import NDArray
 
-from apex.core.errors import SimulationError, TransientSimulationError
+from apex.core.errors import ConfigError, SimulationError, TransientSimulationError
 from apex.core.simulation import MemberInput, MemberSeries, SeriesRequest, match_vectors
 from apex.domain.observations import DataKey
 
@@ -494,8 +494,25 @@ def _coarse_records(upscale: Mapping[str, object], member: MemberInput) -> list[
 
 # ---------------------------------------------------------------------- reading a deck
 
-#: Included files larger than this are not scanned for wells (grid geometry files).
+#: Included files larger than this are not read (grid geometry such as ``ZCORN``: a parse
+#: costs about five times a file's size in memory and 0.1 s/MB, and a case writer parses a
+#: deck several times), and the readers say so.
 _SCAN_MAX_BYTES = 5_000_000
+#: The deck itself is read up to this size, whatever :data:`_SCAN_MAX_BYTES`: a rendered
+#: deck with its arrays inline is the whole deck (one over 5 MB was skipped silently,
+#: leaving a 13 MB deck with no START, tables or wells; 2026-12-13). A larger one is
+#: refused (about 0.5 GB to parse at the bound): move its arrays to include files.
+_DECK_MAX_BYTES = 100_000_000
+
+
+class DeckTooLargeError(ConfigError, ValueError):
+    """A deck over :data:`_DECK_MAX_BYTES`, refused by the deck's text readers.
+
+    Both a :class:`ConfigError` (validation reports it as invalid) and a ``ValueError``
+    (what the readers' callers already catch from them).
+    """
+
+
 #: At most this many files (the template and its includes) are scanned. A real field deck
 #: includes many (Norne: over 50, its schedule last); the bound only guards against a
 #: runaway deck, and is an error when reached, never a silent truncation.
@@ -693,7 +710,7 @@ def deck_layout(template_path: Path, case_dir: Path | None = None) -> dict[str, 
     Reads ``DIMENS`` (or ``SPECGRID``), ``WELSPECS`` and ``COMPDAT`` from the template and
     the files it includes (``${case_dir}`` is ``case_dir``, by default the template's
     folder; included files over
-    5 MB are skipped). Nothing is rendered or simulated; Mako lines are ignored.
+    5 MB are not read, and are listed). Nothing is rendered or simulated; Mako lines are ignored.
 
     Returns
     -------
@@ -701,7 +718,8 @@ def deck_layout(template_path: Path, case_dir: Path | None = None) -> dict[str, 
         ``grid``: ``[nx, ny, nz]`` or ``None``; ``wells``: well name to its completions'
         1-based Eclipse cells ``[[i, j, k], ...]``, in deck order (the format of distance
         localization's ``positions``); ``files``: the files read; ``skipped``: COMPDAT
-        records that could not be read (e.g. Mako expressions).
+        records that could not be read (e.g. Mako expressions); ``unread``: the included
+        files not read (over :data:`_SCAN_MAX_BYTES`).
 
     Raises
     ------
@@ -713,7 +731,8 @@ def deck_layout(template_path: Path, case_dir: Path | None = None) -> dict[str, 
     wells: dict[str, list[list[int]]] = {}
     skipped: list[str] = []
     files: list[str] = []
-    for path in _deck_files(template_path, case_dir):
+    unread: list[str] = []
+    for path in _deck_files(template_path, case_dir, unread):
         files.append(str(path))
         for keyword, records in _keyword_records(path.read_text(errors="replace")):
             if keyword in ("DIMENS", "SPECGRID") and records and grid is None:
@@ -734,15 +753,20 @@ def deck_layout(template_path: Path, case_dir: Path | None = None) -> dict[str, 
                     name, found = cells
                     known = wells.setdefault(name, [])
                     known.extend(c for c in found if c not in known)
-    return {"grid": grid, "wells": wells, "files": files, "skipped": skipped[:20]}
+    return {
+        "grid": grid, "wells": wells, "files": files, "skipped": skipped[:20], "unread": unread,
+    }  # fmt: skip
 
 
-def deck_keywords(template_path: Path, case_dir: Path | None = None) -> list[tuple[str, list[str]]]:
+def deck_keywords(
+    template_path: Path, case_dir: Path | None = None, unread: list[str] | None = None
+) -> list[tuple[str, list[str]]]:
     """Return a deck's keywords and their ``/``-terminated records, its includes followed.
 
     In the order the files are read (the template, then each included file, each once);
     comments dropped; a table's rows up to its ``/`` are one record. For readers of a
-    deck's tables (e.g. ``SWOF``, ``PVTW``) outside the simulators.
+    deck's tables (e.g. ``SWOF``, ``PVTW``) outside the simulators. ``unread``, if given,
+    hears the included files not read (over :data:`_SCAN_MAX_BYTES`).
 
     Raises
     ------
@@ -750,7 +774,7 @@ def deck_keywords(template_path: Path, case_dir: Path | None = None) -> list[tup
         If the deck includes more than :data:`_MAX_DECK_FILES` files.
     """
     found: list[tuple[str, list[str]]] = []
-    for path in _deck_files(template_path, case_dir):
+    for path in _deck_files(template_path, case_dir, unread):
         found.extend(_keyword_records(path.read_text(errors="replace")))
     return found
 
@@ -788,11 +812,18 @@ def schedule_keywords(
     return found, notes
 
 
-def _deck_files(template_path: Path, case_dir: Path | None = None) -> list[Path]:
+def _deck_files(
+    template_path: Path, case_dir: Path | None = None, unread: list[str] | None = None
+) -> list[Path]:
     """Return the template and the files it includes, recursively (each once).
+
+    The template is read up to :data:`_DECK_MAX_BYTES`; an included file over
+    :data:`_SCAN_MAX_BYTES` is not, and ``unread``, if given, hears it (its name and size).
 
     Raises
     ------
+    ValueError
+        If the template is over :data:`_DECK_MAX_BYTES`.
     ValueError
         If the deck includes more than :data:`_MAX_DECK_FILES` files (its later files, e.g.
         the schedule, would otherwise be left out silently).
@@ -801,10 +832,18 @@ def _deck_files(template_path: Path, case_dir: Path | None = None) -> list[Path]
     seen: list[Path] = []
     known: set[Path] = set()
     aliases: dict[str, str] = {}
-    pending = [template_path.resolve()]
+    top = template_path.resolve()
+    _check_deck_size(top)
+    pending = [top]
     while pending:
         path = pending.pop(0)
-        if path in known or not path.is_file() or path.stat().st_size > _SCAN_MAX_BYTES:
+        if path in known or not path.is_file():
+            continue
+        if path != top and path.stat().st_size > _SCAN_MAX_BYTES:
+            known.add(path)
+            if unread is not None:
+                # File names only: the message may reach a web-UI user (case_info, drafts).
+                unread.append(_too_large(path))
             continue
         if len(seen) >= _MAX_DECK_FILES:
             # File names only: the message may reach a web-UI user (case_info, drafts).
@@ -824,6 +863,22 @@ def _deck_files(template_path: Path, case_dir: Path | None = None) -> list[Path]
                     # from inside inc/) is read once and a self-include ends at once.
                     pending.append(target.resolve())
     return seen
+
+
+def _too_large(path: Path) -> str:
+    """Return the note on an included file not read for its size (its name only)."""
+    size = path.stat().st_size / 1e6
+    return f"{path.name} ({size:.1f} MB) is over {_SCAN_MAX_BYTES / 1e6:g} MB and is not read"
+
+
+def _check_deck_size(path: Path) -> None:
+    """Refuse a deck over :data:`_DECK_MAX_BYTES` (its name only: it may reach a web UI)."""
+    if path.is_file() and path.stat().st_size > _DECK_MAX_BYTES:
+        raise DeckTooLargeError(
+            f"{path.name} ({path.stat().st_size / 1e6:.1f} MB) is over "
+            f"{_DECK_MAX_BYTES / 1e6:g} MB, more than the deck reader reads: move its large "
+            "arrays (e.g. PERMX, PORO) to include files"
+        )
 
 
 def _path_aliases(records: list[str], template_path: Path, case_dir: Path) -> dict[str, str]:
@@ -1017,7 +1072,8 @@ def schedule_summary(template_path: Path, case_dir: Path | None = None) -> dict[
         never producing or injecting;
         ``tstep``: whether ``TSTEP`` is used (its steps are not dates);
         ``unreadable``: wells whose control records hold template expressions (``${...}``,
-        Mako lines), so their rates cannot be read.
+        Mako lines), so their rates cannot be read; ``unread``: the included files not read
+        (over :data:`_SCAN_MAX_BYTES`).
 
     Raises
     ------
@@ -1040,7 +1096,8 @@ def schedule_summary(template_path: Path, case_dir: Path | None = None) -> dict[
         except ValueError:
             return 0.0
 
-    for path in _deck_files(template_path, case_dir):
+    unread: list[str] = []
+    for path in _deck_files(template_path, case_dir, unread):
         for keyword, records in _keyword_records(path.read_text(errors="replace")):
             if keyword == "START" and records and start is None:
                 start = _date(_expand(records[0]))
@@ -1101,7 +1158,7 @@ def schedule_summary(template_path: Path, case_dir: Path | None = None) -> dict[
     shut = sorted({n for n, s in status.items() if s == "SHUT"} | idle)
     return {
         "start": start, "dates": dates, "producers": producers, "injectors": injectors,
-        "shut": shut, "tstep": tstep, "unreadable": sorted(unreadable),
+        "shut": shut, "tstep": tstep, "unreadable": sorted(unreadable), "unread": unread,
     }  # fmt: skip
 
 
@@ -1265,9 +1322,13 @@ def _ordered_records(
                 note(f"included file {path} not found")
             lost(f"included file {path} not found")
             return
-        if path.stat().st_size > _SCAN_MAX_BYTES:
+        if depth == 0:
+            _check_deck_size(path)  # the deck itself is read whatever _SCAN_MAX_BYTES
+        elif path.stat().st_size > _SCAN_MAX_BYTES:
+            # Noted in the timed sections only: earlier ones (grid geometry, as a rule)
+            # cannot change the report times; ``unread`` hears it in any section.
             if timed():
-                note(f"{path.name} is over {_SCAN_MAX_BYTES // 1_000_000} MB and is not read")
+                note(_too_large(path))
             lost(f"{path.name} is not read (too large)")
             return
         # Eclipse ignores text after a section keyword ("SCHEDULE  ====="); the keyword
