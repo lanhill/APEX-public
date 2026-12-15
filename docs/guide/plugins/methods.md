@@ -19,8 +19,16 @@ items:
   - plugin:methods:gn_enrml
   - plugin:methods:lm_enrml
   - plugin:methods:multilevel_esmda
+  - plugin:surrogate_designs:prior
+  - plugin:surrogate_designs:run
+  - plugin:update_strategies:adaptive_rows
   - plugin:update_strategies:hybrid
+  - plugin:update_strategies:local_analysis
+  - plugin:update_strategies:local_rlmmac
+  - plugin:update_strategies:margis
   - plugin:update_strategies:rlmmac
+  - plugin:update_strategies:subspace
+  - plugin:update_strategies:subspace2
 ---
 
 # Methods
@@ -43,18 +51,19 @@ By the end of this lesson you will be able to:
 ## Some words used on this page
 
 - **Analysis step**: one update of the ensemble. `es` makes one step. `esmda` makes one step per inflation factor. An iterative method (`gies`, `gn_enrml`, `lm_enrml`) makes one step per iteration, up to `max_iterations`.
-- **Update strategy**: the formula that turns the data mismatch into an update of the ensemble. You set it in `[method.strategy]`, by name (`strategy = "rlmmac"`) or with options. Two examples are `rlmmac` and `hybrid`. Run `uv run apex plugins` to list the strategies (the `update_strategies` registry) with their options. The facts for this page do not state a default strategy for each method, except that `multilevel_esmda` uses `hybrid`.
+- **Update strategy**: the formula that turns the data mismatch into an update of the ensemble. You set it in `[method.strategy]`, by name (`strategy = "rlmmac"`) or with options. The strategy is optional in the configuration. The strategies are plugins of the `update_strategies` registry, and `uv run apex plugins` lists each with its options.
 - **Localization**: a way to limit each datum's influence to the parameters that are plausibly related to it. You set it in `[method.localization]`. If you leave it out, no localization is used, except by the local-analysis strategies (`local_analysis`, `local_rlmmac`, `adaptive_rows`), which select data by prior correlation.
-- **Damping**: shrinking the steps of an iterative method when the fit gets worse. You choose a damping scheme in `[method.damping]`: `rlmmac` (the default for `gies`) or `lm` (the default for `lm_enrml`). It applies to `gies` and `lm_enrml`.
+- **Damping**: shrinking the steps of an iterative method when the fit gets worse. You choose a damping scheme in `[method.damping]`: `rlmmac` (the default for `gies`) or `lm` (the default for `lm_enrml`). Damping schemes apply to `gies` and `lm_enrml`.
+- **Energy**: an option of several strategies (`rlmmac`, `subspace`, `hybrid`, `local_analysis`, `local_rlmmac`, `adaptive_rows`). It is the fraction, in `(0, 1]`, of the sum of the singular values that the update keeps. A singular value measures how strongly one direction in the data anomalies counts; a higher `energy` keeps more of the directions, a lower one discards the weakest.
 - **Checkpoint**: the state a run saves as it goes. `apex resume` continues from the last one, and `apex stop` takes effect at the next one.
 
 ## Steps
 
 1. Run `uv run apex plugins` to list every plugin with its options. Add `--json` for the full descriptions as JSON.
-2. Pick a method from the guide below.
+2. Pick a method from the table below.
 3. In the `[method]` section of your configuration, set `name` to the plugin you chose.
 4. Put the plugin's own options in `[method.options]`, and only those. Option schemas reject unknown options.
-5. Set the settings that belong to `[method]` itself directly under `[method]`: `strategy`, `localization`, `damping`, `schedule` and `max_iterations` (default 10, at least 1). Iterative methods use `max_iterations` and `schedule`. See "Damping and schedule" below for what `damping` and `schedule` look like.
+5. Set the settings that belong to `[method]` itself directly under `[method]`: `strategy`, `localization`, `damping`, `schedule` and `max_iterations` (default 10, at least 1). Iterative methods use `max_iterations` and `schedule`. See "Damping and schedule" below.
 6. Start the run with `uv run apex run config.toml`. Add `--max-steps N` to stop after N analysis steps; you can continue later with `apex resume`.
 
 To see everything a configuration file accepts, run `uv run apex schema`. Its argument is one of `history_match` (the default), `prediction`, `study`, `optimization`, `optimization_study` or `service`.
@@ -63,15 +72,15 @@ To see everything a configuration file accepts, run `uv run apex schema`. Its ar
 
 Every method here except `chop` has the registry status `parity`; `chop` has none. That status is informational: you never set it.
 
-| Plugin | What it does | When to pick it | Options |
-|---|---|---|---|
-| `chop` | CHOP (continuous hyper-parameter optimization): wraps `gies` (the default) or another inner method and estimates hyper-parameters of its update, such as localization length scales, per member during the history match (X. Luo, W. C. Cruz, X.-L. Zhang and H. Xiao (2023). Hyper-parameter optimization for improving the performance of localization in an iterative ensemble smoother. *Geoenergy Science and Engineering* 231, 212404. [doi:10.1016/j.geoen.2023.212404](https://doi.org/10.1016/j.geoen.2023.212404)). | When you would otherwise tune localization length scales by hand. | `inner`, `components`, `hyper_localization`, `max_batch_mb` |
-| `es` | Ensemble smoother: a single update of the ensemble using all the data at once (ES-MDA's single step at `alpha = 1`). | The simplest and cheapest choice, for a first pass or a nearly linear problem. | none |
-| `esmda` | ES-MDA (ensemble smoother with multiple data assimilation): several smaller updates with a fixed schedule of covariance inflation factors `alpha_i`. You list the factors in `inflation`. | When a single update is too coarse and you want a few gentler updates. | `inflation` (required) |
-| `gies` | GIES, an iterative smoother (X. Luo (2021). Novel iterative ensemble smoothers derived from a class of generalized cost functions. *Computational Geosciences* 25(3), 1159–1189. [doi:10.1007/s10596-021-10046-1](https://doi.org/10.1007/s10596-021-10046-1)). It keeps the same perturbed observations in every iteration and applies damped strategy updates, so each step is limited. | When you want an iterative method that limits how far each update moves. | `max_trials_per_iteration` |
-| `gn_enrml` | GN-EnRML: an iterative smoother with Gauss-Newton steps scaled by a step length. | An iterative method where you want control of the step taken. | `max_inner_iterations` |
-| `lm_enrml` | LM-EnRML: an iterative smoother with Levenberg-Marquardt damping of its steps. | A damped iterative method for strongly nonlinear problems. | `max_inner_iterations` |
-| `multilevel_esmda` | ES-MDA's schedule on an ensemble split over several fidelity levels (versions of the model of differing accuracy and cost). | When you have models of different fidelity. | `inflation` (required), `levels` (required) |
+| Plugin | What it does | Options |
+|---|---|---|
+| `chop` | CHOP (continuous hyper-parameter optimization): wraps `gies` (the default) or another inner method and estimates hyper-parameters of its update, such as localization length scales, per member during the history match (X. Luo, W. C. Cruz, X.-L. Zhang and H. Xiao (2023). Hyper-parameter optimization for improving the performance of localization in an iterative ensemble smoother. *Geoenergy Science and Engineering* 231, 212404. [doi:10.1016/j.geoen.2023.212404](https://doi.org/10.1016/j.geoen.2023.212404)). | `inner`, `components`, `hyper_localization`, `max_batch_mb` |
+| `es` | Ensemble smoother: a single update of the ensemble using all the data at once (ES-MDA's single step at `alpha = 1`). | none |
+| `esmda` | ES-MDA (ensemble smoother with multiple data assimilation): several updates with a fixed schedule of covariance inflation factors `alpha_i`. You list the factors in `inflation`. | `inflation` (required) |
+| `gies` | GIES, an iterative smoother (X. Luo (2021). Novel iterative ensemble smoothers derived from a class of generalized cost functions. *Computational Geosciences* 25(3), 1159–1189. [doi:10.1007/s10596-021-10046-1](https://doi.org/10.1007/s10596-021-10046-1)). It keeps the same perturbed observations in every iteration and applies damped strategy updates, so each step is limited. | `max_trials_per_iteration` |
+| `gn_enrml` | GN-EnRML: an iterative smoother with Gauss-Newton steps scaled by a step length. | `max_inner_iterations` |
+| `lm_enrml` | LM-EnRML: an iterative smoother with Levenberg-Marquardt damping of its steps. | `max_inner_iterations` |
+| `multilevel_esmda` | ES-MDA's schedule on an ensemble split over several fidelity levels (versions of the model of differing accuracy and cost). | `inflation` (required), `levels` (required) |
 
 ### Options
 
@@ -94,7 +103,7 @@ TOML has no null value. To get the default (null) for `max_trials_per_iteration`
 
 #### The `inflation` list
 
-`inflation` (for `esmda` and `multilevel_esmda`) holds the factors `alpha_i`, one per analysis step, and you set it yourself. The length of the list is the number of steps. For `multilevel_esmda` the sum of 1/`alpha_i` must equal 1. Check it by adding the reciprocals:
+`inflation` (for `esmda` and `multilevel_esmda`) holds the factors `alpha_i`, one per analysis step, and you set it yourself. The length of the list is the number of steps. For `multilevel_esmda` the sum of 1/`alpha_i` must equal 1. A simple way to satisfy that is to take n equal factors of value n. Check by adding the reciprocals:
 
 - `[2.0, 2.0]`: 1/2 + 1/2 = 1, so two steps.
 - `[4.0, 4.0, 4.0, 4.0]`: four times 1/4 = 1, so four steps.
@@ -103,19 +112,25 @@ The `es` method is the single-step case at `alpha = 1`.
 
 #### The `chop` options
 
-- `inner` is the name of the wrapped method (default `gies`); its options follow.
+- `inner` is the name of the wrapped method (default `gies`). Run `uv run apex plugins` to see the options of each method.
 - `components` lists what CHOP estimates, each entry a table with a `name` and a `mode`, from the `chop_components` registry. The default, `{ name = "length_scale", mode = "data" }`, is the paper's: one length scale per datum.
 - `hyper_localization` says how the hyper-parameter update is localized: `"same"` (each component's own taper, the default), `"none"`, or the name of a registered localization (or `{ name = ..., options }`).
-- `max_batch_mb` is the memory of one row block of the model update's per-member tapers.
+- `max_batch_mb` caps, in megabytes, the memory used for one block of the per-member tapers while the update is computed (default 256). Leave it alone unless that computation needs more memory than you have; lowering it reduces the memory per block.
 
 #### The `strategy` of each method
 
 - `rlmmac` works with `gies`, `lm_enrml` and `chop`. APEX rejects it for `es`, `esmda`, `gn_enrml` and `multilevel_esmda`. For `gn_enrml` the error suggests `approx`, `full`, `subspace`, `subspace2` or `margis`; for `es` and `esmda` it suggests `approx`.
+- `chop` needs the `rlmmac` strategy. `subspace`, `subspace2` and `margis` are rejected for it.
+- `local_rlmmac` works with `gies` and `lm_enrml`.
 - `hybrid` works with `multilevel_esmda` only, and it is that method's only strategy: leave out `[method.strategy]`, or name `hybrid`.
+- The strategies `local_analysis` and `adaptive_rows` run with `es`, `esmda`, `lm_enrml` and `gn_enrml`; `adaptive_rows` has no RLM-MAC variant, so `gies` uses `local_rlmmac` for local analysis.
+- `subspace`, `subspace2` and `margis` run with `gies`, `lm_enrml` and `gn_enrml`, not with `es` or `esmda`.
+
+The options of the `rlmmac` strategy are `energy` (default 0.95) and `scale_data_anomalies` (default true). Leave `scale_data_anomalies` at true: false reproduces another tool's runs, logs a warning, and the update then does not follow the theory. The `hybrid` strategy has one option, `energy` (default 0.98), kept per level.
 
 #### Damping and schedule
 
-Both go directly under `[method]`. `damping` picks a damping scheme and its options. `schedule` is a table of the default scheme's options, used when you give no `damping`. The scheme options below are real ones; defaults are in parentheses.
+Both go directly under `[method]`. `damping` picks a damping scheme and its options. `schedule` is a table of options for the method's default scheme, used when you give no `damping`: the `rlmmac` scheme for `gies`, the `lm` scheme for `lm_enrml`. The scheme options below are real ones; defaults are in parentheses.
 
 - `rlmmac` scheme: `initial` (1), `factor` (2, greater than 1), `minimum` (unset), `reduction` (0.9), `data_mismatch_tolerance` (0.01), `converge_on_rejection` (false), `max_stalled_rejections` (3), `confirm_convergence` (false).
 - `lm` scheme: `initial` (100, or `"auto"`), `factor` (5), `minimum` (0.01), `maximum` (1e10), `data_mismatch_tolerance` (0.01), `converge_on_rejection` (false), `max_stalled_rejections` (3), `confirm_convergence` (true).
@@ -135,7 +150,7 @@ initial = "auto"
 factor = 5.0
 ```
 
-And `gies` with the default scheme's options given through `schedule`:
+And `gies` with the default scheme's (`rlmmac`) options given through `schedule`:
 
 ```toml
 [method]
@@ -154,7 +169,7 @@ factor = 2.0
 |---|---|---|
 | `members` | yes | The level's number of members, at least 2. The levels' members must add up to `[prior] ensemble_size`. |
 | `weight` | yes | The level's weight in the hybrid gain, non-negative. APEX normalises the weights to sum 1, so any non-negative numbers work. |
-| `upscale` | no | Grid coarsening of the level's simulator (`method`, `dim`, `max_trunc`, and more). |
+| `upscale` | no | How the level's simulator makes its grid coarser (`method`, `dim`, `max_trunc`, and more). |
 | `deck_template_file` | no | A deck template of the level's own (a coarse model). |
 | `forward_file` | no | The linear simulator's G of the level, an `.npz` file. |
 | `matrix` | no | The linear simulator's G, inline. |
@@ -206,13 +221,19 @@ uv run apex run config.toml --max-steps 1
 
 Progress goes to standard error: bars on a terminal, timestamped lines otherwise. Add `--no-progress` to hide it (`--progress` is the default).
 
-A run lives in its own run directory. The `[run]` section of your configuration sets it (the `name` or `output_dir`). Because of `--max-steps`, this run has stopped with work left. Continue it from its last checkpoint by giving `apex resume` that directory:
+A run lives in its own run directory. The `[run]` section of your configuration sets it (the `name` or `output_dir`). Because of `--max-steps`, this run has stopped with one step left. To check that the first step finished, print the data mismatch history of the run so far:
+
+```bash
+uv run apex report RUN_DIR
+```
+
+Replace `RUN_DIR` with your run directory. Then continue from the last checkpoint:
 
 ```bash
 uv run apex resume RUN_DIR
 ```
 
-Replace `RUN_DIR` with your run directory. `apex resume` accepts the same `--max-steps` and `--progress`/`--no-progress` flags. To ask a run that is still going to stop at its next checkpoint, open a second terminal in the APEX folder (the first one is busy with `apex run`) and type:
+`apex resume` accepts the same `--max-steps` and `--progress`/`--no-progress` flags. To ask a run that is still going to stop at its next checkpoint, open a second terminal in the APEX folder (the first one is busy with `apex run`) and type:
 
 ```bash
 uv run apex stop RUN_DIR
@@ -258,6 +279,7 @@ components = [{ name = "length_scale", mode = "data" }]
 
 ## What to read next
 
+- The page on update strategies, for every strategy and its options.
 - The other pages in the plugins guide, for the rest of your run configuration.
 - `uv run apex plugins --json`, for the full description of each method, including the keys a `multilevel_esmda` level accepts.
 - `uv run apex schema`, for what the `[method]` section of the configuration accepts.

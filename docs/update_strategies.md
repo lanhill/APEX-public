@@ -393,7 +393,7 @@ options = { taper_file = "path/to/taper.npy", truncation = 0.99 }
 - `inflation`: the ES-MDA inflation factors, one per assimilation step. The values of `1 / alpha_i` must sum to 1, so `[2.0, 2.0]` means two steps.
 - `levels`: one table per level, coarsest first. `members` is the number of members of the level and `weight` its weight in the combined gain; the weights are normalised to sum 1. The `members` of all levels must add up to the ensemble size of your prior (here 100).
 
-Leaving out `[method.strategy]` gives `hybrid`:
+Leaving out `[method.strategy]` gives `hybrid` with its defaults; naming it, as here, lets you set its options:
 
 ```toml
 [method]
@@ -421,6 +421,7 @@ uv run apex validate config.toml
 ## Pitfalls
 
 - **Unknown options are rejected.** `hybrid` and `subspace` accept only `energy`; `subspace2` accepts no options.
+- **The ERT strategies need the `ert` extra.** Install it with `uv sync --locked --inexact --extra ert` (`--inexact` keeps the extras you already have); without it, `apex validate` refuses `ert_adaptive`, `ert_esmda` and `ert_localized` and says so.
 - **`ert_localized` needs `taper_file`.** It has no default, so the section is invalid without it, and the file's shape must match your state and data.
 - **Different defaults.** `energy` is `0.95` in `gmac`, `local_rlmmac` and `rlmmac`, and `0.98` elsewhere. The ERT strategies use `truncation` with `0.99`.
 - **Small ensembles and `threshold`.** The default `3 / sqrt(N)` is refused below ten members for `adaptive_rows` and `ert_adaptive`.

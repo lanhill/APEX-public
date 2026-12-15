@@ -698,7 +698,7 @@ class PGLSTMModel:
         if not self.report_dates:
             raise ValueError("pg_lstm: the parameter mask needs report_dates")
         position = {date: t for t, date in enumerate(self.report_dates)}
-        mask = np.zeros((self.n_params, len(keys)), dtype=bool)
+        mask = np.zeros((self.network_params, len(keys)), dtype=bool)
         if self.architecture in LATENT_ARCHITECTURES:
             self._latent_mask(mask, keys, position)
             return mask
@@ -778,8 +778,22 @@ class PGLSTMModel:
 
     @property
     def n_params(self) -> int:
-        """Parameters of every network (each shared one once), or the latents (revision 13)."""
+        """The state variable's size: :attr:`network_params` here; a subclass may differ."""
+        return self.network_params
+
+    @property
+    def network_params(self) -> int:
+        """The networks' (or latents') own parameters: :meth:`well_residuals`' ``theta``.
+
+        Every network's (each shared one once), or the latents (revision 13). A subclass
+        may map a state of another size (:attr:`n_params`) to these.
+        """
         return self._n_params
+
+    @property
+    def network_slices(self) -> list[slice]:
+        """Each well's parameters in ``theta``, in :attr:`wells`' order (shared ones repeated)."""
+        return list(self._slices)
 
     def fit(self, observations: ObservationSet) -> None:
         """Set each output's scale ``u = 0.9999 max_t d_obs`` (PET-fork's upper bound).
@@ -984,6 +998,18 @@ class PGLSTMModel:
         and 0 where the well's own ``B`` is empty; slots 7-8 the time features; slot 9 the
         open flag, 1 where the well is open and ``B`` is not empty.
         """
+        return self.aggregate_inputs(
+            well_features(files, self.wells, self.report_steps, self.phases)
+        )
+
+    def aggregate_inputs(self, physics: Sequence[NDArray[np.float64]]) -> list[NDArray[np.float64]]:
+        """Return :meth:`_aggregate_inputs` from each well's per-block physics inputs.
+
+        ``physics`` is :func:`~apex.simulation.model_error.well_features`' (one
+        ``(n_steps, F B)`` array per well, in :attr:`wells`' order): what a run of the prior
+        with ``inputs = "physics"`` and ``save_inputs`` stores, so a prior ensemble's inputs
+        can be rebuilt without simulating it.
+        """
         steps = len(self.report_steps)
         assert self._time is not None
         names = feature_names(self.phases)
@@ -992,7 +1018,6 @@ class PGLSTMModel:
         if self.inputs == "aggregate_noise":
             # Only the layout's B (perforated, not padding) is needed: padding is of the
             # member's states (an inactive cell), so the states are read as for the others.
-            physics = well_features(files, self.wells, self.report_steps, self.phases)
             for well, x in zip(self.wells, physics, strict=True):
                 try:
                     _, live[well.name] = aggregate_features(x, well.perforated, names)
@@ -1000,7 +1025,6 @@ class PGLSTMModel:
                     raise SimulationError(f"pg_lstm: {well.name}: {error}") from None
                 standardized[well.name] = self._aggregate_noise(well)
         else:
-            physics = well_features(files, self.wells, self.report_steps, self.phases)
             for well, x in zip(self.wells, physics, strict=True):
                 try:
                     raw, live[well.name] = aggregate_features(x, well.perforated, names)
@@ -1035,6 +1059,14 @@ class PGLSTMModel:
         rng = np.random.default_rng([self.inputs_seed, _key(well.name)])
         once, every = rng.standard_normal(N_AGGREGATES), rng.standard_normal((steps, N_AGGREGATES))
         return np.where(static, once, every)
+
+    def bound_scale(self, well: WellSchedule, output: str) -> float:
+        """Return the control-aware shift's scale ``c`` of a well's output (revision 12).
+
+        The shift is ``c z``, ``z`` the network's ``2 s - 1``; an injector's WBHP has its own
+        (``bound_scale_wbhp_injector``, revision 13).
+        """
+        return self._bound_scale(well, output)
 
     def _bound_scale(self, well: WellSchedule, output: str) -> float:
         """Return the bound ``c`` of a well's output (an injector's WBHP its own, revision 13)."""
@@ -1115,9 +1147,9 @@ class PGLSTMModel:
         if self.scales is None:
             raise ValueError("pg_lstm: fit() must see the observations first")
         theta = np.asarray(theta, dtype=np.float64)
-        if theta.shape != (self.n_params,):
+        if theta.shape != (self.network_params,):
             raise ValueError(
-                f"pg_lstm: {self.state_variable} must have {self.n_params} values, "
+                f"pg_lstm: {self.state_variable} must have {self.network_params} values, "
                 f"got {theta.shape}"
             )
         result = {}

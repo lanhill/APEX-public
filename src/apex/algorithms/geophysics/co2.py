@@ -46,7 +46,7 @@ def _coolprop() -> Any:  # noqa: ANN401 (CoolProp has no type stubs)
     except ImportError as error:
         raise ImportError(
             "gas_model = 'span_wagner' needs CoolProp: install APEX's co2 extra "
-            "(uv sync --inexact --extra co2)"
+            "(uv sync --locked --inexact --extra co2)"
         ) from error
     return CP
 

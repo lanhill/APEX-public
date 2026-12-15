@@ -1163,7 +1163,7 @@ def _read_grid(path: Path) -> tuple[NDArray[np.bool_], NDArray[np.float64]]:
     except ImportError as error:
         raise ConfigError(
             "reading the grid file needs the reservoir extra (resdata): "
-            "uv sync --inexact --extra reservoir"
+            "uv sync --locked --inexact --extra reservoir"
         ) from error
     try:
         grid = Grid(str(path))

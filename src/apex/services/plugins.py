@@ -502,8 +502,8 @@ def unavailable_errors(registry: str, name: str) -> list[str]:
     module, extra = missing
     return [
         f"{registry} {name!r} needs {module} (the {extra} extra), which is not installed "
-        f"here: install it with `uv sync --inexact --extra {extra}` (or `pip install "
-        f"'apex[{extra}]'`), or choose another plugin"
+        f"here: install it with `uv sync --locked --inexact --extra {extra}` (`--inexact` "
+        f"keeps what is already installed), or choose another plugin"
     ]
 
 

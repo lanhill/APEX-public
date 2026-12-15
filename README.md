@@ -95,7 +95,7 @@ uv run pytest -q -n 4     # the test suite, on 4 cores
 <details>
 <summary><b>5. Add what your work needs (optional)</b></summary>
 
-Three optional features are not in the default environment. Name the ones you need, all in one command; each `uv sync` installs exactly what it is given, so repeat earlier ones when adding another:
+Three optional features are not in the default environment. Name the ones you need, all in one command; each `uv sync` installs exactly what it is given, so repeat earlier ones when adding another (or add `--inexact`, which keeps what is already installed):
 
 ```bash
 uv sync --locked --extra co2 --extra ert

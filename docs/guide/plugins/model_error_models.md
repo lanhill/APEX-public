@@ -10,6 +10,8 @@ items:
   - config:history_match:method
   - config:history_match:prior
   - config:history_match:validation
+  - config:optimization_study:study
+  - config:study:study
   - plugin:gmac_transforms:state
   - plugin:localizations:adaptive
   - plugin:localizations:adaptive_prior
@@ -43,7 +45,7 @@ A residual is the correction that a model adds to the simulated data. By the end
 - The ISO date of each report step.
 - A run configuration file (TOML) with the rest of the run setup described in [MEC](../../mec.md). This page covers the `[model_error]` section and the localization settings that go with it.
 
-In this page, *the prior* means the initial ensemble that `[prior]` generates (for example with the `gaussian` generator, independent normals with options `mean` and `std`).
+In this page, *the prior* means the initial ensemble that `[prior]` generates. The `gaussian` generator (a plugin of the `priors` registry) draws independent normals `N(mean, std^2)` for every entry, with the options `mean` and `std`.
 
 To see every option of every plugin, run this from the APEX folder:
 
@@ -69,7 +71,7 @@ uv run apex plugins --json
    - `producer_data`: default `["WOPR", "WBHP", "WWCT"]`.
    - `injector_data`: default `["WBHP"]`.
 6. **Tune the network and its state (optional).**
-   - `hidden_size`: the LSTM hidden size, an integer. Default `20`.
+   - `hidden_size`: the LSTM hidden size, an integer. Default `20`, or `6` with `architecture = "shared"`.
    - `cell`: `"lstm"` (default, the PG-LSTM) or `"gru"`, a GRU of the same hidden size and the same output layers, meant as a baseline.
    - `state_variable`: the name of the state variable that holds the parameters of every well's network, producers first and then injectors, each in torch's layout. Default `"nn_params"`. The name must match the state variable declared in your run configuration, and its declared size must equal the total number of parameters of all the wells' networks. That number changes with `hidden_size`, `cell`, the data types of each well and the report steps, so when you change one of them, change the declared size too. [MEC](../../mec.md) shows how to declare the variable.
 7. **Decide how shut wells are treated (optional).** `shut_wells`, default `"zero"`:
@@ -77,10 +79,10 @@ uv run apex plugins --json
    - `"ignore"`: residuals at every report time, whether or not the well is shut.
 8. **Set the phases (optional).** `phases` is a list of one or more of `oil`, `water` and `gas`. They set the dynamic features: each phase's density and saturation (without oil, its density and saturation are 0). Default `["oil", "water"]`.
 9. **Give an initial schedule (optional).** A *deck* is the simulator's input case. `initial_schedule_file` is a path to schedule text read before `schedule_file`: the deck's own SCHEDULE keywords that come before the included history, for example a first COMPDAT. Keep the per-report-step blocks in `schedule_file`. Default: unset.
-10. **Choose the inputs (optional).** By default the networks see the *physics inputs*: the Peaceman features at the blocks a well perforates. Each input feature occupies a *slot*. The geometry and rock slots (from `DX` to `PORO`) have one value per well; the dynamic slots (such as each phase's density and saturation) have one value per report time. `inputs` accepts:
+10. **Choose the inputs (optional).** By default the networks see the *physics inputs*: Peaceman well-index features at the blocks a well perforates. Each input feature occupies a *slot*. The static slots (block geometry and rock properties) have one value per well. The dynamic slots (such as each phase's density and saturation) have one value per report time. `inputs` accepts:
     - `"physics"` (default): the physics inputs, raw. This needs no statistics file.
     - `"standardized"`: the same features standardized per slot, `(x - mean) / std`, with the slot's mean and std from `inputs_statistics_file`. The value is 0 where the well's layout leaves a block unperforated (or it is inactive), and in a slot whose value is practically the same in every member of the prior (its std is negligible next to its mean). The network then sees values of order 1 rather than raw units. Not with `gas` in `phases`.
-    - `"noise"`: seeded Gaussian values of the physics inputs' size, identical for every member, so the residual depends on the parameters alone. A per-well slot gets one value per well and slot, a per-report-time slot one per report time. Each slot's mean and std come from `inputs_statistics_file`.
+    - `"noise"`: seeded Gaussian values of the physics inputs' size, identical for every member, so the residual depends on the parameters alone. A static slot gets one value per well and slot, a dynamic slot one per report time. Each slot's mean and std come from `inputs_statistics_file`.
     - `"shuffled"`: the physics inputs with the report times in a fixed seeded permutation per well.
     - `"time"`: a ramp in every slot, with that slot's physics mean and std over the report times.
     - `"own"`: the well's own simulated outputs (its `producer_data` or `injector_data` from the simulator's summary output). It works only with a deck simulator such as `opm_flow` or `eclipse`, which reads a `schedule_file`. The outputs are standardized by the prior's statistics.
@@ -93,8 +95,12 @@ uv run apex plugins --json
     3. Set `inputs_statistics_file` to the `.npz` file, switch `inputs` to the value you want, and start that run.
 11. **Give the report dates.** `report_dates` is a list of ISO date strings, one per report step, in order. Default `[]`. You must give it when you use `causal_mask` or `save_inputs`, or when you leave out `schedule_file`. Each run's own report dates are checked against it, so it must match them.
 12. **Declare the causal structure (optional).** `causal_mask`, boolean, default `false`. Turn it on when the run uses the `adaptive_prior` localization and you want the localization to respect how the networks are built. It tells the localization that a well's LSTM acts on its own outputs at every report time, and that the output layer for report time `t` (each output's row and bias) acts on that output at `t` only. Parameters that cannot influence a datum then do not take part in its update. It needs `adaptive_prior`; see the example below.
-13. **Save the inputs (optional).** `save_inputs`, boolean, default `false`. When `true`, the plugin also answers the inputs, named `MEC:X<j>:<well>` at each report date (`<j>` is the feature index among the well's inputs), and saves them with the residuals. This is how step 10's prior run produces what the statistics are computed from.
-14. **Bound the corrections (optional).** `correction`, default `"additive"`: the corrected value `y` is the simulated value `g` plus a bounded correction from the network (`y = g + u (2 s - 1)`). `"control_aware"` instead bounds the corrections by each producer's active control, read from the simulated BHP against its floor, and the stored residual is `y - g`. It needs `schedule_file`, a deck simulator (`opm_flow` or `eclipse`) whose summary holds every producer's `WOPR`, `WWCT` and `WBHP`, producers' data among those, and injectors' data `WBHP` only. A member cannot switch control: where the simulated and true active controls differ, that model error is not corrected. The bound of each shift is set by `bound_scale_wopr` and `bound_scale_wwct`, both numbers with default `0.6931471805599453` (`ln 2`: odds at most doubled or halved). You can leave all three at their defaults for a first run.
+13. **Save the inputs (optional).** `save_inputs`, boolean, default `false`. When `true`, the plugin also answers the inputs, named `MEC:X<j>:<well>` at each report date (`<j>` is the index of the feature among the well's inputs), and saves them with the residuals. This is how step 10's prior run produces what the statistics are computed from.
+14. **Bound the corrections (optional).** `correction` has two values.
+    - `"additive"` (default): the corrected value is `y = g + u (2 s - 1)`. Here `g` is the simulated value, `s` is the network's output, a number between 0 and 1, and `u` is the size of the bound. Since `2 s - 1` lies between -1 and 1, the correction can never move `y` further than `u` from `g`.
+    - `"control_aware"`: the corrections are bounded by each producer's active control, read from the simulated BHP against its floor, and the stored residual is `y - g`. A history producer's liquid-rate target and BHP floor come from the schedule. It needs `schedule_file`, a deck simulator (`opm_flow` or `eclipse`) whose summary holds every producer's `WOPR`, `WWCT` and `WBHP`, producers' data among those, and injectors' data `WBHP` only. A member cannot switch control: where the simulated and true active controls differ, that model error is not corrected. The bound of each shift is set by `bound_scale_wopr` and `bound_scale_wwct`, both numbers with default `0.6931471805599453` (`ln 2`: odds at most doubled or halved), and by `bound_scale_wbhp`, default `0.05`.
+
+    You can leave all of these at their defaults for a first run.
 
 No other options are accepted: unknown keys are rejected.
 
@@ -133,7 +139,9 @@ Leave the other options (`threshold_scale`, `taper`, `threshold`, `cutoff`, `tap
 
 `kernel_rbf` fits Gaussian-RBF kernel residual models: one per well, or one per data type. Select it with `name = "kernel_rbf"` in `[model_error]` and set its options in `[model_error.options]`.
 
-A few terms: a *centre* is a point in input space where a kernel bump sits (each model has `n_centres` of them); `c` is the vector of kernel coefficients, which the run estimates as part of the state; the *scales* are the widths of the bumps; an *anchor* is a data-based starting point for `c`. For a first run you only need the well options of step 2; leave everything else at its default.
+A few terms: a *centre* is a point in input space where a kernel bump sits (each model has `n_centres` of them); `c` is the vector of kernel coefficients, which the run estimates as part of the state; the *scales* are the widths of the bumps; an *anchor* is a starting estimate of `c` fitted from the data (step 6). For a first run you only need the well options of step 2; leave everything else at its default.
+
+The *well modes* are `inputs = "well_blocks"` and `inputs = "well_block_means"`; the other mode is `"state"`.
 
 **What carries over from `pg_lstm`.** These options work as for `pg_lstm`, with the same meaning and defaults: `schedule_file`, `report_steps`, `producers`, `injectors`, `producer_data`, `injector_data`, `phases`, `initial_schedule_file`, `report_dates` and `shut_wells` (also `"zero"` or `"ignore"`). `state_variable` also exists, but names the state variable that holds the kernel parameters, with default `"kernel_params"`; its declared size must fit your models, as in step 6 above. The LSTM-specific options do not exist here: `hidden_size`, `cell`, `causal_mask`, `save_inputs`, `correction`, `inputs_seed` and `inputs_statistics_file`. `inputs` is a different option with its own values (step 1).
 
@@ -144,23 +152,23 @@ A few terms: a *centre* is a point in input space where a kernel bump sits (each
 2. **Describe the wells (well modes).** Set the options listed above as carrying over. `report_dates` is required in the well modes: data are placed at their report time by these dates, and each run's own dates are checked against them.
 3. **Set the centres.** `n_centres` is the number of centres per model (default `200`). `centres` places them: `"lhs"` (default) or `"linspace"` (evenly spaced, one base input), over the pooled standardized range widened by 10 %. Or give `centres_file`, an `.npz` of each model's raw base coordinates, keyed by the well's name or the data type, instead of a placement.
 4. **Choose extra inputs (optional).**
-   - `time_input` (default `true`): append the normalized report index `(tau + 1) / n_steps` (well modes).
-   - `lags` (integer, default `0`): append the features of that many previous report times.
-   - `observed` and `simulated` (both default `false`): append the observed datum and the simulated value as inputs. Their centre coordinates are the mean over the `neighbours` nearest ensemble-mean data. `observed` is refused when the run holds data out (`[validation]`), because the held-out data would be inputs of their own forecasts.
+   - `time_input` (default `true`): in the well modes, append the normalized report index `(tau + 1) / n_steps`. Here `tau` is the 0-based index of the datum's report step and `n_steps` is the number of report steps, so the index runs up to 1 at the last step.
+   - `lags` (integer, default `0`): append the features of that many previous report times (0 before the first).
+   - `observed` and `simulated` (both default `false`): append the observed datum and the simulated value as inputs. For each output, the centre coordinates of these inputs are the average of that input over the `neighbours` ensemble-mean data points nearest to it. `observed` is refused when the run holds data out (`[validation]`), because the held-out data would be inputs of their own forecasts.
 5. **Tune the kernel (optional).**
    - `neighbours`: `K` of the nearest-neighbour rule for the data coordinates. Default `10`.
-   - `centre_rule`: `"knn"` (default) or `"above_and_smallest"` (one base input only).
+   - `centre_rule`: `"knn"` (default) or `"above_and_smallest"` (one base input only: the `neighbours` nearest above and the `neighbours` smallest below).
    - `scales`: `"per_axis"` (default) or `"per_centre"` (one scale per centre).
    - `fix_beta` (default `false`): keep the scales at one shared draw, out of the state, so only `c` is estimated.
    - `standardize` (default `true`): standardize each input by the ensemble-mean inputs' mean and standard deviation.
-   - `output_scale`: `"observed"` (default, the scale follows the largest observed value per well and type) or `"none"` (scale 1).
+   - `output_scale`: `"observed"` (default, the scale `u` is 0.9999 times the largest observed value per well and type) or `"none"` (`u = 1`).
 6. **Choose how the initial fit is made (optional).** The defaults are a sound starting point; change these only when you replicate a specific study.
    - `initial`: `"anchor"` (default) fits the initial `c` by the anchors; `"prior"` keeps the configured prior's draw of `c`.
-   - `anchor`: `"member"` (default: an anchor from member `j`'s own data, with `alpha = anchor_b`) or `"random"` (an anchor from any member).
+   - `anchor`: how an anchor is built. `"member"` (default) builds the anchor of ensemble member `j` from that member's own data, with regularization strength `alpha = anchor_b`. `"random"` builds it from any member's data, with `alpha = max(exp(xi) K^T K, 1e-3)`, where `K` holds the kernel values and `xi` is a random draw.
    - `anchor_b`: a positive number, default `0.01`; it is `alpha` for the `"member"` anchor.
-   - `init_layout`: how the anchor's kernel pairs the scales with the centres. `"interleaved"` (default) pairs them as an original implementation did; `"consistent"` uses the pairing the forecast uses.
+   - `init_layout`: how the anchor's kernel pairs the scales with the centres. `"interleaved"` (default) pairs them in an interleaved order; `"consistent"` uses the same pairing as the forecast does.
 7. **Set the locality fallback (optional).** Locality measures how strongly a well's kernel responds to one centre rather than to all of them: at the initialization, take the kernel values `K` of the well's model at its centres `i`, and compute the median of `max_i K / mean_i K`. If it is below `locality_threshold` (default `2.0`) and `fallback` is `true` (default), every well falls back to `"well_block_means"`. If you want to keep `"well_blocks"` regardless, set `fallback = false` or lower `locality_threshold`.
-8. **Other options.** `block_weights` is `"kh"` (default) or `"equal"`. `mask` is a boolean, default `true`; leave it at the default.
+8. **Other options.** `block_weights` is `"kh"` (default, `sqrt(PERMX PERMY) DZ` per block) or `"equal"`. `mask` is a boolean, default `true`; leave it at the default.
 
 `uv run apex plugins` lists the complete option set of `kernel_rbf`, including options not described here.
 
@@ -230,7 +238,7 @@ Put the section in your complete run configuration (here called `config.toml`) a
 uv run apex run config.toml --max-steps 2
 ```
 
-To check the run, print its data mismatch history with `apex report`, giving the run directory (the directory holding the files of the run that `apex run` started):
+To check the run, print its data mismatch history and performance metrics with `apex report`, giving the directory of your run as `RUN_DIR`:
 
 ```bash
 uv run apex report RUN_DIR
@@ -240,7 +248,7 @@ The other run commands also take the run directory:
 
 - `apex stop` followed by the run directory asks a running run to stop at its next checkpoint.
 - `apex resume` followed by the run directory continues a stopped or interrupted run from its last checkpoint. It also accepts `--max-steps` and `--no-progress`.
-- `apex report` also takes `--plots`, which writes the figures (to `RUN_DIR/report` unless you give `--output`), and `--font-size`, which sets their font size in points (default 12).
+- `apex report` also takes `--plots`, which writes the figures (to `RUN_DIR/report` unless you give `--output`), `--no-plots` to turn them off, and `--font-size`, which sets their font size in points (default 12).
 - `apex summary` followed by one or more run directories, or folders holding runs (it searches them), lists every metric at every step. `--output` writes the Markdown to a file (with the CSV next to it), and `--title` sets the report title.
 
 ## Pitfalls
@@ -262,6 +270,11 @@ The other run commands also take the run directory:
 ## What to read next
 
 - [MEC](../../mec.md), for the method and the rest of the configuration it needs, including the state variable and the per-step prior.
-- The other plugin pages in the guide's plugins section. For example, `sch` is a small test objective in the `objectives` registry; `lhs`, `prior` and `run` are `surrogate_designs` plugins (`lhs` is a Latin hypercube, `prior` draws from the case's prior generators, `run` reuses the forecasts a history-matching run already holds); `state` is a `gmac_transforms` plugin with one option, `variables`; `gaussian` is a `priors` plugin with the options `mean` and `std`. None of `sch`, `lhs`, `prior` and `run` takes options.
-- The run configuration sections that interact with the settings here: `[method]` (`history_match:method`), `[prior]` (`history_match:prior`) and `[validation]` (`history_match:validation`).
+- The run configuration sections that interact with the settings here: `[method]` (`history_match:method`), `[prior]` (`history_match:prior`) and `[validation]` (`history_match:validation`). Studies that compare runs use `[study]` (`study:study`, and `optimization_study:study` for optimization).
+- The other plugin pages in the guide's plugins section. Some plugins named around this page:
+  - `state` is a `gmac_transforms` plugin with one option, `variables`.
+  - `adaptive` (and its alias `adaptive_prior`) is a `localizations` plugin.
+  - `sch` is a small test objective in the `objectives` registry.
+  - `lhs`, `prior` and `run` are `surrogate_designs` plugins: `lhs` is a Latin hypercube, `prior` draws from the case's prior generators, `run` reuses the forecasts a history-matching run already holds. None of the three takes options.
+  - `opm_flow` and `eclipse` are the `simulators` plugins that the deck-based options above refer to.
 - `uv run apex plugins`, for the full list of options and defaults of every plugin.

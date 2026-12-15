@@ -86,7 +86,7 @@ class AnthropicProvider:
             import anthropic
         except ImportError as error:
             raise ConfigError(
-                "the anthropic provider needs the llm extra: uv sync --inexact --extra llm"
+                "the anthropic provider needs the llm extra: uv sync --locked --inexact --extra llm"
             ) from error
         self.model = model
         self.api_key_env = api_key_env

@@ -10,8 +10,10 @@ items:
   - cli:apex stop
   - cli:apex summary
   - config:history_match:method
+  - config:history_match:output
   - config:prediction:prediction
   - plugin:damping_schemes:rlmmac
+  - plugin:gmac_transforms:state
   - plugin:localizations:adaptive
   - plugin:localizations:adaptive_per_update
   - plugin:localizations:adaptive_prior
@@ -58,6 +60,10 @@ By the end of this page you will be able to:
 
 APEX supplies `block_sizes` to all six plugins. It also supplies `variable_names` to `adaptive`, `adaptive_prior`, `adaptive_per_update` and `distance_entries` (not to `adaptive_projected` or `distance`). Do not set these in your configuration. All six plugins reject options they do not know, so a misspelled option name is an error and is not silently ignored.
 
+### What a block is
+
+A *block* is one state variable: the values of one parameter over the grid. `block_sizes` is the list of the sizes of your state variables, which APEX takes from the state layout of your configuration. For `distance`, each state variable is one grid property, so each block must have `nx * ny * nz` values. If your state variables are not full grid properties, `distance` is not the right plugin for them.
+
 ### Where state variable names come from
 
 Options such as `unlocalized` and `frozen` (adaptive plugins) and `parameter` (`distance_entries` entries) take state variable names. These are the variables declared in the `[state]` section of your own run configuration, that is, the parameters your history match updates. Spell them exactly as that section does; a name that matches nothing localizes nothing.
@@ -66,22 +72,31 @@ Options such as `unlocalized` and `frozen` (adaptive plugins) and `parameter` (`
 
 The four adaptive plugins have no positions to set: you choose a taper and a threshold. The two distance plugins use kernels around cells that you place and size yourself.
 
+**Where to start:** use `adaptive`. It builds the taper once from the prior, which is the cheapest choice. Switch to `adaptive_per_update` when you want the taper recomputed at every update. Choose `adaptive_projected` only to reproduce PET's own `autoadaloc` settings. Choose a distance plugin when you know where the wells are and want to set the reach yourself.
+
 | Plugin | What it is (PET name) | Use it when |
 |---|---|---|
-| `adaptive` | adaptive localization with the taper built once from the prior (`ini_only`) | you want the taper computed once, at the start. Try this first |
+| `adaptive` | adaptive localization with the taper built once from the prior (`ini_only`) | the default starting point |
 | `adaptive_prior` | an alias of `adaptive`: identical behaviour and options | you meet this name in older material; otherwise write `adaptive` |
-| `adaptive_per_update` | automatic and adaptive localization, recomputed at every update (`autoadaloc`) | you want the taper recomputed at every update; try it second |
-| `adaptive_projected` | upstream PET's adaptive localization (`autoadaloc`) in the projected-data space | you need to reproduce PET's own `autoadaloc` settings (`threshold = "adaptive"` and `cutoff` as a multiplier of `sigma`) |
+| `adaptive_per_update` | automatic and adaptive localization, recomputed at every update (`autoadaloc`) | you want the taper recomputed at every update |
+| `adaptive_projected` | upstream PET's adaptive localization (`autoadaloc`) in the projected-data space, as PET does it | you need to reproduce PET's own `autoadaloc` settings (`threshold = "adaptive"` and `cutoff` as a multiplier of `sigma`); otherwise you can ignore it |
 | `distance` | distance-based localization around well locations (`dist_loc`) | one radius and taper for a set of named wells |
 | `distance_entries` | upstream PET's distance localization (`distance_loc`), one entry per data and variable | you want per-entry control of centre, reach, shape and target |
 
-Between the two `autoadaloc` plugins: `adaptive_per_update` has a `threshold_scale`; `adaptive_projected` has none. Start with `adaptive_per_update` unless you must match PET.
+Between the two `autoadaloc` plugins: `adaptive_per_update` has a `threshold_scale`; `adaptive_projected` has none.
 
-A run has one localization, chosen in `[method.localization]`: `name` is the plugin, and its options go in `[method.localization.options]`. It is passed to the update strategy, so `[method.strategy]` must name a strategy that receives a localization: `approx`, `rlmmac`, `local_analysis` and `local_rlmmac` do. `adaptive_rows` is not passed one, so do not combine it with `[method.localization]`. The snippets below use `approx` with `lm_enrml`; the iterative methods `gn_enrml` and `gies` take a strategy in the same way (`gies` runs local analysis with `local_rlmmac`).
+A run has one localization, chosen in `[method.localization]`: `name` is the plugin, and its options go in `[method.localization.options]`. It is passed to the update strategy, so `[method.strategy]` must name a strategy that receives a localization: `approx`, `rlmmac`, `local_analysis` and `local_rlmmac` do. `adaptive_rows` is not passed one, so do not combine it with `[method.localization]`.
+
+Which strategy goes with which method:
+
+- `approx` works with `es`, `esmda`, `lm_enrml`, `gn_enrml` and `gies`'s peers listed in the strategy page; the snippets below use `approx` with `lm_enrml`. Do not set its `sensitivities` option together with a localization.
+- `gies` runs local analysis with `local_rlmmac`.
+- `rlmmac` and `local_rlmmac` need the forecast at the mean state, so use them with `gies` or `lm_enrml`, not with `es`, `esmda` or `gn_enrml`.
+- `multilevel_esmda` runs only its hybrid update: leave out `[method.strategy]` there.
 
 Without `[method.localization]` the update is not localized, except by the local-analysis strategies (`local_analysis`, `local_rlmmac`, `adaptive_rows`), which select data by prior correlation. These strategies belong to the `update_strategies` registry.
 
-Note that `rlmmac` is also the name of a damping scheme (`damping_schemes`), a different plugin from the `rlmmac` update strategy. A localization is passed to the strategy, not to the damping scheme. The registry `surrogate_designs` has plugins named `prior` and `run`; they are not localizations.
+Note that `rlmmac` is also the name of a damping scheme (`damping_schemes`), a different plugin from the `rlmmac` update strategy. A localization is passed to the strategy, not to the damping scheme. Likewise `state` (registry `gmac_transforms`) and `prior` and `run` (registry `surrogate_designs`) are not localizations.
 
 ## Steps for the adaptive plugins
 
@@ -119,7 +134,7 @@ A correlation is kept only if it is above a threshold. `threshold` chooses how t
 - `"universal"` (default): a threshold per state variable and datum, estimated from correlations with a shuffled ensemble. It grows with the size of the variable.
 - `"fixed"`: the threshold is `cutoff` everywhere, whatever the size of the variable. If `cutoff` is unset, it is `3/sqrt(N)` for `N` members (0.3 at 100), three standard deviations of a sample correlation where there is none. A fixed threshold takes no `threshold_scale`.
 
-For `adaptive_per_update` the universal threshold is `threshold_scale * sqrt(2 ln n_block) * sigma`. Here `n_block` is the number of cells of the state variable, and `sigma` is the spread of the correlations in the shuffled ensemble, where no real correlation exists (roughly `1/sqrt(N)`, so about 0.1 for 100 members). Worked arithmetic with the default `threshold_scale = 1`, 18,000 cells and 100 members: `sqrt(2 ln 18000)` is about 4.4, times a `sigma` near 0.1, gives about 0.45. Only correlations above 0.45 survive, so with many cells and few members the universal threshold can keep almost nothing.
+For `adaptive_per_update` the universal threshold is `threshold_scale * sqrt(2 ln n_block) * sigma`, where `n_block` is the size of the block and `sigma` comes from the shuffled correlations. It grows with the block, so with many cells and few members it can keep almost nothing: with 18,000 cells and 100 members it is 0.45, and only correlations above that survive. A fixed threshold does not have this problem.
 
 Use `"universal"` when you want the threshold to follow the size of each variable. Use `"fixed"` when you want one predictable cutoff, or when the universal one keeps almost nothing.
 
@@ -146,7 +161,7 @@ Rule: leave both at their defaults. If a run runs out of memory, try `taper_stor
 
 ### Steps
 
-1. Add `[method.localization]` with the plugin's name, for example `name = "adaptive_per_update"`.
+1. Add `[method.localization]` with the plugin's name, for example `name = "adaptive"`.
 2. Add `[method.localization.options]` and set only the options where you want to depart from the defaults.
 
 ```toml
@@ -214,7 +229,7 @@ Here `threshold` and `cutoff` are written at their defaults only to show the lay
 
 ## Steps for `distance`
 
-Each state variable is one grid property in Eclipse order (`i` fastest), so every block size must equal `nx * ny * nz`.
+Each state variable is one grid property in Eclipse order (`i` fastest), so every block (see above) must have `nx * ny * nz` values.
 
 | Option | Type | Default | Notes |
 |---|---|---|---|
@@ -222,7 +237,7 @@ Each state variable is one grid property in Eclipse order (`i` fastest), so ever
 | `positions` | table of lists of positions | required | each key is a well name; its value is the list of its completion cells, each `[i, j, k]` |
 | `radius` | number | required | localization length `c` in cells; the taper vanishes beyond `2c` for Gaspari-Cohn, beyond `c` for Furrer-Bengtsson |
 | `taper` | string | `"gaspari_cohn"` | `"gaspari_cohn"` or `"furrer_bengtsson"` |
-| `anisotropy` | pair of numbers | `[1.0, 0.0]` | `[ratio, angle in degrees]`; `[1, 0]` is isotropic. Leave it at the default at first |
+| `anisotropy` | pair of numbers | `[1.0, 0.0]` | `[ratio, angle in degrees]`; `[1, 0]` is isotropic. Leave it at the default at first; the [Anisotropy](#anisotropy) subsection below explains the same `[ratio, angle]` pair |
 | `unlisted` | string | `"error"` | `"error"` or `"zero"` |
 
 `distance` has no `z_range`; for control of the layers a kernel covers, use `distance_entries`.
@@ -277,7 +292,7 @@ The `radius` is the kernel's length in cells, not in metres. Treat the radii in 
 | `entries` | list of entries | required | in order: a later entry replaces an earlier one for the (data, time, variable) it names, as in PET |
 | `actnum_file` | path | none | optional `.npy` or `.npz` file of active cells: one boolean per grid cell, in Eclipse order. When given, the tapers are taken over the active cells only (PET `actnum`) |
 
-`taper_file` is resolved relative to the configuration's folder. For `actnum_file`, prefer an absolute path.
+`taper_file` is resolved relative to the configuration's folder.
 
 ### Entry options
 
@@ -378,15 +393,31 @@ anisotropy = [2, 0]
 
 To cover all layers, write `z_range = "all"` or leave `z_range` out.
 
-To try it, put these `[method]` sections into your complete run configuration (here called `config.toml`) and run two analysis steps first:
+To try it, put these `[method]` sections into your complete run configuration (here called `config.toml`). An *analysis step* is one update of the ensemble with the observations. Run two of them first:
 
 ```bash
 uv run apex run config.toml --max-steps 2
 ```
 
-The run writes its results to the run directory set by your configuration (see the [configuration reference](../../reference/configuration/history_match.md)); that directory is what the commands below take as `run_dir`. If the two steps look right, `apex resume` with that directory continues from the last checkpoint, and `--max-steps` applies to it too. `apex stop` with the directory of a running run asks it to stop at its next checkpoint.
+The run writes its results to the run directory set by your configuration (see the [configuration reference](../../reference/configuration/history_match.md)); that directory is what the commands below take as `run_dir`. Print the data mismatch history of the run:
 
-To check that the localization took effect, add a diagnostics switch to the localization section, for example `diagnostics = { taper = true }` under `[method.localization]`. It saves the taper even if `[output]` does not list it, and it overrides `[output]` diagnostics for this plugin (`max_mb` and `every` can be set there too). The run logs the resulting diagnostics plan and warns if a plugin switch contradicts `[output]`. Then run `apex summary` on the run directory of the localized run and on an unlocalized one, and compare the data mismatch at each step.
+```bash
+uv run apex report path/to/run_dir
+```
+
+The run is behaving if the data mismatch goes down from one step to the next. If it does, continue from the last checkpoint with:
+
+```bash
+uv run apex resume path/to/run_dir
+```
+
+`--max-steps` works with `apex resume` too. To ask a running run to stop at its next checkpoint, use `uv run apex stop path/to/run_dir`; `apex resume` continues it later.
+
+To check that the localization took effect, add a diagnostics switch to the localization section, for example `diagnostics = { taper = true }` under `[method.localization]`. It saves the taper even if `[output]` does not list it, and it overrides `[output]` diagnostics for this plugin (`max_mb` and `every` can be set there too). The run logs the resulting diagnostics plan and warns if a plugin switch contradicts `[output]`. Then run `apex summary` on the run directory of the localized run and on an unlocalized one, and compare the data mismatch at each step:
+
+```bash
+uv run apex summary path/to/localized_run path/to/unlocalized_run
+```
 
 ### Two entries that do not overlap
 
@@ -442,31 +473,16 @@ A later entry replaces an earlier one for the (data, time, variable) it names. B
 - **Do not set supplied values.** `block_sizes` and `variable_names` come from APEX.
 - **Names must match.** Values for `data`, `parameter`, `unlocalized`, `frozen` and the keys of `positions` that match nothing in your setup will not localize what you intend. With `distance`, a missing well stops the run unless `unlisted = "zero"`.
 - **Do not combine `adaptive_rows` with a localization.** It is not passed one.
-- **`local_rlmmac` and `gn_enrml` do not go together.** Use `local_rlmmac` with `gies` or `lm_enrml`.
-- **Do not confuse the plugin families.** `rlmmac` exists both as an update strategy and as a damping scheme.
+- **Do not combine `approx` with `sensitivities` and a localization.**
+- **`rlmmac` and `local_rlmmac` do not go with `es`, `esmda` or `gn_enrml`.** Use them with `gies` or `lm_enrml`, or use `approx`.
+- **Do not confuse the plugin families.** `rlmmac` exists both as an update strategy and as a damping scheme; `state`, `prior` and `run` belong to other registries.
 - **Resume in the same taper mode.** For `adaptive` and `adaptive_prior`, resuming in the same `taper_storage` mode is exact.
 
 ## What to read next
 
 - `apex plugins` lists every plugin with its options; add `--json` for full descriptions.
 - `apex schema` prints the JSON Schema of a configuration kind. Its argument `kind` is one of `history_match` (the default), `prediction`, `study`, `optimization`, `optimization_study` or `service`.
-- `apex summary` takes run directories, or folders holding runs, and reports every metric at every step. `--output` writes the Markdown (and a CSV next to it) to a file; `--title` sets the title. `apex report` prints the data mismatch history of one run and, with `--plots`, writes figures.
-- `apex predict` takes a prediction configuration and forecasts the ensembles of a finished history-matching run beyond history. A minimal one needs the prediction's `name`, the `run_dir` to forecast from, the `ensembles` to forecast (`"posterior"`, `"prior"`, `"iteration:<k>"`, and in synthetic cases `"truth"`) and the summary vectors in `[prediction.outputs]`. Save it as `prediction.toml`, replacing `path/to/run_dir` with your run directory:
-
-```toml
-[prediction]
-name = "forecast"
-run_dir = "path/to/run_dir"
-ensembles = ["prior", "posterior"]
-
-[prediction.outputs]
-vectors = ["WOPR:*"]
-```
-
-```bash
-uv run apex predict prediction.toml
-```
-
-  By default the forecast is checked against the run's stored forecasts over the history period (`check_history = true`), and results go to `<run_dir>/predictions/<name>` unless you set `output_dir`. `[prediction.outputs]` also takes `times` (`"report"` by default, or a list of ISO dates). `percentile_convention` is `"percentile"` by default, or `"exceedance"` for SPE-PRMS labels.
-
+- `apex summary` takes run directories, or folders holding runs, and reports every metric at every step. `--output` writes the Markdown (and a CSV next to it) to a file; `--title` sets the title. `apex report` prints the data mismatch history of one run and, with `--plots`, writes figures (`--output` sets their directory, `--font-size` their font size).
+- `apex predict` forecasts the ensembles of a finished history-matching run beyond history, from a prediction configuration (its `[prediction]` section). Once your localized run has finished, see the configuration reference for the prediction format.
+- The `[output]` section of the run configuration controls which results and diagnostics are saved.
 - The [configuration reference](../../reference/configuration/history_match.md), for the rest of a run configuration.

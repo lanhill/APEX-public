@@ -46,7 +46,7 @@ def test_validation_names_the_missing_extra_and_how_to_install_it(
     [error] = [e for e in validation.errors if "extra" in e]
     assert "update_strategies 'ert_adaptive' needs iterative_ensemble_smoother" in error
     assert "the ert extra" in error
-    assert "uv sync --inexact --extra ert" in error
+    assert "uv sync --locked --inexact --extra ert`" in error
     # A plugin with nothing to require is not refused.
     plain = linear_case(name="plain", method='name = "esmda"\noptions = { inflation = [2, 2] }')
     assert validate_history_match(plain.config).valid
