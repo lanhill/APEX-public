@@ -12,6 +12,7 @@ items:
   - plugin:damping_schemes:rlmmac
   - plugin:methods:gies
   - plugin:methods:lm_enrml
+  - plugin:surrogate_designs:run
   - plugin:update_strategies:adaptive_rows
   - plugin:update_strategies:local_analysis
   - plugin:update_strategies:local_rlmmac
@@ -88,56 +89,59 @@ Three differences matter in practice:
 - Only `rlmmac` has `reduction`, and its `minimum` is unset by default.
 - `confirm_convergence` is `true` by default in `lm` and `false` in `rlmmac`. With `false`, the first small improvement ends the run; with `true`, APEX asks for more evidence first.
 
-## The method's own stopping limit: `max_inner_iterations`
+## The method's own stopping limits
 
-`max_inner_iterations` is not a damping option. It is an option of the method `lm_enrml`, so it goes in `[method.options]`, not in `[method.damping.options]`. It is an integer, default `10`: the run stops after that many rejected trials in a row.
+Some limits are options of the method, not of the damping scheme. They go in `[method.options]`, not in `[method.damping.options]`.
 
-The two limits work together. Every rejected trial multiplies λ by `factor`, so with the `lm` scheme λ usually reaches `maximum` before ten rejections in a row have happened, and `maximum` ends the run first. With the `rlmmac` scheme there is no `maximum`, so the tolerance, the iteration budget (`max_iterations`) or `max_inner_iterations` ends it.
+- `max_inner_iterations` (method `lm_enrml`, integer, default `10`): the run stops after that many rejected trials in a row.
+- `max_trials_per_iteration` (method `gies`, integer, unset by default): retry a rejected trial within the same iteration, with increased damping, up to this many trials. Unset, every trial counts as an iteration.
+- `max_iterations` (in `[method]` itself, default `10`): the iteration budget.
+
+**Which limit ends an `lm` run?** Every rejected trial multiplies λ by `factor`. With the defaults (`initial = 100`, `factor = 5`, `maximum = 1e10`), λ after `n` rejections in a row is `100 × 5^n`. After 10 rejections it is about `9.8e8`, still below `1e10`; it takes 12 rejections to reach `maximum`. Since `max_inner_iterations` is `10`, the 10 rejections in a row end the run first. To let `maximum` end the run instead, lower `maximum` (for example `1e8`, reached after 9 rejections) or raise `max_inner_iterations`.
+
+With the `rlmmac` scheme there is no `maximum`, so the tolerance, `max_iterations`, or the method's rejection limit ends the run.
 
 ## The update strategy is separate
 
-The damping scheme is not the same as the update strategy in `[method.strategy]`. The name `rlmmac` exists in both registries (`damping_schemes` and `update_strategies`) and the two have different options. The strategy section is optional in the configuration (it defaults to unset), so the examples below leave it out and set only the damping. If you do choose a strategy:
+The damping scheme is not the same as the update strategy in `[method.strategy]`. The name `rlmmac` exists in both registries (`damping_schemes` and `update_strategies`) and the two have different options. The strategy section is optional, so the examples below leave it out and set only the damping. If you do choose a strategy:
 
 - The `rlmmac` strategy has the options `energy` (number, default `0.95`: the fraction of the singular-value sum of `L^-1 dY` that is kept) and `scale_data_anomalies` (boolean, default `true`). It runs with `gies` and `lm_enrml`.
-- The `local_rlmmac` strategy is the RLM-MAC update with local analysis. It also runs with `gies` and `lm_enrml`.
+- The `local_rlmmac` strategy is the RLM-MAC update with local analysis (options `energy`, default `0.95`; `block_sizes`; `weight`, default `false`). It also runs with `gies` and `lm_enrml`.
+- The `local_analysis` and `adaptive_rows` strategies run with `lm_enrml` but not with `gies`; for local analysis with `gies`, use `local_rlmmac`.
 - Localization (`[method.localization]`) is a separate, optional topic. If you leave it out, there is no localization, except in the local-analysis strategies (`local_analysis`, `local_rlmmac`, `adaptive_rows`), which select data by prior correlation. You can skip it for this lesson.
+
+The plugin named `run` belongs to the `surrogate_designs` registry and has nothing to do with damping.
 
 ## Steps
 
 1. Decide which scheme matches your method: `lm` for LM-EnRML, `rlmmac` for GIES.
 2. In your run configuration, add `[method.damping]` with `name = "lm"` or `name = "rlmmac"`, and put the scheme's options in `[method.damping.options]`.
 3. If your configuration has a `[method.schedule]` table: without `[method.damping]`, that table gives the options of the method's default scheme. When you move to `[method.damping]`, move those values there and remove `[method.schedule]`, so the damping options are in one place.
-4. Start with the defaults and change one option at a time. A sensible first change is `initial`. If runs stop too early, set `confirm_convergence = true` (for `rlmmac`). If a run keeps rejecting trials, a larger `initial` or `factor` makes the steps more cautious; for `lm`, `maximum` bounds how far λ can grow before the run stops.
-5. Start the run:
-
-   ```bash
-   uv run apex run run.toml
-   ```
-
-   Progress is shown on standard error: bars on a terminal, timestamped lines otherwise. `--no-progress` turns it off; `--progress` is the default.
-
-   **The run directory.** Each run lives in its own folder, whose location comes from the `[run]` section of your configuration (`name`, and optionally `output_dir`). The folder is the `<run_dir>` used by the commands below. If the folder already holds a run, `apex run` refuses to start and its error message names the folder. Then either resume that run (see the next step), or start a new one by giving the configuration another `[run]` `name` (or `output_dir`), or after moving the old folder away.
-6. To work in pieces, stop after a number of analysis steps (one analysis step is one update of the ensemble). This needs a run folder that does not hold a run yet:
+4. Start with the defaults and change one option at a time. A concrete first experiment: if the report shows many rejected trials, raise `initial` (for example from `100.0` to `1000.0` with `lm`, or from `1.0` to `10.0` with `rlmmac`). Expect a more cautious first step: the mismatch falls more slowly at first, but fewer trials should be rejected. Two further cases:
+   - If an `rlmmac` run stops after one or two iterations while the data mismatch is still falling, set `confirm_convergence = true`. This applies only to `rlmmac`, where it is `false` by default; `lm` already has `true`.
+   - If a run keeps rejecting trials, a larger `initial` or `factor` makes the steps more cautious; for `lm`, `maximum` bounds how far λ can grow before the run stops.
+5. Start the run. To work in pieces, add `--max-steps N`, which stops the run after `N` analysis steps (one analysis step is one update of the ensemble); leave it out to run to the end:
 
    ```bash
    uv run apex run run.toml --max-steps 3
    ```
 
-   Continue from the last checkpoint with the run directory as argument (it also accepts `--max-steps` and `--progress`/`--no-progress`):
+   Progress is shown on standard error: bars on a terminal, timestamped lines otherwise. `--no-progress` turns it off; `--progress` is the default.
+6. A checkpoint is the saved state of a run from which `apex resume` continues. Continue a stopped or interrupted run by giving `apex resume` the directory of the run (it also accepts `--max-steps` and `--progress`/`--no-progress`). Here `my_run` stands for your run's directory:
 
    ```bash
-   uv run apex resume <run_dir>
+   uv run apex resume my_run
    ```
 
-   To ask a running run to stop at its next checkpoint, use `uv run apex stop <run_dir>`.
+   To ask a running run to stop at its next checkpoint, use `uv run apex stop my_run`; `apex resume` then continues it.
 7. If the configuration has an unknown or misspelled option, the run is rejected. Compare your option names with the tables above (or run `uv run apex plugins`), correct them and start again.
-8. When the run has finished, look at the data mismatch history and metrics:
+8. When the run has finished (resumed to the end, if you started it with `--max-steps`), look at the data mismatch history and metrics:
 
    ```bash
-   uv run apex report <run_dir>
+   uv run apex report my_run
    ```
 
-   Add `--plots` to also write the figures (to `RUN_DIR/report` unless you give `--output`). A healthy run shows the data mismatch falling over the iterations. If it stops after very few iterations, see the pitfalls.
+   Add `--plots` to also write the figures (to `my_run/report` unless you give `--output`). The data mismatch history has one entry per iteration: count the entries for the number of iterations, and read the last one for the final mismatch. A healthy run shows the mismatch falling over the iterations. If it ends after one or two iterations while the mismatch is still falling, see the pitfall "A run that stops too early".
 
 ## Worked example: `lm`
 
@@ -192,22 +196,23 @@ max_stalled_rejections = 3
 confirm_convergence = true
 ```
 
-Run this configuration, and then a copy with another `[run]` `name` and the default `confirm_convergence = false`, so the two runs do not share a folder. Compare `uv run apex report <run_dir>` for both: look at how many iterations each ran and at the final data mismatch. A longer run is worth keeping only if the final mismatch is clearly lower.
+As above, this is only the `[method]` section; put it in a complete run configuration (`uv run apex schema history_match` lists the other sections). To compare, run a second copy of the full configuration with `confirm_convergence = false` (the default), set up so that it writes to its own run directory and does not share one with the first.
+
+Then compare `uv run apex report` for both run directories: count the iterations in each data mismatch history and read the final mismatch. An illustration with made-up numbers: the default run stops after 2 iterations with a final mismatch of 480, while the `true` run goes on for 7 iterations and reaches 210. That is a clear gain, so keep the longer run. If the longer run ends at about 470, the extra iterations bought nothing and the default is fine.
 
 ## Pitfalls
 
 - **Mixing the schemes' options.** Do not give `maximum` to `rlmmac`, or `reduction` to `lm`. They do not exist there, and unknown options are rejected.
 - **`"auto"` is only for `lm`.** For `rlmmac`, `initial` must be a number. `"auto"` is a string and needs quotes; numbers must not be quoted.
 - **Different defaults.** `initial` is `100.0` for `lm` but `1.0` for `rlmmac`, and `factor` is `5.0` versus `2.0`. Do not copy values from one scheme to the other without thinking.
-- **A run that stops too early.** The defaults for `confirm_convergence` differ. In `rlmmac` the first small improvement stops the run; set `confirm_convergence = true` if that seems premature.
+- **A run that stops too early.** This concerns `rlmmac`, where `confirm_convergence` defaults to `false`: the first small improvement stops the run, for example after one or two iterations while the mismatch is still falling. Set `confirm_convergence = true`. `lm` already defaults to `true`.
 - **Changing several stopping options at once.** `data_mismatch_tolerance`, `converge_on_rejection`, `max_stalled_rejections` and `confirm_convergence` all decide when the run ends. Change one at a time and compare with `apex report`.
 - **Two plugins named `rlmmac`.** One is in `damping_schemes` (`[method.damping]`), the other in `update_strategies` (`[method.strategy]`). They have different options.
 - **Leftover `[method.schedule]`.** Keep damping options in `[method.damping.options]`, not split between the two places.
-- **Starting a second run in the same folder.** `apex run` refuses when the run folder already holds a run. Resume it with `uv run apex resume <run_dir>`, or give the new run another `[run]` `name`.
-- **Putting `max_inner_iterations` in the damping options.** It belongs to `lm_enrml` and goes in `[method.options]`; in `[method.damping.options]` it is an unknown option and is rejected.
+- **Putting a method option in the damping options.** `max_inner_iterations` (`lm_enrml`) and `max_trials_per_iteration` (`gies`) go in `[method.options]`; in `[method.damping.options]` they are unknown options and are rejected.
 
 ## What to read next
 
 - `uv run apex plugins --json` for the full option descriptions of every plugin (without `--json` you get the list of plugins with their options).
 - `uv run apex schema history_match` for everything a run configuration accepts.
-- The other plugin pages in this guide, especially the update strategies and the reference for your chosen method (`lm_enrml` or `gies`).
+- The other plugin pages in this guide, especially the update strategies (`update_strategies.md`) and the reference for your chosen method (`lm_enrml` or `gies`).

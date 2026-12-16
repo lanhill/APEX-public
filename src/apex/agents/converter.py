@@ -20,7 +20,11 @@
    errors of ``relative_error`` and a floor of ``floor_fraction`` of the vector's largest
    value; GIES with ``rlmmac`` and ``adaptive_prior``.
 
-The agent reads the case and writes only its output folder. It never simulates or submits.
+The agent reads the case and writes only its output folder; it never submits. Importing or
+translating a case never simulates. Creating a synthetic case (``convert create``,
+``convert observe``) runs its truth once, on this machine, to make its observations, and
+only when asked (``simulate=True``, :meth:`CaseConverter.observe`): the command line asks the
+user first unless ``--yes``, REST runs it for the owner only, and the assistant never does.
 """
 
 import json

@@ -406,9 +406,10 @@ def test_the_mask_is_exact(tmp_path: Path, correction: str, options: dict[str, o
     assert not np.any(moved & ~mask)
     columns = {k: i for i, k in enumerate(keys)}
     if options["architecture"] == "shared":
-        producers = slice(0, model._slices[0].stop)
-        injector = slice(model._slices[2].start, model.n_params)
-        assert model._slices[0] == model._slices[1]  # P1 and P2 share the producers' network
+        producers = slice(0, model.network_slices[0].stop)
+        injector = slice(model.network_slices[2].start, model.n_params)
+        # P1 and P2 share the producers' network.
+        assert model.network_slices[0] == model.network_slices[1]
         for i, key in enumerate(keys):
             on_injector = key.datatype.endswith(":I1")
             assert mask[injector, i].all() == on_injector

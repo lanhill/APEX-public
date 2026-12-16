@@ -1236,6 +1236,17 @@ def test_the_prompt_describes_es_mda_and_keeps_the_users_length() -> None:
     assert "does not make the strategy shared" in SYSTEM
 
 
+def test_the_prompt_diagnoses_a_run_the_user_asks_what_went_wrong_with() -> None:
+    """Reported issue #311: asked what went wrong with the latest run and what to change,
+    the assistant stopped at monitor_run's healthy verdict, never called diagnose_run, and
+    did not say which run it had taken as the latest."""
+    from apex.agents.chat import SYSTEM
+
+    assert "wrong with or in a run, why, or what to change, call diagnose_run" in SYSTEM
+    assert "monitor_run's healthy verdict does not answer that" in SYSTEM
+    assert "name the run you took as the latest" in SYSTEM
+
+
 def test_the_prompt_keeps_the_users_arms_and_states_inherited_limits() -> None:
     """Reported issues #244-#246: asked for a baseline against adaptive_per_update, the
     assistant proposed six arms; asked an open question, it tested two localizations at a

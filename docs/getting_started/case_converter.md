@@ -8,7 +8,7 @@ audience: public
 
 By the end of this page you have turned a reservoir simulator's deck and its observed history into an APEX history-matching case, read what was assumed, given the case a better prior, and run it. You will also create a synthetic case from a description in words, and do the same from the web UI.
 
-The case-converter reads an OPM Flow or Eclipse deck (`.DATA`) and writes an APEX case that validates: the configuration, a deck template, the observations and the deck's included files. It never runs a simulation itself. The page uses the deck that ships with APEX, `examples/3dbox_production/BOX.DATA`: a 60 × 60 × 5 three-phase box with three producers and three water injectors, as a user would bring it.
+The case-converter reads an OPM Flow or Eclipse deck (`.DATA`) and writes an APEX case that validates: the configuration, a deck template, the observations and the deck's included files. Importing or translating a case never simulates or submits. Creating a synthetic case (`convert create`, `convert observe`, step 5) runs the truth once, only after you confirm (`--yes` on the command line), to make its observations. The page uses the deck that ships with APEX, `examples/3dbox_production/BOX.DATA`: a 60 × 60 × 5 three-phase box with three producers and three water injectors, as a user would bring it.
 
 ## Prerequisites
 

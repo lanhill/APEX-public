@@ -131,7 +131,7 @@ def test_the_mask_is_where_each_parameter_moves_the_data(
         moved[p] = model.state_residuals(states, bumped, keys) != base
     assert not np.any(moved & ~mask)
     lstm = np.zeros(model.n_params, dtype=bool)
-    for network, part in zip(model.networks, model._slices, strict=True):
+    for network, part in zip(model.networks, model.network_slices, strict=True):
         h = network.hidden_size
         gates = 4 if cell == "lstm" else 3  # a GRU has three (the MEC revision's baseline)
         assert network.recurrent_params == gates * h * (network.input_size + h) + 2 * gates * h
