@@ -31,11 +31,17 @@ ShowProgress = Annotated[
 
 def surrogate_plan_lines(plan: SurrogateBuildPlan) -> list[str]:
     """Format a build's plan (``apex validate``) for the terminal."""
-    stored = {"run": "none (the run's stored forecasts)", "store": "none (the store's runs)"}
+    stored = {
+        "run": "none (the run's stored forecasts)",
+        "store": "none (the store's runs)",
+        "snapshots": "none (the snapshot file's runs)",
+    }
     runs = stored.get(plan.plan, f"{plan.simulator_runs:,}")
-    if plan.coarse_only:
+    if plan.coarse_only and plan.plan not in stored:
         runs += f", {plan.coarse_only:,} of them coarse-only"
-    if plan.calibration and plan.plan not in ("run", "store"):
+    elif plan.coarse_only:
+        runs += f", {plan.coarse_only:,} of them on the coarse stack only"
+    if plan.calibration and plan.plan not in stored:
         runs += f", {plan.calibration:,} of them for the spread's calibration"
     runs_text = (
         f"{plan.training} training and {plan.held_out} held-out runs"
@@ -78,7 +84,7 @@ def _gate_lines(gate: GateResult) -> list[str]:
     lines = []
     for entry in gate.datatypes:
         error = "not finite" if entry.error is None else f"{entry.error:.4g}"
-        verdict = "ok" if entry.passed else "FAILED"
+        verdict = "ok" if entry.passed else "FAILED" if entry.required else "over (not required)"
         lines.append(
             f"  {entry.datatype}: {entry.measure.replace('_', ' ')} error {error} "
             f"(tolerance {entry.tolerance:.4g}) {verdict}"
@@ -86,11 +92,20 @@ def _gate_lines(gate: GateResult) -> list[str]:
     return lines
 
 
-def _summary_lines(path: Path, summary: SurrogateBuildSummary) -> list[str]:
+def _summary_lines(
+    path: Path, summary: SurrogateBuildSummary, *, runs_only: bool = False
+) -> list[str]:
+    if summary.runs_only:
+        return [
+            f"{path}: {summary.simulator_runs} runs made"
+            + (f" ({len(summary.failed)} failed)" if summary.failed else "")
+            + f", in {path / 'snapshots.npz'}; no model is fitted (--runs-only). Fit one with "
+            f"`apex surrogate build --resume {path}`"
+        ]
     if summary.status != "complete":
         return [
             f"{path}: stopped with {summary.pending} run(s) to go; continue with "
-            f"`apex surrogate build --resume {path}`"
+            f"`apex surrogate build --resume {path}{' --runs-only' if runs_only else ''}`"
         ]
     folds = summary.validation
     gated = (
@@ -140,6 +155,13 @@ def build_command(
         Path | None, typer.Option("--resume", help="Continue the build in this directory.")
     ] = None,
     max_runs: MaxRuns = None,
+    runs_only: Annotated[
+        bool,
+        typer.Option(
+            "--runs-only",
+            help="Make the design's runs, write snapshots.npz and stop: fit and gate nothing.",
+        ),
+    ] = False,
     progress: ShowProgress = True,
 ) -> None:
     """Build a surrogate: full runs of a design, then the fit, its domain and its gate.
@@ -155,14 +177,18 @@ def build_command(
     try:
         with progress_display(progress) as reporter:
             if resume_dir is not None:
-                result = surrogates.resume_build(resume_dir, progress=reporter, max_runs=max_runs)
+                result = surrogates.resume_build(
+                    resume_dir, progress=reporter, max_runs=max_runs, runs_only=runs_only
+                )
             else:
                 assert config is not None
-                result = surrogates.build(config, progress=reporter, max_runs=max_runs)
+                result = surrogates.build(
+                    config, progress=reporter, max_runs=max_runs, runs_only=runs_only
+                )
     except ApexError as error:
         typer.secho(f"error: {error}", err=True, fg=typer.colors.RED)
         raise typer.Exit(1) from error
-    typer.echo("\n".join(_summary_lines(result.path, result.summary)))
+    typer.echo("\n".join(_summary_lines(result.path, result.summary, runs_only=runs_only)))
     if result.summary.gate is not None and not result.summary.gate.passed:
         raise typer.Exit(1)
 

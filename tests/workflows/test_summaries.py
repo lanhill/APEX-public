@@ -318,6 +318,8 @@ def test_every_workflow_has_a_summarizer() -> None:
         "geophysics": "the AVO forward model inside history-matching runs",
         "model_error": "the model-error (MEC) model inside history-matching runs",
         "kernel_model_error": "the kernel MEC model inside history-matching runs",
+        "control_aware": "the MEC models' control-aware correction on deck runs ("
+        "revision 14); inside history-matching runs",
         "parameterization": "maps state to properties inside other workflows",
         "simulated_objective": "evaluates an optimization's objective by simulation",
         "surrogate_optimization": "evaluates an optimization's objective by a surrogate; its "

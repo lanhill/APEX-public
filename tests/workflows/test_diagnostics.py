@@ -113,7 +113,11 @@ def test_a_plugin_switch_overrides_output_both_ways(
         results = _run(linear_case, method, 'diagnostics = ["taper"]')
     assert _saved(results)[1] == {"strategy.gain"}
     assert results.diagnostics(1)[1]["strategy.gain"] == "saved (plugin)"
-    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    # The localization warns too, about its default threshold with few members: not the plan's.
+    warnings = [
+        r for r in caplog.records
+        if r.levelno == logging.WARNING and "3/sqrt(N)" not in r.getMessage()
+    ]  # fmt: skip
     assert any("taper = false overrides [output]" in r.getMessage() for r in warnings)
     (plan,) = [r for r in caplog.records if getattr(r, "event", None) == "diagnostics_plan"]
     assert "strategy.gain (plugin)" in plan.getMessage()

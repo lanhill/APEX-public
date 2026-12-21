@@ -11,12 +11,13 @@ items:
   - plugin:surrogate_designs:lhs
   - plugin:surrogate_designs:prior
   - plugin:surrogate_designs:run
+  - plugin:surrogate_designs:snapshots
   - plugin:surrogate_designs:store
 ---
 
 # Surrogate designs
 
-A surrogate design plan decides which input points a surrogate is built from. APEX has five, registered in `surrogate_designs`: `prior`, `lhs`, `file`, `run` and `store`. Each takes its points from a different source. This page helps you choose one and check it.
+A surrogate design plan decides which input points a surrogate is built from. APEX has six, registered in `surrogate_designs`: `prior`, `lhs`, `file`, `run`, `store` and `snapshots`. Each takes its points from a different source. This page helps you choose one and check it.
 
 ## Goal
 
@@ -37,7 +38,7 @@ By the end of this page you will know:
 - **State**: the variables that history matching estimates (for example, fields and parameters).
 - **Controls**: the variables an optimization is free to choose.
 
-## The five plans
+## The six plans
 
 | Plan | Where the points come from |
 |------|----------------------------|
@@ -46,6 +47,7 @@ By the end of this page you will know:
 | `file` | Columns of a stored ensemble, either of the state or of controls (`ensemble_file`). |
 | `run` | The forecasts a history-matching run already holds (`run_dir`). No simulator runs are needed. |
 | `store` | The runs that a run store holds for the case's stack (`store_dir`). No new runs are needed. |
+| `snapshots` | Runs chosen by id from a build's `snapshots.npz` (`snapshots_file`, `runs_file`). No simulator runs are needed. |
 
 ## Choosing between `prior` and `lhs`
 
@@ -53,9 +55,9 @@ Use `prior` when the surrogate must see realistic fields, because its draws come
 
 ## Options
 
-None of the five plans has options of its own. The option set of each is empty and unknown options are rejected, so do not add option keys under a design plan.
+None of the six plans has options of its own. The option set of each is empty and unknown options are rejected, so do not add option keys under a design plan.
 
-The names in parentheses in the table (`ensemble_file`, `run_dir`, `store_dir` and `[design.box]`) are not options of the plan. They are the inputs that the plan reads: a stored ensemble file, the directory of a run, the directory of a run store, and the box of values. Supply them where your configuration asks for them; the guide's configuration pages show where.
+The names in parentheses in the table (`ensemble_file`, `run_dir`, `store_dir`, `snapshots_file`, `runs_file` and `[design.box]`) are not options of the plan. They are the inputs that the plan reads: a stored ensemble file, the directory of a run, the directory of a run store, a build's stored runs with the list of those to use, and the box of values. Supply them where your configuration asks for them; the guide's configuration pages show where.
 
 ## Steps
 

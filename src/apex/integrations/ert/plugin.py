@@ -362,6 +362,7 @@ def _update_input(prior: Any) -> tuple[ErtUpdateInput, np.ndarray]:  # noqa: ANN
         keys=[k for k, ok in zip(keys, complete, strict=True) if ok],
         schedule=schedule,
         iteration=int(prior.iteration),
+        members=int(prior.ensemble_size),
     )
     return update, realizations
 

@@ -280,3 +280,41 @@ def test_a_deck_over_its_own_bound_is_refused(
     # Every validation reports a ConfigError as invalid; the readers' callers catch ValueError.
     assert issubclass(deck_module.DeckTooLargeError, ConfigError)
     assert issubclass(deck_module.DeckTooLargeError, ValueError)
+
+
+def test_a_producer_on_a_reservoir_volume_target_produces(tmp_path: Path) -> None:
+    """WCONPROD's RESV (item 8) is a producer's rate: it was read as none, so the well was shut.
+
+    A producer on ``RESV`` gives no surface rate; the reader took it for idle, and the
+    surrogate case files then had no producer (``flow diagnostics need at least one producer
+    and one injector``).
+    """
+    template = tmp_path / "deck.mako"
+    template.write_text(
+        "START\n 1 JAN 2020 /\nSCHEDULE\n"
+        "WELSPECS\n 'P1' G1 5 5 1* OIL /\n 'I1' G1 1 1 1* WATER /\n/\n"
+        "WCONPROD\n 'P1' OPEN RESV 4* 318.18 150 /\n/\n"
+        "WCONINJE\n 'I1' WATER OPEN RATE 300 1* 400 /\n/\n"
+        "DATES\n 1 FEB 2020 /\n/\n"
+        "WCONPROD\n 'P1' OPEN RESV 4* 200 150 /\n/\n"
+        "END\n"
+    )
+    summary = schedule_summary(template)
+    producers = summary["producers"]
+    assert isinstance(producers, dict)
+    p1 = producers["P1"]
+    assert p1["max_reservoir_rate"] == 318.18  # the largest, in reservoir volumes
+    assert p1["max_liquid_rate"] == 0.0  # no surface rate given
+    assert summary["shut"] == []
+    # A shut producer on RESV is still shut, and one with no rate at all still idle.
+    template.write_text(
+        "SCHEDULE\nWCONPROD\n 'P1' SHUT RESV 4* 318.18 150 /\n 'P2' OPEN RESV 4* 1* 150 /\n/\n"
+    )
+    assert schedule_summary(template)["shut"] == ["P1", "P2"]
+    # WCONHIST has no RESV item: its eighth item is ALQ, and its RESV mode reads the observed
+    # surface rates.
+    template.write_text("SCHEDULE\nWCONHIST\n 'P1' OPEN RESV 100 50 0 1* 5 /\n/\n")
+    hist = schedule_summary(template)["producers"]
+    assert isinstance(hist, dict)
+    assert hist["P1"]["max_reservoir_rate"] == 0.0
+    assert hist["P1"]["max_liquid_rate"] == 150.0

@@ -164,6 +164,12 @@ def test_a_relative_store_is_the_configurations_and_a_grown_store_is_another_bui
         surrogates.build(path)
 
 
+def _stack_of(folder: Path) -> str:
+    config = composition.load_config(folder / "case" / "hm.toml")
+    deck = composition.forecast_stack(config, checks=False).simulator
+    return stack_identity(config, deck).stack_id
+
+
 def _filled_store_more(folder: Path, n: int, seed: int = 99) -> None:
     config = composition.load_config(folder / "case" / "hm.toml")
     deck = composition.forecast_stack(config, checks=False).simulator

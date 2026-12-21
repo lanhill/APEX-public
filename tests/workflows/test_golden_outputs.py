@@ -87,7 +87,11 @@ GIES = (
 
 
 def _localized(method: str, localization: str) -> str:
-    return f'{method}\nlocalization = {{ name = "{localization}", options = {{ taper = "soft" }} }}'
+    # The references were recorded with the estimated threshold, the default until 2026-12-16.
+    return (
+        f'{method}\nlocalization = {{ name = "{localization}", '
+        'options = { taper = "soft", threshold = "universal" } }'
+    )
 
 
 LINEAR_CASES: dict[str, dict[str, str]] = {

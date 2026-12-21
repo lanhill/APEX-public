@@ -198,6 +198,32 @@ class Chop:
             raise AttributeError(name)
         return getattr(self.inner, name)
 
+    def check_members(self, n: int) -> None:
+        """Refuse an ensemble of ``n`` the hyper-parameters' localization cannot work with.
+
+        Called when a run is validated, as a localization's own ``check_members``: this one
+        is created only at the start, when the stack's sizes are known.
+
+        Raises
+        ------
+        ValueError
+            As the localization's ``check_members`` (a fixed ``3/sqrt(N)`` below 10 members),
+            or if it refuses its options, as the start would.
+        """
+        spec = self._hyper_taper
+        if isinstance(spec, str):
+            spec = {"name": spec}
+        if not isinstance(spec, dict):
+            return
+        if not hasattr(localizations.factory(spec["name"]), "check_members"):
+            return  # nothing to check; its other arguments are known at the start only
+        try:
+            # One row stands for the stack: the check needs the options only.
+            named = localizations.create(spec["name"], block_sizes=[1], **spec.get("options", {}))
+            named.check_members(n)  # type: ignore[attr-defined]
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"hyper_localization {spec['name']!r}: {error}") from error
+
     # ------------------------------------------------------------------ the run
 
     def _configure(self, setup: RunSetup, n_ensemble: int) -> None:

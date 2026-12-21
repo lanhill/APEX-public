@@ -30,6 +30,7 @@ from apex.agents.trace import CallRecorder
 from apex.core.advice import advise_prompt, advise_thresholds
 from apex.core.errors import ConfigError
 from apex.core.llm import LLMProvider
+from apex.domain.surrogate import STORED_PLANS
 from apex.services.api import ApexService
 from apex.services.settings import MonitorSection
 from apex.storage.locks import in_use
@@ -56,6 +57,7 @@ class DatatypeFact(BaseModel):
     error: float | None = Field(description="Its error in the measure's units; none: not finite.")
     tolerance: float
     passed: bool
+    required: bool = Field(default=True, description="Whether the verdict needs it.")
 
 
 class CheckFact(BaseModel):
@@ -83,7 +85,7 @@ class SurrogateFacts(BaseModel):
     job_id: str | None = None
     state: Literal["new", "queued", "running", "stopped", "failed", "complete"]
     plugin: str
-    plan: str = Field(description="The design's plan: prior, lhs, file, run or an adaptive one.")
+    plan: str = Field(description="The design's plan, e.g. prior, or an adaptive one.")
     planned_runs: int = Field(description="Training plus held-out runs the design asks for.")
     finished_runs: int = Field(description="Design runs finished so far, failed ones included.")
     failed_runs: int
@@ -173,8 +175,9 @@ def surrogate_facts(path: Path, job: dict[str, object] | None) -> SurrogateFacts
     # design's undrawn runs and a coarse stage's runs (the review of 2026-11-09).
     planned = config.design.training + config.design.held_out
     lost = set() if summary is None else set(summary.failed)
-    # Stored forecasts (a run's, a store's): nothing simulated, all there once read.
-    if config.design.plan in ("run", "store"):
+    # Stored forecasts (a run's, a store's, a snapshot file's): nothing simulated, all there
+    # once read.
+    if config.design.plan in STORED_PLANS:
         finished, failed = (0, 0) if summary is None else (planned, len(lost))
     else:
         journal = directory.journal()
@@ -242,6 +245,7 @@ def surrogate_facts(path: Path, job: dict[str, object] | None) -> SurrogateFacts
                 error=d.error,
                 tolerance=d.tolerance,
                 passed=d.passed,
+                required=d.required,
             )
             for d in gate.datatypes
         ],
@@ -568,7 +572,7 @@ def report_template(report: SurrogateReportFacts) -> NarrativeReport:
     if f.gate:
         rows = "\n".join(
             f"| {d.datatype} | {d.measure} | {_fmt(d.error)} | {_fmt(d.tolerance)} | "
-            f"{'yes' if d.passed else 'no'} |"
+            f"{'yes' if d.passed else 'no' if d.required else 'no (not required)'} |"
             for d in f.gate
         )
         rank = (

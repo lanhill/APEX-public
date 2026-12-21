@@ -1072,3 +1072,22 @@ def test_a_comparison_that_drops_the_goals_localization_says_so(
     assert any("localization" in w and "not planned" in w for w in result.warnings)
     plain = Planner(_service(tmp_path), None).plan(case.config, COMPARE_GOAL, budget=5000)
     assert not [w for w in plain.warnings if "not planned" in w]
+
+
+@pytest.mark.parametrize("goal", ["Does adaptive localization help?", "Compare localizations"])
+def test_a_small_ensembles_localized_variants_can_run(
+    tmp_path: Path, linear_case: CaseFactory, goal: str
+) -> None:
+    """Below 10 members the default threshold, 3/sqrt(N), is refused:
+    the rules name the universal one, so that the study they write validates."""
+    case = linear_case(ensemble_size=8, method=ESMDA_CASE)
+
+    result = Planner(_service(tmp_path), None).plan(case.config, goal, budget=1000)
+
+    localized = [v for v in result.proposal.variants if "method" in v.patch]
+    assert localized
+    for variant in localized:
+        options = variant.patch["method"]["localization"]["options"]
+        assert options == {"threshold": "universal"}
+        assert "8 members are too few" in variant.rationale
+    assert result.validation.valid, result.validation.errors

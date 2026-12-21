@@ -3534,6 +3534,29 @@ def test_the_assistant_says_its_own_choices_are_its_own() -> None:
     assert 'never "as you asked"' in SYSTEM
 
 
+def test_the_plan_says_the_defaults_are_the_assistants_choice() -> None:
+    """Issue #313: after plan_study, the answer said "the only difference beyond the
+    strategy you asked for is those per-plugin default options", though leaving them at
+    their defaults was the assistant's own choice. The plan's note says whose it is."""
+    from types import SimpleNamespace
+
+    from apex.agents.chat import _comparison
+
+    def cell(method: str, strategy: str) -> SimpleNamespace:
+        dumped = {"method": {"name": "esmda", "options": {"inflation": [4, 4]},
+                             "strategy": {"name": strategy, "options": {}}}}  # fmt: skip
+        config = SimpleNamespace(run=SimpleNamespace(seed=1), model_dump=lambda mode: dumped)
+        return SimpleNamespace(config=config, replicate=0, case="c", method=method, variant="")
+
+    result = _comparison([cell("rows", "adaptive_rows"), cell("approx", "approx")])
+    assert result.get("defaults")  # the options the arms leave out are shown
+    note = result["note"]
+    assert "left out by you, not by the user" in note
+    assert "never part of what the user asked for" in note
+    # Early, since a long plan's result is shortened from the note's end first.
+    assert note.index("left out by you") < len(note) // 3
+
+
 def test_a_file_name_retyped_wrongly_is_corrected_to_the_tools(
     tmp_path: Path, linear_case: CaseFactory
 ) -> None:
@@ -3593,6 +3616,21 @@ def test_only_a_close_unique_long_name_is_corrected() -> None:
                            ("study_seed_02.toml", "study_seed_01.toml"),
                            ("checkpoints/iter_10.npz", "checkpoints/iter_1.npz")):  # fmt: skip
         assert corrected_file_names(written, {known}) == (written, [])
+    # A run key that happens to be all digits is a hash too (the flaky #307 test, 2026-12-21):
+    # one digit dropped is corrected; a date's eight digits are not a hash.
+    digits = {"report_case-040464797180.md"}
+    assert corrected_file_names("see report_case-04046479718.md", digits) == (
+        "see report_case-040464797180.md",
+        [("report_case-04046479718.md", "report_case-040464797180.md")],
+    )
+    assert corrected_file_names("run_20261222.md", {"run_20261221.md"})[1] == []
+    # The boundary: eleven digits are not a hash, twelve are; a compact timestamp counts.
+    assert (
+        corrected_file_names("report_case-0404647971.md", {"report_case-04046479718.md"})[1] == []
+    )
+    assert corrected_file_names("run_20261221114146.md", {"run_20261221114145.md"})[1] == [
+        ("run_20261221114146.md", "run_20261221114145.md")
+    ]
     # A URL's tail is not a file name of the answer.
     url = "https://doi.org/10.2118/231898-MS and https://example.com/e4b1f1e4b40.md"
     assert corrected_file_names(url, {"//example.com/e4b1f1e4b40e.md"}) == (url, [])
@@ -3931,3 +3969,48 @@ def test_an_earlier_run_card_is_named_by_its_file_and_a_stopped_turn_names_none(
 def test_the_prompt_asks_to_account_for_every_open_card() -> None:
     assert "account for every open card" in SYSTEM
     assert "never say 'two cards' when three are open" in SYSTEM
+
+
+def test_a_history_matching_replan_states_a_dropped_variant(
+    tmp_path: Path, linear_case: CaseFactory
+) -> None:
+    """#315's review: a re-plan that drops a variant (an arm in history matching) is
+    reported, never called the same design; the metrics given before are kept."""
+    _, _, store, assistant = _planning(tmp_path, linear_case, None)
+    plan = {t.name: t for t in assistant.planning_tools(store.create("p").id, None)}["plan_study"]
+    both = [
+        {"name": "plain", "rationale": "no localization"},
+        {"name": "adaptive", "rationale": "adaptive localization",
+         "patch": {"method": {"localization": {"name": "adaptive"}}}},
+    ]  # fmt: skip
+    first = plan.handler(plan.arguments(
+        case="alpha/config.toml", goal="localization or not", budget=1000, name="two",
+        variants=both, metrics=["normalized_data_mismatch:all"],
+    ))  # fmt: skip
+    second = plan.handler(plan.arguments(
+        case="alpha/config.toml", goal="localization or not", budget=1000, name="one",
+        variants=both[:1], replicates_only=True,
+    ))  # fmt: skip
+    assert second["previous_draft"] == first["draft"]
+    assert second["metrics"] == ["normalized_data_mismatch:all"]
+    assert second["kept_from_previous"] == ["metrics"]
+    changed = second["changed_from_previous"]
+    assert [v["name"] for v in changed["variants"]["after"]] == ["plain"]
+    assert "never call it the same design" in second["next"]
+
+
+def test_kept_metrics_are_not_said_to_be_asked_for_on_the_rules_path(
+    tmp_path: Path, linear_case: CaseFactory
+) -> None:
+    """#315's second review: a rules design with kept metrics and new replicates says which
+    was asked for now and which was kept from the previous draft."""
+    _, _, store, assistant = _planning(tmp_path, linear_case, None)
+    plan = {t.name: t for t in assistant.planning_tools(store.create("p").id, None)}["plan_study"]
+    plan.handler(plan.arguments(case="alpha/config.toml", goal="compare", budget=1000,
+                                metrics=["normalized_data_mismatch:all"]))  # fmt: skip
+    second = plan.handler(plan.arguments(case="alpha/config.toml", goal="compare",
+                                         budget=1000, replicates=2))  # fmt: skip
+    assert second["kept_from_previous"] == ["metrics"]
+    text = (tmp_path / second["draft"]).read_text()
+    assert "as asked, replicates 2" in text
+    assert "kept from the previous draft, metrics normalized_data_mismatch:all" in text

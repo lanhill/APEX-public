@@ -33,7 +33,7 @@ By the end of this lesson you will know:
 
 ## Prerequisites
 
-- A run configuration in TOML that you can pass to `apex run`. To see everything such a file accepts, run `uv run apex schema history_match` (`history_match` is the default kind). The damping settings live in its `[method]` section, which the schema describes as `history_match:method`.
+- A run configuration in TOML that you can pass to `apex run`. To see everything such a file accepts, run `uv run apex schema history_match` (`history_match` is the default kind). The damping settings live in its `[method]` section.
 - You know whether you run LM-EnRML (`lm_enrml`) or GIES (`gies`, RLM-MAC). That decides the scheme.
 
 ## How damping works
@@ -41,8 +41,9 @@ By the end of this lesson you will know:
 In each analysis the method makes a trial step. λ limits the size of that step: a larger λ gives a more cautious update. After each trial the scheme adjusts λ:
 
 - **A rejected trial** (the data mismatch got worse) raises λ by `factor`, so the next trial is more cautious.
-- **An accepted trial** lowers λ. In `lm`, λ is divided by `factor`, but only when the spread of the data mismatch (how widely the mismatch varies) also fell. In `rlmmac`, λ is multiplied by `reduction` (default `0.9`); if you leave `reduction` unset, it is divided by `factor` instead.
+- **An accepted trial** lowers λ. In `lm`, λ is divided by `factor` after an accepted trial whose data mismatch spread (how widely the mismatch varies) also fell. In `rlmmac`, λ is multiplied by `reduction`, which is `0.9` unless you set another value in `(0, 1]`.
 - **`minimum`** is a floor: λ is not reduced once it is at or below it.
+- **A small improvement** is an improving trial that changes the mean data mismatch by a relative amount below `data_mismatch_tolerance`. Small improvements are what the convergence options below react to.
 
 ## The two schemes
 
@@ -75,13 +76,13 @@ Both schemes accept only the options below. An unknown or misspelled option is r
 | `initial` | number | `1.0` | The damping of the first analysis. Must be positive. |
 | `factor` | number | `2.0` | Multiply the damping by this after a rejected trial. Greater than 1. |
 | `minimum` | number | not set (no floor) | The damping is not reduced once it is at or below this. |
-| `reduction` | number | `0.9` | Multiply the damping by this after an accepted trial; in `(0, 1]`. Unset, the damping is divided by `factor` instead. |
+| `reduction` | number | `0.9` | Multiply the damping by this after an accepted trial; in `(0, 1]`. |
 | `data_mismatch_tolerance` | number | `0.01` | Convergence when an improving trial changes the mean data mismatch by a relative amount below this. Positive. |
 | `converge_on_rejection` | boolean | `false` | If `true`, a worse trial within the tolerance also stops the run. If `false`, it is rejected and the damping raised. |
 | `max_stalled_rejections` | integer | `3` | Stop after this many consecutive rejected trials within the tolerance. At least 1. |
 | `confirm_convergence` | boolean | `false` | If `true`, a small improvement stops the run only when the damping is at its `minimum` or the previous accepted trial was small too. If `false`, the first small improvement stops it. Set `true` for a run that seems to stop too early. |
 
-TOML has no null value, so you cannot write an option as "unset". Leave the line out: `minimum` then has no floor, and `reduction` takes its default `0.9`.
+TOML has no null value, so you cannot write an option as "unset". In a TOML file, leaving a line out gives the default: `minimum` has no floor, and `reduction` is `0.9`.
 
 Three differences matter in practice:
 
@@ -97,7 +98,7 @@ Some limits are options of the method, not of the damping scheme. They go in `[m
 - `max_trials_per_iteration` (method `gies`, integer, unset by default): retry a rejected trial within the same iteration, with increased damping, up to this many trials. Unset, every trial counts as an iteration.
 - `max_iterations` (in `[method]` itself, default `10`): the iteration budget.
 
-**Which limit ends an `lm` run?** Every rejected trial multiplies λ by `factor`. With the defaults (`initial = 100`, `factor = 5`, `maximum = 1e10`), λ after `n` rejections in a row is `100 × 5^n`. After 10 rejections it is about `9.8e8`, still below `1e10`; it takes 12 rejections to reach `maximum`. Since `max_inner_iterations` is `10`, the 10 rejections in a row end the run first. To let `maximum` end the run instead, lower `maximum` (for example `1e8`, reached after 9 rejections) or raise `max_inner_iterations`.
+**How `maximum` relates to `max_inner_iterations` in `lm`.** Every rejected trial multiplies λ by `factor`. Starting from the defaults (`initial = 100`, `factor = 5`, `maximum = 1e10`), λ after `n` rejections in a row is `100 × 5^n`. After 10 rejections it is about `9.8e8`, still below `1e10`; it takes 12 rejections to reach `maximum`. So which of the two limits stops a run depends on how high λ already is when the rejections begin. To make `maximum` the limit that ends the run, lower it (for example `1e8`, reached after 9 rejections from `initial = 100`) or raise `max_inner_iterations`.
 
 With the `rlmmac` scheme there is no `maximum`, so the tolerance, `max_iterations`, or the method's rejection limit ends the run.
 
@@ -107,7 +108,7 @@ The damping scheme is not the same as the update strategy in `[method.strategy]`
 
 - The `rlmmac` strategy has the options `energy` (number, default `0.95`: the fraction of the singular-value sum of `L^-1 dY` that is kept) and `scale_data_anomalies` (boolean, default `true`). It runs with `gies` and `lm_enrml`.
 - The `local_rlmmac` strategy is the RLM-MAC update with local analysis (options `energy`, default `0.95`; `block_sizes`; `weight`, default `false`). It also runs with `gies` and `lm_enrml`.
-- The `local_analysis` and `adaptive_rows` strategies run with `lm_enrml` but not with `gies`; for local analysis with `gies`, use `local_rlmmac`.
+- The `local_analysis` strategy (options `energy`, default `0.98`; `block_sizes`; `weight`, default `false`) and the `adaptive_rows` strategy (options `energy`, default `0.98`; `threshold`; `max_batch_mb`, default `256.0`; `block_sizes`) run with `lm_enrml` but not with `gies`; `adaptive_rows` has no RLM-MAC variant. For local analysis with `gies`, use `local_rlmmac`.
 - Localization (`[method.localization]`) is a separate, optional topic. If you leave it out, there is no localization, except in the local-analysis strategies (`local_analysis`, `local_rlmmac`, `adaptive_rows`), which select data by prior correlation. You can skip it for this lesson.
 
 The plugin named `run` belongs to the `surrogate_designs` registry and has nothing to do with damping.
@@ -127,21 +128,21 @@ The plugin named `run` belongs to the `surrogate_designs` registry and has nothi
    ```
 
    Progress is shown on standard error: bars on a terminal, timestamped lines otherwise. `--no-progress` turns it off; `--progress` is the default.
-6. A checkpoint is the saved state of a run from which `apex resume` continues. Continue a stopped or interrupted run by giving `apex resume` the directory of the run (it also accepts `--max-steps` and `--progress`/`--no-progress`). Here `my_run` stands for your run's directory:
+6. A checkpoint is the saved state of a run from which `apex resume` continues. Continue a stopped or interrupted run by giving `apex resume` the directory of that run (it also accepts `--max-steps` and `--progress`/`--no-progress`). Replace `RUN_DIR` with the directory of your run. The output settings of a run configuration are listed by `uv run apex schema history_match`.
 
    ```bash
-   uv run apex resume my_run
+   uv run apex resume RUN_DIR
    ```
 
-   To ask a running run to stop at its next checkpoint, use `uv run apex stop my_run`; `apex resume` then continues it.
+   To ask a running run to stop at its next checkpoint, use `uv run apex stop RUN_DIR`; `apex resume` then continues it.
 7. If the configuration has an unknown or misspelled option, the run is rejected. Compare your option names with the tables above (or run `uv run apex plugins`), correct them and start again.
 8. When the run has finished (resumed to the end, if you started it with `--max-steps`), look at the data mismatch history and metrics:
 
    ```bash
-   uv run apex report my_run
+   uv run apex report RUN_DIR
    ```
 
-   Add `--plots` to also write the figures (to `my_run/report` unless you give `--output`). The data mismatch history has one entry per iteration: count the entries for the number of iterations, and read the last one for the final mismatch. A healthy run shows the mismatch falling over the iterations. If it ends after one or two iterations while the mismatch is still falling, see the pitfall "A run that stops too early".
+   Add `--plots` to also write the figures (to `RUN_DIR/report` unless you give `--output`). The data mismatch history has one entry per iteration: count the entries for the number of iterations, and read the last one for the final mismatch. A healthy run shows the mismatch falling over the iterations. If it ends after one or two iterations while the mismatch is still falling, see the pitfall "A run that stops too early".
 
 ## Worked example: `lm`
 
@@ -196,9 +197,9 @@ max_stalled_rejections = 3
 confirm_convergence = true
 ```
 
-As above, this is only the `[method]` section; put it in a complete run configuration (`uv run apex schema history_match` lists the other sections). To compare, run a second copy of the full configuration with `confirm_convergence = false` (the default), set up so that it writes to its own run directory and does not share one with the first.
+As above, this is only the `[method]` section; put it in a complete run configuration (`uv run apex schema history_match` lists the other sections, including the output settings). To compare, run a second copy of the full configuration with `confirm_convergence = false` (the default), with its output settings changed so that it does not write to the first run's directory.
 
-Then compare `uv run apex report` for both run directories: count the iterations in each data mismatch history and read the final mismatch. An illustration with made-up numbers: the default run stops after 2 iterations with a final mismatch of 480, while the `true` run goes on for 7 iterations and reaches 210. That is a clear gain, so keep the longer run. If the longer run ends at about 470, the extra iterations bought nothing and the default is fine.
+Then run `uv run apex report RUN_DIR` for each of the two run directories: count the iterations in each data mismatch history and read the final mismatch. An illustration with made-up numbers: the default run stops after 2 iterations with a final mismatch of 480, while the `true` run goes on for 7 iterations and reaches 210. That is a clear gain, so keep the longer run. If the longer run ends at about 470, the extra iterations bought nothing and the default is fine.
 
 ## Pitfalls
 

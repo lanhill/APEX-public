@@ -50,7 +50,8 @@ RESULT_LIMIT = 8000
 Registry = Literal[
     "methods", "update_strategies", "localizations", "damping_schemes", "gmac_norms",
     "gmac_transforms", "gmac_constraints", "gmac_constraint_metrics", "priors",
-    "parameterizations", "model_error_models", "simulators", "executors", "data_transforms",
+    "parameterizations", "model_error_models", "field_operators", "simulators", "executors",
+    "data_transforms",
     "metrics", "stopping_rules", "forecast_scores", "optimizers", "objectives",
     "response_objectives", "step_rules", "figures", "figure_presets", "petro_elastic_models",
     "reflectivity", "avo_attributes", "displacement_kernels", "chop_components",

@@ -157,3 +157,43 @@ def test_rows_below_pets_absolute_std_floor_are_reported(caplog: pytest.LogCaptu
 
     assert np.all(step[0] == 0)  # PET's behaviour, kept for parity
     assert "not updated" in caplog.text
+
+
+def test_a_fixed_threshold_estimates_no_noise_level() -> None:
+    """So a state that is not finite is not refused for a threshold that is not estimated."""
+    rng = np.random.default_rng(0)
+    anomalies, projected = rng.standard_normal((4, 12)), rng.standard_normal((2, 12))
+    anomalies[1, 3] = np.inf
+    fixed = ProjectedAdaptiveLocalization([4], threshold="fixed", cutoff=0.1)
+    with np.errstate(invalid="ignore"):
+        step = fixed.projected_step(anomalies, projected, projected, rng)
+    assert np.all(np.isfinite(step[[0, 2, 3]]))
+    estimated = ProjectedAdaptiveLocalization([4], threshold="universal")
+    with (
+        np.errstate(invalid="ignore"),
+        pytest.raises(ValueError, match="no correlation threshold can be estimated"),
+    ):
+        estimated.projected_step(anomalies, projected, projected, rng)
+
+
+def test_the_hopeless_columns_warning_names_a_fixed_threshold_not_the_rows(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Each threshold's cause is named: its value, its cutoff, or (universal) the rows."""
+    rng = np.random.default_rng(3)
+    corr = rng.uniform(-0.5, 0.5, (6, 2))
+    shuffled = rng.uniform(-0.1, 0.1, (6, 2))
+    with caplog.at_level("WARNING"):
+        taper = threshold_taper(corr, shuffled, [6], "fixed", 1.0, "hard")
+    assert not taper.any()
+    assert "the fixed threshold 1" in caplog.text
+    assert "counted rows" not in caplog.text
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        threshold_taper(corr, shuffled, [6], "adaptive", 100.0, "hard")
+    assert "the adaptive cutoff 100 times the noise level" in caplog.text
+    assert "counted rows" not in caplog.text
+    caplog.clear()
+    with caplog.at_level("WARNING"):  # sqrt(2 ln 6) sigma >= 1 with sigma this large
+        threshold_taper(corr, 10.0 * shuffled + 5.0, [6], "universal", 0.3, "hard")
+    assert "ensemble too small for a block of 6 counted rows" in caplog.text

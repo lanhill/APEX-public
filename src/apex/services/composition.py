@@ -66,6 +66,7 @@ from apex.algorithms.data_assimilation.localization import (
     LocalizedMethod,
     RestrictableLocalization,
 )
+from apex.algorithms.field_operators import field_operators
 from apex.algorithms.geophysics import (
     AVOAttribute,
     DisplacementKernel,
@@ -102,6 +103,7 @@ from apex.core.simulation import (
     INITIALIZATION_FILE,
     PRIOR_FIT_FILE,
     DataTransform,
+    FieldOperator,
     FieldResponses,
     InitializedModel,
     MaskingModel,
@@ -114,9 +116,11 @@ from apex.core.simulation import (
 )
 from apex.core.surrogates import EarlyStartSurrogate
 from apex.core.validation import StoppingRule
+from apex.domain.case_state import parse_state_times
 from apex.domain.config import (
     AVOOptions,
     DisplacementOptions,
+    FieldResponseSection,
     FileWaveletSection,
     GeophysicsSection,
     GravityOptions,
@@ -146,10 +150,11 @@ from apex.simulation.deck import (
 )
 from apex.simulation.geophysics import GeophysicsSimulator, Grid
 from apex.simulation.model_error import ModelErrorSimulator
+from apex.simulation.state_fields import StateResponseModel
 from apex.storage.inputs import read_observation_section, read_truth
 from apex.storage.locks import DirectoryLocked, exclusive, in_use
-from apex.storage.priors import read_array
-from apex.storage.run_directory import RunDirectory, upgrade_metric_name
+from apex.storage.priors import read_array, stored_members
+from apex.storage.run_directory import SNAPSHOT_VERSION, RunDirectory, upgrade_metric_name
 from apex.storage.run_results import Iterate, RunResults
 from apex.workflows.geophysics import (
     PARAMETER_TRANSFORMS,
@@ -230,7 +235,7 @@ def _resolved_paths(config: HistoryMatchConfig, base: Path) -> HistoryMatchConfi
     def resolve(value: Path) -> Path:
         return value if value.is_absolute() else (base / value).resolve()
 
-    def resolve_options(section: PluginSection) -> dict[str, Any]:
+    def resolve_options(section: PluginSection | FieldResponseSection) -> dict[str, Any]:
         return {
             key: str(resolve(Path(value)))
             if key.endswith(PATH_OPTION_SUFFIXES) and isinstance(value, str)
@@ -319,6 +324,10 @@ def _resolved_paths(config: HistoryMatchConfig, base: Path) -> HistoryMatchConfi
             "geophysics": None
             if config.geophysics is None
             else _resolve_geophysics(config.geophysics, resolve),
+            "field_responses": [
+                section.model_copy(update={"options": resolve_options(section)})
+                for section in config.field_responses
+            ],
             "surrogate": None
             if config.surrogate is None
             else config.surrogate.model_copy(
@@ -575,19 +584,41 @@ def forecast_stack(
         # Undeclared field data stay the simulator's or [geophysics]'s to answer, as before
         # (the analytic and ERT simulators answer field keys without declaring them).
         other_fields = check_field_responses(observations.keys, provided)
+    # observed fields computed from the states the run writes.
+    responses = build_field_responses(config)
+    if responses is not None:
+        taken = sorted(
+            name
+            for name in responses.operators
+            if name in provided
+            or (geophysics is not None and geophysics.owns(DataKey("", name, 0)))
+        )
+        if taken:
+            raise ConfigError(
+                f"[[field_responses]] answer {', '.join(taken)}, which the simulator or "
+                "[geophysics] computes too: rename the field"
+            )
+        if checks:
+            sizes = {name: operator.size for name, operator in responses.operators.items()}
+            other_fields = check_field_responses(other_fields, sizes, "[[field_responses]]")
+            for warning in (found := field_response_restart_warnings(config)):
+                logger.warning("field_responses_unconfirmed", extra={"warning": warning})
+            warnings += found
+        simulator = GeophysicsSimulator(simulator, responses)
     if geophysics is not None:
         if checks:
             geophysics.check_observations(other_fields)
             # Raises when a vintage certainly has none, or every member would fail on
             # the deck's output; the rest (what the text cannot confirm, aliasing) is
             # logged and planned.
-            warnings = [
+            unconfirmed = [
                 *geophysics_restart_warnings(config),
                 *geophysics_deck_warnings(config, geophysics),
+                *geophysics.warnings(),
             ]
-            warnings += geophysics.warnings()
-            for warning in warnings:
+            for warning in unconfirmed:
                 logger.warning("geophysics_unconfirmed", extra={"warning": warning})
+            warnings += unconfirmed
         simulator = GeophysicsSimulator(simulator, geophysics)
     model_error = None if observations is None else build_model_error(config, layout, observations)
     if model_error is not None and checks:
@@ -726,7 +757,8 @@ def attach_parameter_mask(
             "the distance localizations rebuild theirs from geometry on resume, the "
             "per-update and projected ones recompute theirs at every update, and CHOP tapers "
             f'per member. Set [method.localization] name = "adaptive_prior" (with {variable} '
-            "in its unlocalized list for the mask alone)"
+            "in its unlocalized list for the mask alone; with fewer than 10 members also "
+            'options = { threshold = "universal" } or a cutoff)'
         )
     start = 0
     for block in layout.variables:
@@ -791,7 +823,9 @@ def _check_mask_per_key(
         )
 
 
-def check_field_responses(keys: Sequence[DataKey], provided: Mapping[str, int]) -> list[DataKey]:
+def check_field_responses(
+    keys: Sequence[DataKey], provided: Mapping[str, int], source: str = "the simulator"
+) -> list[DataKey]:
     """Check observed field keys against a simulator's own field data.
 
     Returns the field keys of datatypes the simulator does not compute (left to
@@ -817,7 +851,7 @@ def check_field_responses(keys: Sequence[DataKey], provided: Mapping[str, int]) 
             others.append(key)
     problems = [
         f"{datatype}@{time} is observed at {len(observed)} indices ({min(observed)} to "
-        f"{max(observed)}, {len(set(observed))} distinct); the simulator's field has indices "
+        f"{max(observed)}, {len(set(observed))} distinct); {source}'s field has indices "
         f"0 to {provided[datatype] - 1}, each once"
         for (datatype, time), observed in indices.items()
         if sorted(observed) != list(range(provided[datatype]))
@@ -825,7 +859,7 @@ def check_field_responses(keys: Sequence[DataKey], provided: Mapping[str, int]) 
     if problems:
         more = f" (and {len(problems) - 5} more)" if len(problems) > 5 else ""
         raise ConfigError(
-            "observed field data the simulator cannot forecast: " + "; ".join(problems[:5]) + more
+            f"observed field data {source} cannot forecast: " + "; ".join(problems[:5]) + more
         )
     return others
 
@@ -891,14 +925,9 @@ def build_run(
                 )
             if transforms:
                 raise ConfigError("the adjoint update does not support data transforms yet")
-        # A strategy that cannot work with the ensemble's size says so now, not at its
-        # first update (#216: adaptive_rows' default threshold with 7 members).
-        # The same for its localization (a fixed 3/sqrt(N) threshold needs 10 members).
-        strategy = getattr(method, "strategy", None)
-        for part in (strategy, getattr(strategy, "localization", None)):
-            check_members = getattr(part, "check_members", None)
-            if callable(check_members) and config.prior.ensemble_size is not None:
-                check_members(config.prior.ensemble_size)
+        members = _prior_members(config)
+        if members is not None:
+            check_ensemble_size(method, members)
         performance = build_metrics(config)
         plan = build_diagnostics_plan(config, method)
         split, stopping = build_validation(config, observations, method)
@@ -1323,6 +1352,71 @@ def build_geophysics(config: HistoryMatchConfig) -> GeophysicsModel | None:
     return model
 
 
+def build_field_responses(config: HistoryMatchConfig) -> StateResponseModel | None:
+    """Create ``[[field_responses]]``' model from its operators.
+
+    Raises
+    ------
+    ConfigError
+        If an operator is unknown or refuses its options, the simulator's states cannot be
+        read, or it is combined with fidelity levels or the adjoint update.
+    """
+    if not config.field_responses:
+        return None
+    where = "[[field_responses]]"
+    if "levels" in (config.method.options or {}):
+        # A coarse level has other cells than the groups name.
+        raise ConfigError(
+            f"{where} cannot be combined with fidelity levels (a multilevel method): the "
+            "operators read the fine grid's cells"
+        )
+    if (config.method.options or {}).get("sensitivities") or (
+        config.method.strategy is not None
+        and (config.method.strategy.options or {}).get("sensitivities")
+    ):
+        raise ConfigError(f"{where} cannot be combined with the adjoint update")
+    operators: dict[str, FieldOperator] = {}
+    for section in config.field_responses:
+        plugin = section.plugin()
+        try:
+            operators[section.datatype] = field_operators.create(plugin.name, **plugin.options)
+        except PluginError as error:
+            raise ConfigError(f"{where} {section.datatype}: {error}") from error
+        except (TypeError, ValueError) as error:
+            raise ConfigError(f"{where} {section.datatype}: invalid options: {error}") from error
+    return StateResponseModel(
+        operators, _field_response_times(config), case_state_reader(config.simulator.name, where)
+    )
+
+
+def _field_response_times(config: HistoryMatchConfig) -> list[str]:
+    """Return the times ``[[field_responses]]``' datatypes are observed at, in file order."""
+    answered = {section.datatype for section in config.field_responses}
+    return list(dict.fromkeys(f.time for f in config.observations.fields if f.datatype in answered))
+
+
+def field_response_restart_warnings(config: HistoryMatchConfig) -> list[str]:
+    """Check from the deck's text that it writes a restart at each observed time.
+
+    As :func:`geophysics_restart_warnings`; by date, so times in seconds are not checked.
+    A simulator without a deck template writes its states itself: nothing to check.
+
+    Raises
+    ------
+    ConfigError
+        If the deck certainly writes no restart at one, naming what to add.
+    """
+    if not config.field_responses or "deck_template_file" not in config.simulator.options:
+        return []
+    where = "[[field_responses]]"
+    moments = parse_state_times(tuple(_field_response_times(config)))
+    dates = sorted({m for m in moments if isinstance(m, date)})
+    if len(dates) == 0:
+        return [f"{where}: the observed times are seconds, so the deck's restarts are not "
+                "checked before the run (the check is by date)"]  # fmt: skip
+    return _restart_warnings(config, where, dates, "observed time")
+
+
 def case_state_reader(
     simulator: str, consumer: str, capability: str | None = None
 ) -> CaseStateReaderFactory:
@@ -1648,18 +1742,31 @@ def geophysics_restart_warnings(config: HistoryMatchConfig) -> list[str]:
     section = config.geophysics
     if section is None:
         return []
-    options = config.simulator.options
-    template = options.get("deck_template_file")
-    if not isinstance(template, str):
-        return ["[geophysics]: the simulator has no deck_template_file, so the vintages' "
-                "restarts are not checked before the run"]  # fmt: skip
-    schedule = restart_schedule(Path(template), case_folder(options))
     # A difference's baseline is read from its restart as the vintages are.
     vintages = sorted(
         {date.fromisoformat(v) for d in section.data for v in d.vintages}
         | {date.fromisoformat(b) for d in section.data if (b := d.baseline()) is not None}
     )
-    missing = schedule.missing(vintages)
+    return _restart_warnings(config, "[geophysics]", vintages, "vintage")
+
+
+def _restart_warnings(
+    config: HistoryMatchConfig, where: str, dates: Sequence[date], noun: str
+) -> list[str]:
+    """Check the deck's restarts at ``dates``, each a ``noun`` of the section ``where``.
+
+    Raises
+    ------
+    ConfigError
+        If the deck certainly writes none at one of them.
+    """
+    options = config.simulator.options
+    template = options.get("deck_template_file")
+    if not isinstance(template, str):
+        return [f"{where}: the simulator has no deck_template_file, so the {noun}s' "
+                "restarts are not checked before the run"]  # fmt: skip
+    schedule = restart_schedule(Path(template), case_folder(options))
+    missing = schedule.missing(dates)
     notes = "; ".join(schedule.unresolved[:3])
     if missing:
         reported = {t.date() for t in schedule.report_times}
@@ -1672,8 +1779,8 @@ def geophysics_restart_warnings(config: HistoryMatchConfig) -> list[str]:
 
         reasons = [f"{d.isoformat()} ({reason(d)})" for d in missing]
         message = (
-            f"[geophysics]: the deck writes no restart at {', '.join(reasons)}; give each "
-            "vintage a report time (DATES) and a restart there (e.g. RPTRST BASIC=2, a "
+            f"{where}: the deck writes no restart at {', '.join(reasons)}; give each "
+            f"{noun} a report time (DATES) and a restart there (e.g. RPTRST BASIC=2, a "
             "restart at every report time)"
         )
         if not schedule.unresolved:
@@ -1681,11 +1788,11 @@ def geophysics_restart_warnings(config: HistoryMatchConfig) -> list[str]:
         return [f"{message}, as far as its text tells ({notes})"]
     warnings = []
     if schedule.unresolved:
-        warnings.append(f"[geophysics]: the vintages' restarts could not be confirmed from the "
+        warnings.append(f"{where}: the {noun}s' restarts could not be confirmed from the "
                         f"deck's text ({notes}); the run's restart files decide")  # fmt: skip
     if config.simulator.name == "eclipse":
         warnings.append(
-            "[geophysics]: the restarts are checked by OPM Flow's rules (Eclipse's may "
+            f"{where}: the restarts are checked by OPM Flow's rules (Eclipse's may "
             "differ; separate restarts under BASIC=1 alone are refused)"
         )
     return warnings
@@ -2490,6 +2597,10 @@ def build_method(
         # Strategies that scale per state variable (the full update) get the blocks.
         strategy_class = update_strategies.factory(section.strategy.name)
         if "block_sizes" in inspect.signature(strategy_class).parameters:
+            if "block_sizes" in strategy_options and getattr(
+                strategy_class, "sizes_from_layout", False
+            ):
+                raise ConfigError("[method.strategy] block_sizes come from [state]; remove it")
             strategy_options.setdefault("block_sizes", [v.size for v in layout.variables])
         # Strategies whose terms see variables by name and grid (gmac) get them.
         if "state_variables" in inspect.signature(strategy_class).parameters:
@@ -2826,6 +2937,7 @@ def _input_files(config: HistoryMatchConfig) -> dict[str, Path]:
         files["truth"] = config.case.truth_file
     sections = {"simulator": config.simulator, "prior": config.prior.generator}
     sections.update({f"prior.{k}": v for k, v in config.prior.variables.items()})
+    sections.update({f"field_responses.{r.datatype}": r.plugin() for r in config.field_responses})
     for label, section in sections.items():
         for key, value in section.options.items():
             if key.endswith(PATH_OPTION_SUFFIXES) and isinstance(value, str):
@@ -3039,6 +3151,69 @@ def snapshot_text(config: HistoryMatchConfig) -> str:
     return config.model_dump_json(indent=2, exclude=exclude)
 
 
+def sized_priors(config: HistoryMatchConfig) -> dict[str, int | None]:
+    """Members of each variable's generator that gives its own size, in the state's order.
+
+    As ``draw_prior_ensemble``: without [prior] ensemble_size, the generators whose class sets
+    ``needs_ensemble_size = False`` (a stored prior, the default generator's or a variable's
+    own) give the size; variables drawn by [prior.groups] are not theirs. A size is None
+    when it cannot be read from the generator's ``ensemble_file``.
+    """
+    grouped = {name for group in config.prior.groups.values() for name in group.variables}
+    sizes: dict[str, int | None] = {}
+    for variable in config.state.variables:
+        if variable.name in grouped:
+            continue
+        section = config.prior.generator_for(variable.name)
+        if section.name not in priors.names():
+            continue
+        if getattr(priors.factory(section.name), "needs_ensemble_size", True):
+            continue
+        stored = section.options.get("ensemble_file")
+        sizes[variable.name] = (
+            None
+            if stored is None
+            else stored_members(Path(str(stored)), str(section.options.get("key") or variable.name))
+        )
+    return sizes
+
+
+def check_ensemble_size(method: object, members: int) -> None:
+    """Refuse a method that cannot work with ``members``, before anything is simulated.
+
+    Its strategy (#216: adaptive_rows' default threshold with 7 members), their localization
+    (a fixed ``3/sqrt(N)`` needs 10) and CHOP's, for its hyper-parameters, which is made only
+    at the start.
+
+    Raises
+    ------
+    ConfigError
+        Naming the section and the way out.
+    """
+    strategy = getattr(method, "strategy", None)
+    for part, section in (
+        (method, "[method.options]"),
+        (strategy, "[method.strategy]"),
+        (getattr(strategy, "localization", None), "[method.localization]"),
+    ):
+        check_members = getattr(part, "check_members", None)
+        if callable(check_members):
+            try:
+                check_members(members)
+            except ValueError as error:
+                raise ConfigError(f"{section}: {error}") from error
+
+
+def _prior_members(config: HistoryMatchConfig) -> int | None:
+    """Members a run starts with: ``[prior] ensemble_size``, or the stored prior's own number.
+
+    ``None`` when neither says so (a stored file that cannot be read is refused when it is).
+    """
+    if config.prior.ensemble_size is not None:
+        return config.prior.ensemble_size
+    return next((n for n in sized_priors(config).values() if n is not None), None)
+
+
 def snapshot_config(run_dir: RunDirectory) -> HistoryMatchConfig:
     """Read the configuration a run was started with (``config.json``).
 
@@ -3052,6 +3227,13 @@ def snapshot_config(run_dir: RunDirectory) -> HistoryMatchConfig:
     """
     try:
         raw = json.loads(run_dir.config_text())
+        version = run_dir.snapshot_version()
+        if version > SNAPSHOT_VERSION:
+            # Its unset options mean what that APEX's defaults were, which this one lacks.
+            raise ConfigError(
+                f"{run_dir.path} was started by a newer APEX (run snapshot version {version}, "
+                f"this one reads up to {SNAPSHOT_VERSION}): read or continue it with that version"
+            )
         if isinstance(raw, dict) and "case" not in raw:
             raw["case"] = {"kind": "real"}
         if isinstance(raw, dict) and run_dir.snapshot_version() < 2:
@@ -3066,6 +3248,8 @@ def snapshot_config(run_dir: RunDirectory) -> HistoryMatchConfig:
             _migrate_taper_storage(raw)
         if isinstance(raw, dict) and run_dir.snapshot_version() < 8:
             _migrate_run_files(raw)
+        if isinstance(raw, dict) and run_dir.snapshot_version() < 9:
+            _migrate_localization_threshold(raw)
         return HistoryMatchConfig.model_validate(raw)
     except (OSError, ValueError, ValidationError) as error:
         raise ConfigError(
@@ -3104,6 +3288,71 @@ def _migrate_damping_reduction(raw: dict[str, Any]) -> None:
 
 #: The prior adaptive localization's names (``localizations``), whose taper options changed.
 _PRIOR_ADAPTIVE = ("adaptive", "adaptive_prior")
+
+
+#: The adaptive localizations' default thresholds before snapshot version 9.
+_ESTIMATED_THRESHOLDS: Mapping[str, Mapping[str, object]] = {
+    "adaptive": {"threshold": "universal"},
+    "adaptive_prior": {"threshold": "universal"},
+    "adaptive_per_update": {"threshold": "universal"},
+    "adaptive_projected": {"threshold": "adaptive", "cutoff": 0.3},
+}
+
+#: The strategies that select data with ``adaptive_prior`` when no localization is given.
+_LOCAL_ANALYSES = ("local_analysis", "local_rlmmac")
+
+
+def _migrate_localization_threshold(raw: dict[str, Any]) -> None:
+    """Keep the estimated threshold of a snapshot older than 2026-12-16 (version 9).
+
+    Its noise level counted every row, constant ones too: ``noise_rows = "all"``.
+
+    The adaptive localizations' threshold is ``3/sqrt(N)`` by default since
+    (10). Every localization of the method that left its threshold to the default is pinned to
+    the old one, as :func:`_migrate_taper_storage` pins the taper's storage, and so is the one
+    a local analysis without ``[method.localization]`` makes for itself.
+    """
+    pinned = 0
+    method = raw.get("method")
+    if isinstance(method, dict) and method.get("localization") is None:
+        strategy = method.get("strategy")
+        name = strategy.get("name") if isinstance(strategy, dict) else strategy
+        if name in _LOCAL_ANALYSES:
+            # The strategy's own default, named, for the walk below to pin.
+            method["localization"] = {
+                "name": "adaptive_prior",
+                "options": {"taper": "hard", "taper_storage": "dense", "block_rows": 0},
+            }
+
+    def pin(section: object) -> object:
+        nonlocal pinned
+        if isinstance(section, str) and section in _ESTIMATED_THRESHOLDS:
+            section = {"name": section}
+        if isinstance(section, dict) and section.get("name") in _ESTIMATED_THRESHOLDS:
+            options = section.get("options") or {}
+            if isinstance(options, dict):
+                section["options"] = {
+                    **_ESTIMATED_THRESHOLDS[section["name"]], "noise_rows": "all", **options,
+                }  # fmt: skip
+                pinned += 1
+        return section
+
+    def walk(node: object) -> None:
+        if isinstance(node, dict):
+            for key, value in list(node.items()):
+                if key in ("localization", "hyper_localization"):
+                    node[key] = pin(value)
+                walk(node[key])
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    walk(method)
+    if pinned:
+        logger.debug(
+            "run from before 2026-12-16: its adaptive localization keeps the estimated threshold",
+            extra={"event": "snapshot_migrated", "threshold": "estimated"},
+        )
 
 
 def _migrate_run_files(raw: dict[str, Any]) -> None:

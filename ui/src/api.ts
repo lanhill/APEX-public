@@ -208,6 +208,8 @@ export interface SurrogateDatatypeGate {
   error: number | null;
   tolerance: number;
   passed: boolean;
+  /** Absent: the verdict needs it; false: measured only. */
+  required?: boolean;
 }
 
 /** A surrogate build's summary (GET /v1/surrogates/summary): its runs, gate and timings. */

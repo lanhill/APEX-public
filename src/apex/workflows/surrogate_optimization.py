@@ -93,6 +93,7 @@ from apex.algorithms.surrogates.gate import gate
 from apex.core.errors import SurrogateDomainError, WorkflowError
 from apex.core.simulation import Simulator
 from apex.core.surrogates import SurrogateInputs, SurrogateModel
+from apex.core.warn_once import once_per_operation
 from apex.domain.surrogate import (
     DomainExtent,
     GateResult,
@@ -782,6 +783,7 @@ class SurrogateObjective:
             }
         return extra
 
+    @once_per_operation()
     def _refit(self, optimizer: OptimizerBase) -> dict[str, Any]:
         """Fit the model again on the simulator's rows (see the module docstring).
 

@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import numpy as np
 from numpy.typing import NDArray
 
-__all__ = ["PHASES", "STATIC", "WellSchedule", "feature_names"]
+__all__ = ["PHASES", "STATIC", "ProducerControls", "WellSchedule", "feature_names"]
 
 #: Static features (INIT), per perforated block.
 STATIC = ("DX", "DY", "DZ", "PERMX", "PERMY", "PERMZ", "PORO")
@@ -77,3 +77,26 @@ class WellSchedule:
     def n_features(self, phases: Sequence[str] = ("oil", "water")) -> int:
         """Return the input features per report time: every feature at every block."""
         return len(feature_names(phases)) * len(self.blocks)
+
+
+@dataclass(frozen=True)
+class ProducerControls:
+    """A history producer's liquid-rate target and BHP floor at each report step.
+
+    Read from a deck's schedule by :func:`apex.simulation.model_error.producer_controls`;
+    another source (a simulator's input, a control schedule) may fill it too.
+
+    Attributes
+    ----------
+    name
+        The well.
+    liquid_target
+        ``(n_steps,)``: its ``WCONHIST`` oil plus water rate at each report step, in the
+        deck's surface rate unit (sm3/day or stb/day); 0 while it has none.
+    bhp_floor
+        ``(n_steps,)``: its BHP limit, one atmosphere in the deck's pressure unit.
+    """
+
+    name: str
+    liquid_target: NDArray[np.float64]
+    bhp_floor: NDArray[np.float64]

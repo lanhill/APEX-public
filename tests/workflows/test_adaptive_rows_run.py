@@ -88,3 +88,12 @@ def test_too_few_members_for_the_default_threshold_are_refused_when_validated(
         ensemble_size=7,
     )
     composition.build_run(composition.load_config(explicit.config))  # a threshold given: fine
+
+
+def test_the_variables_sizes_come_from_the_state(linear_case: Callable[..., Case]) -> None:
+    case = linear_case(
+        method='name = "esmda"\noptions = { inflation = [4, 4, 4, 4] }\n'
+        'strategy = { name = "adaptive_rows", options = { block_sizes = [1] } }',
+    )
+    with pytest.raises(ConfigError, match=r"block_sizes come from \[state\]"):
+        composition.build_run(composition.load_config(case.config))

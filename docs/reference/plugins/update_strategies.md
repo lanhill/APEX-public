@@ -20,9 +20,10 @@ name = "adaptive_rows"
 
 | option | type | default | description |
 |---|---|---|---|
+| `block_sizes` | array or null | | Sizes of the state variables (set from the state layout), for the universal threshold; one block without them. |
 | `energy` | number | 0.98 | Fraction of the singular-value sum of each group's whitened data anomalies kept, in `(0, 1]` (default 0.98, as `approx`). |
 | `max_batch_mb` | number | 256.0 | Memory budget of one batch's `(rows, n_data)` correlations. |
-| `threshold` | number or null | | Correlation threshold in `[0, 1)`; default `3 / sqrt(N)` (refused when that is 1 or more, below 10 members). |
+| `threshold` | number or null | | Correlation threshold in `[0, 1)`; default `3 / sqrt(N)`, which needs at least 10 members to start (if failed members leave fewer, the universal threshold is used). |
 
 Methods that take it: `es`, `esmda`, `gn_enrml`, `lm_enrml`.
 
@@ -69,9 +70,10 @@ name = "ert_adaptive"
 
 | option | type | default | description |
 |---|---|---|---|
+| `block_sizes` | array or null | | Sizes of the state variables (set from the state layout), for the universal threshold; one block without them. |
 | `max_batch_mb` | number | 256.0 | Memory budget of one batch of state rows. |
 | `n_jobs` | integer | 1 | Worker processes of the library's per-row-pattern inversions (default 1: the analysis stays within the run's own core). |
-| `threshold` | number or null | | Correlation threshold; default ERT's `3 / sqrt(N)`, which keeps nothing below ten members (refused there). |
+| `threshold` | number or null | | Correlation threshold; default ERT's `3 / sqrt(N)`, which keeps nothing below 10 members: a run needs as many to start, and if failed members leave fewer, APEX's universal threshold is used instead (ERT would not update then). |
 | `truncation` | number | 0.99 | Fraction of the singular values kept in the inversion, in `(0, 1]`. |
 
 Methods that take it: `es`, `esmda`, `gn_enrml`.

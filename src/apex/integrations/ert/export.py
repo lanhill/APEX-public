@@ -368,6 +368,11 @@ def _check_exportable(config: object) -> None:
             "it has geophysical data ([geophysics]): ERT's forward model would run "
             "the simulator alone, without the geophysical forward model"
         )
+    if config.field_responses:
+        problems.append(
+            "it has field data computed from the simulator's states ([[field_responses]], ADR "
+            "0082): ERT's forward model would run the simulator alone, without them"
+        )
     if config.surrogate is not None:
         problems.append(
             "it forecasts with a surrogate ([surrogate]): ERT's forward model would "

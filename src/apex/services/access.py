@@ -401,6 +401,7 @@ class Access:
         from apex.services.plugins import geophysics_sections  # composition: heavy import
 
         used += [(r, s.name) for r, s in geophysics_sections(config)]
+        used += [("field_operators", r.operator) for r in config.field_responses]
         used += [("metrics", m.name) for m in config.metrics or [] if m.name != "data_mismatch"]
         return sorted({f"{r}:{n}" for r, n in used if not self.plugin(r, n)})
 

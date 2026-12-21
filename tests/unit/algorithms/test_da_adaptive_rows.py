@@ -11,6 +11,7 @@ from numpy.typing import NDArray
 
 from apex.algorithms.data_assimilation import AdaptiveRowsUpdate, update_strategies
 from apex.algorithms.data_assimilation.data_error import DataErrorCovariance
+from apex.algorithms.data_assimilation.localization import derangement
 
 type Problem = tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64],
                      DataErrorCovariance]  # fmt: skip
@@ -107,12 +108,64 @@ def test_rows_without_spread_or_selection_are_not_updated_and_batches_agree() ->
 
 
 def test_the_default_threshold_needs_ten_members() -> None:
-    state, predicted, perturbed, error = _problem(5, n=8)
     with pytest.raises(ValueError, match="3/sqrt"):
-        AdaptiveRowsUpdate().step(state, predicted, perturbed, error)
+        AdaptiveRowsUpdate().check_members(8)
     assert isinstance(update_strategies.create("adaptive_rows"), AdaptiveRowsUpdate)
     with pytest.raises(ValueError, match="threshold"):
         AdaptiveRowsUpdate(threshold=1.0)
+
+
+def _universal_mask(
+    state: np.ndarray, predicted: np.ndarray, blocks: list[int], seed: int
+) -> np.ndarray:
+    """The selection of the universal threshold, written out: constant rows left out."""
+    order = derangement(np.random.default_rng(seed), state.shape[1])
+    n_state = state.shape[0]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        corr = np.abs(np.corrcoef(state, predicted)[:n_state, n_state:])
+        shuffled = np.abs(np.corrcoef(state[:, order], predicted)[:n_state, n_state:])
+    mask = np.zeros(corr.shape, dtype=bool)
+    start = 0
+    for size in blocks:
+        rows = start + np.flatnonzero(np.ptp(state[start : start + size], axis=1) > 0)
+        level = np.sqrt(2 * np.log(rows.size)) * np.median(shuffled[rows], axis=0) / 0.6745
+        mask[rows] = corr[rows] > level
+        start += size
+    return mask
+
+
+@pytest.mark.parametrize("name", ["adaptive_rows", "ert_adaptive"])
+def test_below_ten_members_the_universal_threshold_selects(
+    name: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """When failed members leave fewer: per variable, in batches too, warned about once."""
+    blocks = [12, 1, 7]
+    state, predicted, perturbed, error = _problem(5, n_state=20, n=9)
+    state[3:8] = 0.5
+    if name == "ert_adaptive":
+        pytest.importorskip("iterative_ensemble_smoother")
+    options = {"truncation": 1.0} if name == "ert_adaptive" else {"energy": 1.0}
+    strategy = update_strategies.create(name, block_sizes=blocks, **options)
+    batched = update_strategies.create(name, block_sizes=blocks, max_batch_mb=1e-4, **options)
+    mask = _universal_mask(state, predicted, blocks, 3)
+    assert 0 < mask.sum() < mask.size
+    expected = np.zeros_like(state)
+    for row in np.flatnonzero(mask.any(axis=1)):
+        data = np.flatnonzero(mask[row])
+        own = DataErrorCovariance.diagonal(error.values[data])
+        one = AdaptiveRowsUpdate(energy=1.0, threshold=0.0)
+        expected[row] = one.step(state[[row]], predicted[data], perturbed[data], own)[0]
+    for each in (strategy, batched, strategy):
+        step = each.step(state, predicted, perturbed, error, rng=np.random.default_rng(3))
+        np.testing.assert_allclose(step, expected, rtol=1e-8, atol=1e-10)
+    told = [r for r in caplog.records if "9 members are left" in r.getMessage()]
+    assert len(told) == 2  # one per strategy
+    with pytest.raises(ValueError, match="random generator"):
+        strategy.step(state, predicted, perturbed, error)
+    rng = np.random.default_rng(3)  # ten members or more draw nothing
+    state, predicted, perturbed, error = _problem(5, n_state=20, n=12)
+    strategy.step(state, predicted, perturbed, error, rng=rng)
+    assert rng.random() == np.random.default_rng(3).random()
 
 
 class _Recorder:

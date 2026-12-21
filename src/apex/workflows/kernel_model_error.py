@@ -25,7 +25,8 @@ import datetime as dt
 import itertools
 import json
 import logging
-from collections.abc import Mapping, Sequence
+import math
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -33,6 +34,12 @@ from typing import Literal
 import numpy as np
 from numpy.typing import NDArray
 
+from apex.algorithms.model_error.control_aware import (
+    ControlAwareTransform,
+    bounded_shift,
+    check_options,
+    unbounded_value,
+)
 from apex.algorithms.model_error.kernel import (
     GroupInitialization,
     GroupInputs,
@@ -58,6 +65,7 @@ from apex.simulation.model_error import (
     well_features,
     well_schedules,
 )
+from apex.workflows.control_aware import DeckControlAware
 
 __all__ = ["KernelRBFModel"]
 
@@ -68,6 +76,8 @@ ShutWells = Literal["zero", "ignore"]
 OutputScale = Literal["observed", "none"]
 BlockWeights = Literal["kh", "equal"]
 Placement = Literal["lhs", "linspace"]
+#: How the kernel sums correct the simulated data.
+Correction = Literal["additive", "control_aware"]
 
 PRODUCER_DATA = ("WOPR", "WBHP", "WWCT")
 INJECTOR_DATA = ("WBHP",)
@@ -179,6 +189,22 @@ class KernelRBFModel:
     mask
         Declare each model's data to the localization (``MaskingModel``): a well's
         parameters act on its own data, output ``k``'s weights on output ``k`` only.
+    correction
+        ``"additive"`` (default): ``r = u k``. ``"control_aware"``:
+        the kernel sum ``k`` becomes the bounded shift ``r' = c tanh(k)`` of its type, and
+        ``y`` is ``pg_lstm``'s control-aware correction of the run's ``g``
+        (:class:`~apex.algorithms.model_error.control_aware.ControlAwareTransform`: the
+        deck's history controls, the producers' states, shut wells, the reachability
+        check, the oil rate following the water cut in the mask). Well inputs only, with
+        ``output_scale = "none"`` and without ``observed``; on a deck simulator's runs.
+    bound_scale_wopr, bound_scale_wwct, bound_scale_wbhp, bound_scale_wbhp_injector
+        ``"control_aware"``: each type's bound ``c``, as ``pg_lstm``'s, with its defaults.
+    floor_tolerance, target_tolerance, reach_sigmas
+        ``"control_aware"``: as ``pg_lstm``'s, with its defaults.
+    start_clip
+        ``"control_aware"``: ``rho`` in ``(0, 1)``; the start fits each anchor's ``k =
+        artanh(r' / c)`` with ``|r' / c|`` clipped to ``rho`` (0.99: ``|k| <= 2.65``), where
+        ``r'`` reproduces the member's observation from its own ``g``.
     state_variable
         The state variable holding ``eta``.
 
@@ -228,6 +254,15 @@ class KernelRBFModel:
         shut_wells: ShutWells = "zero",
         mask: bool = True,
         state_variable: Text = "kernel_params",
+        correction: Correction = "additive",
+        bound_scale_wopr: float = math.log(2.0),
+        bound_scale_wwct: float = math.log(2.0),
+        bound_scale_wbhp: float = 0.05,
+        bound_scale_wbhp_injector: float | None = None,
+        floor_tolerance: float = 1e-3,
+        target_tolerance: float = 1e-3,
+        reach_sigmas: float = 3.0,
+        start_clip: float = 0.99,
     ) -> None:
         _choice("inputs", inputs, MODES)
         _choice("shut_wells", shut_wells, ("zero", "ignore"))
@@ -239,6 +274,35 @@ class KernelRBFModel:
         _choice("init_layout", init_layout, ("interleaved", "consistent"))
         _choice("initial", initial, ("anchor", "prior"))
         _choice("scales", scales, ("per_axis", "per_centre"))
+        _choice("correction", correction, ("additive", "control_aware"))
+        self.correction: Correction = correction
+        self._deck_control: DeckControlAware | None = None
+        self.start_clip = float(start_clip)
+        if correction == "additive":
+            if bound_scale_wbhp_injector is not None:
+                raise ValueError(
+                    "kernel_rbf: bound_scale_wbhp_injector bounds control_aware's injector BHP "
+                    "shift; it has no effect with correction = 'additive'"
+                )
+        else:
+            if inputs == "state":
+                raise ValueError(
+                    "kernel_rbf: correction = 'control_aware' corrects well data: give "
+                    "inputs = 'well_blocks' or 'well_block_means'"
+                )
+            if output_scale != "none":
+                raise ValueError(
+                    "kernel_rbf: correction = 'control_aware' bounds each shift by its "
+                    "bound_scale_*, not by u: set output_scale = 'none'"
+                )
+            if observed:
+                raise ValueError(
+                    "kernel_rbf: correction = 'control_aware' evaluates the kernel at every "
+                    "report time (the oil rate follows the water cut's shift), where no "
+                    "observation may be: observed = true is refused"
+                )
+            if not 0 < self.start_clip < 1:
+                raise ValueError(f"kernel_rbf: start_clip must be in (0, 1), got {start_clip}")
         if int(n_centres) < 1 or int(lags) < 0 or int(neighbours) < 1:
             raise ValueError("kernel_rbf: n_centres and neighbours must be >= 1, lags >= 0")
         if not anchor_b > 0 or locality_threshold < 0:
@@ -317,6 +381,30 @@ class KernelRBFModel:
         self._size_groups(
             [(w.name, w.outputs, w) for w in self.wells],
         )
+        if correction == "control_aware":
+            scales_c = {
+                "WOPR": float(bound_scale_wopr),
+                "WWCT": float(bound_scale_wwct),
+                "WBHP": float(bound_scale_wbhp),
+            }
+            check_options(
+                "kernel_rbf", self.well_specs, scales_c, floor_tolerance, target_tolerance,
+                reach_sigmas,
+            )  # fmt: skip
+            if bound_scale_wbhp_injector is not None:
+                check_options("kernel_rbf", [], {"WBHP_injector": float(bound_scale_wbhp_injector)},
+                              floor_tolerance, target_tolerance, reach_sigmas)  # fmt: skip
+            transform = ControlAwareTransform(
+                "kernel_rbf",
+                self.wells,
+                scales_c,
+                bound_scale_wbhp_injector,
+                floor_tolerance,
+                target_tolerance,
+                reach_sigmas,
+                self.report_dates,
+            )
+            self._deck_control = DeckControlAware(transform, self.report_steps, files)
 
     # ------------------------------------------------------------------ layout
 
@@ -359,11 +447,47 @@ class KernelRBFModel:
 
     @property
     def summary_vectors(self) -> list[tuple[str, str]]:
-        """Every well's ``WBHP`` (``PRESS_DIFF``), and its outputs with ``simulated``."""
+        """Every well's ``WBHP`` (``PRESS_DIFF``), and its outputs with ``simulated``.
+
+        With ``"control_aware"`` also every producer's ``WOPR`` and ``WWCT``, the base ``g``.
+        """
         vectors = [("WBHP", w.name) for w in self.wells]
         if self.simulated:
             vectors += [(o, w.name) for w in self.wells for o in w.outputs if o != "WBHP"]
+        if self._deck_control is not None:
+            vectors += [v for v in self._deck_control.summary_vectors if v not in vectors]
         return vectors
+
+    # ------------------------------------------------------------------ control-aware
+
+    @property
+    def control_aware(self) -> bool:
+        """Whether the correction is ``"control_aware"``."""
+        return self._deck_control is not None
+
+    @property
+    def needs_case_summary(self) -> bool:
+        """Whether the residuals read the run's summary vectors (a deck run's, not a proxy's)."""
+        return self.control_aware
+
+    def _deck(self) -> DeckControlAware:
+        assert self._deck_control is not None  # control_aware
+        return self._deck_control
+
+    def check_simulator(self, name: str, options: dict[str, object]) -> None:
+        """Read the deck's history controls for ``"control_aware"`` (nothing otherwise).
+
+        Raises
+        ------
+        ValueError
+            As :meth:`~apex.workflows.control_aware.DeckControlAware.check_simulator`.
+        """
+        if self._deck_control is not None:
+            self._deck_control.check_simulator(name, options)
+
+    def use_history_settings(self, unit_system: str, history_control: Sequence[str]) -> None:
+        """Read each producer's target and floor from the schedule (``"control_aware"``)."""
+        self._deck().use_history_settings(unit_system, history_control)
 
     def use_case_state_reader(self, reader: CaseStateReaderFactory) -> None:
         """Read each case through the simulator's case-state reader."""
@@ -419,6 +543,8 @@ class KernelRBFModel:
                     )
                 scales[(group.name, output)] = scale
         self._scales = scales
+        if self._deck_control is not None:
+            self._deck_control.transform.check_reachable(observations)
 
     def residual_keys(self, keys: Sequence[DataKey]) -> list[DataKey]:
         """Return the residual key ``MEC:<type>`` of each key a model covers."""
@@ -439,8 +565,10 @@ class KernelRBFModel:
         """Return which data each parameter can affect, ``(n_params, len(keys))``.
 
         A model's parameters act on its own data only; output ``k``'s weights on output
-        ``k``'s data only, the scales on every output of the model. Exact up to zeros
-        (shut-in times, dropped axes), which the mask may keep true.
+        ``k``'s data only (with ``"control_aware"`` a producer's ``WOPR`` also on its
+        ``WWCT``'s weights), the scales on every output of the model. Exact up to zeros
+        (shut-in times, dropped axes, outputs a producer's state leaves as simulated), which
+        the mask may keep true.
         """
         mask = np.zeros((self.n_params, len(keys)), dtype=bool)
         for i, key in enumerate(keys):
@@ -450,7 +578,16 @@ class KernelRBFModel:
             g, k = found
             group = self.groups[g]
             n_cp = group.layout.n_centres
-            mask[group.start + k * n_cp : group.start + (k + 1) * n_cp, i] = True
+            heads = [k]
+            if self._deck_control is not None and group.well is not None:
+                # Revision 3: the oil rate follows the corrected water cut, so a WOPR
+                # datum is also the water cut's weights' (ControlAwareTransform.drivers).
+                heads = [
+                    group.outputs.index(o)
+                    for o in self._deck_control.transform.drivers(group.well, group.outputs[k])
+                ]
+            for head in heads:
+                mask[group.start + head * n_cp : group.start + (head + 1) * n_cp, i] = True
             mask[group.start + group.layout.n_weights : group.rows.stop, i] = True
         return mask
 
@@ -465,7 +602,8 @@ class KernelRBFModel:
         """Return the inputs the iteration-0 forecast answers.
 
         Well modes: each well's raw block features ``MEC:X<j>:<well>`` at every report date
-        (and with ``simulated`` its outputs ``MEC:G:<type>:<well>``); ``"state"``: each
+        (and with ``simulated`` its outputs ``MEC:G:<type>:<well>``; with ``"control_aware"``
+        the base ``g`` of every well, ``MEC:G:<type>:<well>``); ``"state"``: each
         covered datum's input row ``MEC:X<j>:<type>`` at the datum's time and index.
         """
         found: list[DataKey] = []
@@ -488,10 +626,17 @@ class KernelRBFModel:
                     DataKey(date, f"{RESIDUAL_PREFIX}{INPUT_PREFIX}{j}:{well.name}")
                     for j in range(width)
                 ]
-                if self.simulated:
+                if self.simulated and not self.control_aware:
                     found += [
                         DataKey(date, f"{RESIDUAL_PREFIX}{SIMULATED_PREFIX}{o}:{well.name}")
                         for o in well.outputs
+                    ]
+                if self.control_aware:
+                    # The base g of the transforms (a superset of simulated's outputs).
+                    found += [
+                        DataKey(date, f"{RESIDUAL_PREFIX}{SIMULATED_PREFIX}{t}:{name}")
+                        for t, name in self._deck().transform.base_keys
+                        if name == well.name
                     ]
         return found
 
@@ -594,6 +739,13 @@ class KernelRBFModel:
         rows = {k: i for i, k in enumerate(observations.keys)}
         held = set(assimilated)
         context = _Context(self, observations, simulated, inputs)
+        start: tuple[dict[DataKey, NDArray[np.float64]], dict[DataKey, NDArray[np.bool_]]] = (
+            {},
+            {},
+        )
+        if self.control_aware:
+            covered = [k for k in observations.keys if k in held and self._group_of(k)]
+            start = self._start_targets(context, covered)
         modes: list[Inputs] = [self.inputs]
         if self.inputs == "well_blocks" and self.fallback:
             modes.append("well_block_means")
@@ -618,17 +770,27 @@ class KernelRBFModel:
                         f"kernel_rbf: {group.name}'s input {self._axis_name(group, mode, axis)} "
                         f"at {datums[d]} is not finite in member {ids[j]} (of {len(bad)} values)"
                     )
-                g_rows = simulated[[rows[k] for k in datums]]
-                scale = np.array([self._scales[(group.name, group.outputs[k])] for k in outputs])
-                observed = np.array([self._observed[k] for k in datums])
-                targets = (observed[:, None] - g_rows) / scale[:, None]
-                eligible = np.array(
-                    [
-                        not self._shut(group, group.outputs[o], self._time(k))
-                        if group.well is not None else True
-                        for k, o in zip(datums, outputs, strict=True)
-                    ]
-                )  # fmt: skip
+                eligible: NDArray[np.bool_]
+                if self.control_aware:
+                    # Revision 3: each member's k reproducing its observation from its own
+                    # g, per (datum, member); no target where none reaches it or none acts.
+                    targets = np.array([start[0][k] for k in datums])
+                    eligible = np.isfinite(targets)
+                    targets = np.where(eligible, targets, 0.0)
+                else:
+                    g_rows = simulated[[rows[k] for k in datums]]
+                    scale = np.array(
+                        [self._scales[(group.name, group.outputs[k])] for k in outputs]
+                    )
+                    observed = np.array([self._observed[k] for k in datums])
+                    targets = (observed[:, None] - g_rows) / scale[:, None]
+                    eligible = np.array(
+                        [
+                            not self._shut(group, group.outputs[o], self._time(k))
+                            if group.well is not None else True
+                            for k, o in zip(datums, outputs, strict=True)
+                        ]
+                    )  # fmt: skip
                 init = initialize_group(
                     GroupInputs(
                         inputs=x,
@@ -669,11 +831,150 @@ class KernelRBFModel:
             parameters[group.rows] = init.eta
         for message in self.inactive_messages(record):
             logger.warning(message, extra={"event": "kernel_rbf_inactive"})
+        if self.control_aware and self.options.initial == "anchor":
+            record["start_clip"] = self._clip_record(groups_init, start)
         record["axes_kept"] = {
             group.name: int(init.axes.size)
             for group, init in zip(self.groups, groups_init, strict=True)
         }
         return ModelInitialization(np.ascontiguousarray(parameters), self._arrays(), record)
+
+    def _start_targets(
+        self, context: "_Context", covered: Sequence[DataKey]
+    ) -> tuple[dict[DataKey, NDArray[np.float64]], dict[DataKey, NDArray[np.bool_]]]:
+        """Return each covered datum's start ``k`` per member, and where it was clipped.
+
+        The shift ``r'`` with which the control-aware correction of the
+        member's own ``g`` gives the observation
+        (:meth:`~apex.algorithms.model_error.control_aware.ControlAwareTransform.shifts_reproducing`),
+        then ``k = artanh(r' / c)`` with ``|r' / c|`` clipped to ``start_clip``. Both are
+        ``(N,)`` per datum; ``k`` is NaN where no shift reaches the observation or none acts
+        (a shut producer's rates, the oil rate on its target, the BHP at the floor).
+
+        The oil rate's target at the floor is its share of the liquid room at the water cut
+        the member's start reaches: where the water cut's own target was clipped, that is
+        not the observed one, so the oil rate's is taken at the clipped water cut's value
+        (a second inversion, with the observed water cuts replaced by those reached).
+        """
+        transform = self._deck().transform
+        n_steps = len(self.report_dates)
+        observed: dict[str, NDArray[np.float64]] = {}
+        by_type: dict[str, list[tuple[DataKey, int]]] = {}
+        for key in covered:
+            series = observed.setdefault(key.datatype, np.full(n_steps, np.nan))
+            series[self._time(key)] = self._observed[key]
+            by_type.setdefault(key.datatype, []).append((key, self._time(key)))
+        wells = {w.name: w for w in self.wells}
+        n_ok = context.values.shape[1]
+        values = {key: np.full(n_ok, np.nan) for key in covered}
+        clipped = {key: np.zeros(n_ok, dtype=bool) for key in covered}
+        for j in range(n_ok):
+            g = context.base(j)
+            shifts = transform.shifts_reproducing(g, observed)
+            starts: dict[str, tuple[NDArray[np.float64], NDArray[np.bool_]]] = {}
+            for datatype in observed:
+                output, _, name = datatype.partition(":")
+                scale = transform.bound_scale(wells[name], output)
+                starts[datatype] = unbounded_value(shifts[datatype], scale, self.start_clip)
+            reached = self._reached_water_cuts(transform, g, observed, starts, wells, label=j)
+            if reached is not None:
+                again = transform.shifts_reproducing(g, reached)
+                for datatype in observed:
+                    output, _, name = datatype.partition(":")
+                    if output == "WOPR":
+                        scale = transform.bound_scale(wells[name], output)
+                        starts[datatype] = unbounded_value(again[datatype], scale, self.start_clip)
+            for datatype, (k, cut) in starts.items():
+                for key, t in by_type[datatype]:
+                    values[key][j], clipped[key][j] = k[t], cut[t]
+        return values, clipped
+
+    def _reached_water_cuts(
+        self,
+        transform: ControlAwareTransform,
+        g: Mapping[str, NDArray[np.float64]],
+        observed: Mapping[str, NDArray[np.float64]],
+        starts: Mapping[str, tuple[NDArray[np.float64], NDArray[np.bool_]]],
+        wells: Mapping[str, WellSchedule],
+        label: int,
+    ) -> dict[str, NDArray[np.float64]] | None:
+        """Return ``observed`` with each clipped water-cut target replaced by the value reached.
+
+        ``None`` where no water-cut target was clipped (the first inversion stands). The
+        value reached is the forward correction of ``g`` by the clipped shift
+        ``c tanh(k)`` (:meth:`ControlAwareTransform.residuals`).
+        """
+        wct_shifts: dict[str, NDArray[np.float64]] = {}
+        any_cut = False
+        for datatype, (k, cut) in starts.items():
+            output, _, name = datatype.partition(":")
+            if output != "WWCT":
+                continue
+            any_cut = any_cut or bool(np.any(cut))
+            wct_shifts[datatype] = np.where(
+                np.isfinite(k), bounded_shift(k, transform.bound_scale(wells[name], output)), 0.0
+            )
+        if not any_cut:
+            return None
+        residuals = transform.residuals(g, wct_shifts, f"member {label}")
+        reached = dict(observed)
+        for datatype, shift in wct_shifts.items():
+            y = observed[datatype]
+            reached[datatype] = np.where(
+                np.isfinite(y) & (shift != 0.0), g[datatype] + residuals[datatype], y
+            )
+        return reached
+
+    def _clip_record(
+        self,
+        groups_init: Sequence[GroupInitialization],
+        start: tuple[Mapping[DataKey, NDArray[np.float64]], Mapping[DataKey, NDArray[np.bool_]]],
+    ) -> dict[str, dict[str, int]]:
+        """Return per data type how many anchors (and targets) the start clipped (rev. 3).
+
+        ``anchors``: the (output, member) anchors drawn; ``anchors_clipped``: those whose
+        target was clipped to ``start_clip``; ``members_unanchored``: members of an anchored
+        output with no target of their own (their ``c0 = 0``; a wholly unanchored output is
+        in the record's ``unanchored``); ``targets`` and ``targets_clipped``: every
+        (datum, member) pair with a target. Logged, and kept in the initialization record.
+        """
+        values, clipped = start
+        counts: dict[str, dict[str, int]] = {}
+        fields = ("anchors", "anchors_clipped", "members_unanchored", "targets", "targets_clipped")
+        # The covered keys in the observations' order: each group's datums, as initialize's.
+        covered = list(values)
+        for g, (group, init) in enumerate(zip(self.groups, groups_init, strict=True)):
+            datums = [k for k in covered if (found := self._group_of(k)) and found[0] == g]
+            for key in datums:
+                entry = counts.setdefault(key.datatype.partition(":")[0], dict.fromkeys(fields, 0))
+                entry["targets"] += int(np.count_nonzero(np.isfinite(values[key])))
+                entry["targets_clipped"] += int(np.count_nonzero(clipped[key]))
+            if not datums or init.anchors.size == 0:
+                continue
+            for k_out, output in enumerate(group.outputs):
+                entry = counts.setdefault(output, dict.fromkeys(fields, 0))
+                if k_out in init.unanchored:
+                    continue  # counted by the record's "unanchored"
+                for datum, source in init.anchors[k_out]:
+                    if datum < 0:
+                        entry["members_unanchored"] += 1
+                        continue
+                    entry["anchors"] += 1
+                    entry["anchors_clipped"] += int(clipped[datums[datum]][source])
+        for output, entry in sorted(counts.items()):
+            logger.info(
+                "kernel_rbf control_aware start: %s: %d of %d anchors clipped to start_clip = %g, "
+                "%d members without an anchor (c0 = 0) (%d of %d targets)",
+                output,
+                entry["anchors_clipped"],
+                entry["anchors"],
+                self.start_clip,
+                entry["members_unanchored"],
+                entry["targets_clipped"],
+                entry["targets"],
+                extra={"event": "kernel_rbf_start_clip"},
+            )
+        return counts
 
     @staticmethod
     def inactive_messages(record: Mapping[str, object]) -> list[str]:
@@ -686,7 +987,8 @@ class KernelRBFModel:
         unanchored: Mapping[str, Sequence[str]] = record.get("unanchored", {})  # type: ignore[assignment]
         messages += [
             f"kernel_rbf: {name}'s {', '.join(outputs)} have no assimilated datum to anchor on "
-            "(held out, or the well shut); their weights stay 0 (no residual)"
+            "(held out, or the well shut; with control_aware also where no shift reaches its "
+            "observations, or none acts there); their weights stay 0 (no residual)"
             for name, outputs in unanchored.items()
         ]
         return messages
@@ -805,10 +1107,10 @@ class KernelRBFModel:
                     self.use_initialization({k: np.array(stored[k]) for k in stored.files})
         return self._init is not None
 
-    def _group_residuals(
+    def _group_kernel(
         self, g: int, datums: Sequence[DataKey], x: NDArray[np.float64], theta: NDArray[np.float64]
     ) -> NDArray[np.float64]:
-        """Return the residuals ``(n,)`` of one member at a model's ``datums`` with inputs ``x``."""
+        """Return the kernel sums ``k`` ``(n,)`` of one member at a model's ``datums``."""
         group = self.groups[g]
         eta = theta[group.rows]
         if self._init is None:
@@ -819,13 +1121,69 @@ class KernelRBFModel:
                 )
             return np.zeros(len(datums))
         outputs = np.array([self._group_of(k)[1] for k in datums], dtype=np.int64)  # type: ignore[index]
-        r = group_residuals(self._init[g], group.layout, x, outputs, eta)
+        return group_residuals(self._init[g], group.layout, x, outputs, eta)
+
+    def _group_residuals(
+        self, g: int, datums: Sequence[DataKey], x: NDArray[np.float64], theta: NDArray[np.float64]
+    ) -> NDArray[np.float64]:
+        """Return the residuals ``(n,)`` of one member at a model's ``datums`` with inputs ``x``."""
+        group = self.groups[g]
+        r = self._group_kernel(g, datums, x, theta)
+        outputs = np.array([self._group_of(k)[1] for k in datums], dtype=np.int64)  # type: ignore[index]
         for i, (key, k) in enumerate(zip(datums, outputs, strict=True)):
             output = group.outputs[k]
             r[i] *= self._scales[(group.name, output)]
             if group.well is not None and self._shut(group, output, self._time(key)):
                 r[i] = 0.0
         return r
+
+    def _grid(self, g: int) -> list[DataKey]:
+        """Return a well model's every output at every report date, time-major."""
+        group = self.groups[g]
+        return [DataKey(d, f"{o}:{group.name}") for d in self.report_dates for o in group.outputs]
+
+    def _control_aware_series(
+        self,
+        x_of: Callable[[int, list[DataKey]], NDArray[np.float64]],
+        theta: NDArray[np.float64],
+        base: Mapping[str, NDArray[np.float64]],
+        label: str,
+    ) -> dict[str, NDArray[np.float64]]:
+        """Return each modelled output's ``y - g`` over the report times (revision 3).
+
+        The kernel sums ``k`` of every output at every report time (``x_of(g, grid)`` gives
+        the raw inputs ``(n, m_in)``), the shifts ``r' = c tanh(k)``, then the shared
+        transform of the member's base ``g``.
+        """
+        transform = self._deck().transform
+        n_steps = len(self.report_dates)
+        shifts: dict[str, NDArray[np.float64]] = {}
+        for g, group in enumerate(self.groups):
+            assert group.well is not None  # well inputs only
+            grid = self._grid(g)
+            k = self._group_kernel(g, grid, x_of(g, grid), theta)
+            k = k.reshape(n_steps, len(group.outputs))
+            for i, output in enumerate(group.outputs):
+                shifts[f"{output}:{group.name}"] = bounded_shift(
+                    k[:, i], transform.bound_scale(group.well, output)
+                )
+        return transform.residuals(base, shifts, label)
+
+    def _pick(
+        self, series: Mapping[str, NDArray[np.float64]], keys: Sequence[DataKey]
+    ) -> dict[int, float]:
+        """Return the series' value at each covered key's report time, by the key's position."""
+        found: dict[int, float] = {}
+        for i, key in enumerate(keys):
+            if self._group_of(key) is None:
+                continue
+            datum = _data_key(key)
+            if datum.datatype.startswith(INPUT_PREFIX) or datum.datatype.startswith(
+                SIMULATED_PREFIX
+            ):
+                continue
+            found[i] = float(series[datum.datatype][self._time(datum)])
+        return found
 
     def initialized_residuals(
         self,
@@ -838,6 +1196,21 @@ class KernelRBFModel:
         """Return r at ``keys`` ``(len(keys), n_ok)`` in memory, from the iteration-0 inputs."""
         context = _Context(self, observations, simulated, inputs)
         out = np.zeros((len(keys), simulated.shape[1]))
+        if self.control_aware:
+            grids = {
+                g: context.inputs(g, self._grid(g), self.mode) for g in range(len(self.groups))
+            }
+            for j in range(simulated.shape[1]):
+
+                def member_inputs(g: int, _grid: list[DataKey], j: int = j) -> NDArray[np.float64]:
+                    return grids[g][:, :, j]
+
+                series = self._control_aware_series(
+                    member_inputs, parameters[:, j], context.base(j), f"member {j}"
+                )
+                for i, value in self._pick(series, keys).items():
+                    out[i, j] = value
+            return out
         by_group: dict[int, list[int]] = {}
         for i, key in enumerate(keys):
             found = self._group_of(key)
@@ -907,7 +1280,7 @@ class KernelRBFModel:
             As :meth:`residuals`.
         """
         theta = np.asarray(theta, dtype=np.float64)
-        self._ensure_initialization()
+        initialized = self._ensure_initialization()
         dates = states.report_dates(self.report_steps)
         if [d[:10] for d in dates] != list(self.report_dates):
             raise SimulationError(
@@ -934,6 +1307,39 @@ class KernelRBFModel:
             found = self._group_of(key)
             if found is not None:
                 by_group.setdefault(found[0], []).append(i)
+        if self.control_aware and not initialized:
+            # Before its initialization (iteration 0) the model corrects nothing:
+            # r = 0, as the additive one at c = 0. The transform at zero shifts is not the
+            # identity (a producer on its target within target_tolerance gets
+            # T (1 - g_wct), not its own oil rate), and the in-memory re-evaluation adds the
+            # initialized r to this forecast, which must therefore be g itself.
+            self._deck().simulated(states)  # its checks (states, pressure unit) all the same
+            if any(np.any(theta[group.rows] != 0) for group in self.groups):
+                raise SimulationError(
+                    "kernel_rbf: the model is not initialized (no model_error_initialization.npz"
+                    " in the run), and its parameters are not 0"
+                )
+            return values
+        if self.control_aware:
+            deck = self._deck()
+            g_base = deck.simulated(states)
+
+            def x_of(g: int, grid: list[DataKey]) -> NDArray[np.float64]:
+                group = self.groups[g]
+                assert group.well is not None
+                base = self._block_inputs(group.well, features[position[group.name]], self.mode)
+                times = [self._time(k) for k in grid]
+                g_values = (
+                    [g_base[k.datatype][t] for k, t in zip(grid, times, strict=True)]
+                    if self.simulated
+                    else []
+                )
+                return self._datum_inputs(g, grid, base[times], g_values)
+
+            series = self._control_aware_series(x_of, theta, g_base, states.label)
+            for i, value in self._pick(series, keys).items():
+                values[i] = value
+            return values
         for g, indices in by_group.items():
             group = self.groups[g]
             assert group.well is not None
@@ -1053,6 +1459,19 @@ class _Context:
             ]
             self._features[well.name] = self.values[np.array(index)]
         return self._features[well.name]
+
+    def base(self, j: int) -> dict[str, NDArray[np.float64]]:
+        """Return member ``j``'s base ``g`` of the control-aware transform (revision 3)."""
+        prefix = f"{RESIDUAL_PREFIX}{SIMULATED_PREFIX}"
+        return {
+            f"{t}:{name}": np.array(
+                [
+                    self.values[self.rows[DataKey(d, f"{prefix}{t}:{name}")], j]
+                    for d in self.model.report_dates
+                ]
+            )
+            for t, name in self.model._deck().transform.base_keys
+        }
 
     def inputs(self, g: int, datums: Sequence[DataKey], mode: Inputs) -> NDArray[np.float64]:
         """Return the raw inputs ``(n_d, m_in, N)`` of a model's ``datums`` in ``mode``."""

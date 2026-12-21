@@ -9,9 +9,9 @@ patched ``CaseState`` before and give the model a reader now, with the same asse
 """
 
 import datetime as dt
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import numpy as np
 import pytest
@@ -22,7 +22,12 @@ from apex.core.errors import ConfigError, SimulationError
 from apex.domain.case_state import CaseMesh, StateTime
 from apex.domain.cell_graph import CellGraph, cell_graph_from_arrays
 from apex.domain.observations import DataKey
-from apex.simulation.state_fields import StateFieldModel, field_keys, split_fields
+from apex.simulation.state_fields import (
+    StateFieldModel,
+    StateResponseModel,
+    field_keys,
+    split_fields,
+)
 
 #: A 3 x 2 x 1 grid whose cell (i=1, j=0) is inactive: global F order 0..5, active 0,2,3,4,5.
 ACTNUM = np.ones((3, 2, 1), dtype=bool)
@@ -302,6 +307,13 @@ class _CaseFiles:
         return self.read(self.simulate(member), keys)
 
 
+class Faulty(Connected):
+    """A reader with a defect of its own."""
+
+    def mesh(self, region: str | None = None) -> Any:  # noqa: ANN401
+        raise TypeError("a defect")
+
+
 class Unopenable(Connected):
     """A reader whose case cannot be opened."""
 
@@ -330,8 +342,89 @@ def test_a_build_without_fields_records_the_first_runs_graph_and_keeps_the_value
     assert graph.pairs.tolist() == [[0, 1], [1, 2], [2, 3]]
     recorder.clean(Path("A"))
     assert inner.cleaned == [Path("A")]
-    for reader in (Unopenable, Broken, Undeclared):
+    for reader in (Unopenable, Broken, Undeclared, Faulty):
         other = tmp_path / f"{reader.__name__}.npz"
         values = CellGraphRecorder(_CaseFiles(), reader, other).read(Path("A"), keys)
         np.testing.assert_array_equal(values, [0.0, 1.0])
         assert not other.exists()
+    # Nor does a graph that cannot be written (its folder is a file).
+    (tmp_path / "taken").write_text("")
+    blocked = CellGraphRecorder(_CaseFiles(), Connected, tmp_path / "taken" / "graph.npz")
+    np.testing.assert_array_equal(blocked.read(Path("A"), keys), [0.0, 1.0])
+
+
+class PressureSums:
+    """Two values: the sum of the cells 0 and 2's pressure, and cell ``last``'s."""
+
+    fields = ("PRESSURE",)
+    size = 2
+
+    def __init__(self, last: float = 5, factor: float = 1.0) -> None:
+        self.cells = np.array([0, 2, last], dtype=np.int64)
+        self.factor = factor
+
+    def apply(self, fields: Mapping[str, NDArray[np.float64]]) -> NDArray[np.float64]:
+        a, b, c = fields["PRESSURE"][self.cells]
+        return self.factor * np.stack([a + b, c])
+
+
+JANUARY, FEBRUARY = (d.isoformat() for d in DATES)
+
+
+def _responses(reader: type[FakeCase] = FakeCase, **options: float) -> StateResponseModel:
+    return StateResponseModel({"map": PressureSums(**options)}, [JANUARY, FEBRUARY], reader)
+
+
+def test_field_responses_are_the_operators_values_of_the_states() -> None:
+    """Cells count over the whole grid: global 0, 2 and 5 are the active cells 0, 1 and 4."""
+    model = _responses()
+    keys = [DataKey(FEBRUARY, "map", 1), DataKey(JANUARY, "map", 0), DataKey(FEBRUARY, "map", 0)]
+    np.testing.assert_array_equal(model.forecast(Path("C"), keys), [204.0, 201.0, 401.0])
+    assert model.owns(keys[0])
+    assert model.owns(DataKey("2030-01-01", "map", 0))  # refused below, not left to the deck
+    assert not model.owns(DataKey(JANUARY, "map"))
+    assert not model.owns(DataKey(JANUARY, "PRESSURE", 0))
+
+
+def test_an_unstructured_mesh_counts_its_own_cells() -> None:
+    """No grid to pad: cell 4 is the last of five."""
+    values = _responses(MeshCase, last=4).forecast(Path("C"), [DataKey(JANUARY, "map", 1)])
+    np.testing.assert_array_equal(values, [104.0])
+
+
+@pytest.mark.parametrize(
+    ("last", "key", "match"),
+    [
+        (5, DataKey("2030-01-01", "map", 0), "no value 0 at 2030-01-01"),
+        (5, DataKey(JANUARY, "map", 2), "no value 2"),
+        (6, DataKey(JANUARY, "map", 0), "reads cell 6"),
+    ],
+)
+def test_what_no_member_could_give_stops_the_run(last: int, key: DataKey, match: str) -> None:
+    """A ``ConfigError``: the observed times, the groups and the grid are every member's."""
+    with pytest.raises(ConfigError, match=match):
+        _responses(last=last).forecast(Path("C"), [key])
+
+
+def test_a_members_own_failures_are_its_own() -> None:
+    """An inactive cell (it would read as 0), a run that ended early, a value not finite."""
+    with pytest.raises(SimulationError, match="1 inactive cell"):
+        _responses(last=1).forecast(Path("C"), [DataKey(JANUARY, "map", 0)])
+
+    class Short(FakeCase):
+        dates = DATES[:1]
+        reached_on = dt.date(2025, 1, 15)
+
+    keys = [DataKey(FEBRUARY, "map", 0)]
+    with pytest.raises(SimulationError, match="ended on 2025-01-15"):
+        _responses(Short).forecast(Path("C"), keys)
+    with pytest.raises(SimulationError, match="not finite"):
+        _responses(factor=np.nan).forecast(Path("C"), keys)
+
+
+def test_field_responses_need_operators_and_one_kind_of_time() -> None:
+    """Refused before any run."""
+    with pytest.raises(ConfigError, match="at least one"):
+        StateResponseModel({}, [JANUARY])
+    with pytest.raises(ConfigError, match="ISO dates or seconds"):
+        StateResponseModel({"map": PressureSums()}, [JANUARY, "60"])

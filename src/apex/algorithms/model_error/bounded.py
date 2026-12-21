@@ -60,8 +60,10 @@ __all__ = [
     "SHUT",
     "classify_producer",
     "injector_bhp",
+    "injector_shift",
     "logit_shift",
     "producer_outputs",
+    "producer_shifts",
 ]
 
 #: A producer's state at a report time (:func:`classify_producer`).
@@ -205,3 +207,82 @@ def producer_outputs(
 def injector_bhp(g_bhp: NDArray[np.float64], r_bhp: NDArray[np.float64]) -> NDArray[np.float64]:
     """Return an injector's corrected BHP ``g e^{r'}``, ``(n_steps,)`` (``g <= 0`` inert)."""
     return _above(np.asarray(g_bhp, dtype=np.float64), np.zeros(np.shape(g_bhp)), r_bhp)
+
+
+def _logit_difference(y: NDArray[np.float64], p: NDArray[np.float64]) -> NDArray[np.float64]:
+    """Return ``logit y - logit p`` where both are strictly inside ``(0, 1)``, else NaN."""
+    inside = (y > 0) & (y < 1) & (p > 0) & (p < 1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        out: NDArray[np.float64] = np.where(
+            inside, np.log(y / (1.0 - y)) - np.log(p / (1.0 - p)), np.nan
+        )
+    return out
+
+
+def _log_ratio_above(
+    y: NDArray[np.float64], g: NDArray[np.float64], lower: NDArray[np.float64]
+) -> NDArray[np.float64]:
+    """Return ``ln((y - lower) / (g - lower))`` where both exceed ``lower``, else NaN."""
+    inside = (y > lower) & (g > lower)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        out: NDArray[np.float64] = np.where(inside, np.log((y - lower) / (g - lower)), np.nan)
+    return out
+
+
+def producer_shifts(
+    state: NDArray[np.int8],
+    g_opr: NDArray[np.float64],
+    g_wct: NDArray[np.float64],
+    g_bhp: NDArray[np.float64],
+    target: NDArray[np.float64],
+    floor: NDArray[np.float64],
+    y_opr: NDArray[np.float64],
+    y_wct: NDArray[np.float64],
+    y_bhp: NDArray[np.float64],
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+    """Return the shifts ``r'`` with which :func:`producer_outputs` gives ``y``, NaN where none.
+
+    The inverse of :func:`producer_outputs` per output and report time, for a start that
+    reproduces given values. A shift is NaN where no shift reaches
+    ``y`` or none acts: the water cut shut or in neither state, or ``y_wct`` or ``g_wct``
+    at 0 or 1; the oil rate except at the floor (on the target it follows the water cut),
+    or a share at 0 or 1; the BHP at the floor, or ``y_bhp`` or ``g_bhp`` not above the
+    floor; and wherever ``y`` is NaN (not observed).
+
+    Parameters
+    ----------
+    state, g_opr, g_wct, g_bhp, target, floor
+        As :func:`producer_outputs`', ``(n_steps,)``.
+    y_opr, y_wct, y_bhp
+        The values to reproduce, ``(n_steps,)``, NaN where none is given. At the floor the
+        oil rate's shift is taken with the water cut at ``y_wct`` where it is given and
+        reached, else at ``g_wct`` (the water cut's shift 0).
+
+    Returns
+    -------
+    tuple of NDArray
+        ``(r_opr, r_wct, r_bhp)``, each ``(n_steps,)``: ``producer_outputs(state, ...,
+        r_opr, r_wct, r_bhp)`` equals ``y`` wherever the shift is finite (and every other
+        shift is what it returns there).
+    """
+    rate, at_floor = state == RATE, state == FLOOR
+    corrected = rate | at_floor
+    wct = np.clip(g_wct, 0.0, 1.0)
+    r_wct = np.where(corrected, _logit_difference(y_wct, wct), np.nan)
+    reached_wct = np.where(np.isfinite(r_wct), y_wct, wct)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        share = g_opr / (target * (1.0 - wct))
+        wanted = y_opr / (target * (1.0 - reached_wct))
+    share = np.where(np.isfinite(share), share, 0.0)
+    r_opr = np.where(at_floor, _logit_difference(wanted, np.clip(share, 0.0, 1.0)), np.nan)
+    r_bhp = np.where(at_floor, np.nan, _log_ratio_above(y_bhp, g_bhp, floor))
+    return r_opr, r_wct, r_bhp
+
+
+def injector_shift(g_bhp: NDArray[np.float64], y_bhp: NDArray[np.float64]) -> NDArray[np.float64]:
+    """Return the shift ``ln(y / g)`` with which :func:`injector_bhp` gives ``y``, NaN where none.
+
+    ``(n_steps,)``; NaN where ``y`` or ``g`` is not above 0, or ``y`` is NaN.
+    """
+    g = np.asarray(g_bhp, dtype=np.float64)
+    return _log_ratio_above(np.asarray(y_bhp, dtype=np.float64), g, np.zeros(np.shape(g)))

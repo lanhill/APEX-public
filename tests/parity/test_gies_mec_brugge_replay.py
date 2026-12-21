@@ -265,6 +265,7 @@ def test_apex_equals_the_reference_formulas_in_float64(replay: Arrays) -> None:
         tapered_rows={"nn_params": TAPERED_ROWS},
         taper_storage="dense",
         block_rows=0,
+        noise_rows="all",  # the reference's 60,048 rows are its grid's, without an actnum
     )
     # An energy that selects the reference's rank, so that APEX keeps the same components.
     method = GIES(RLMMACUpdate(energy=energy, localization=local, scale_data_anomalies=False))

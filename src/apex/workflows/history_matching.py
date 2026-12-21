@@ -1202,7 +1202,9 @@ class HistoryMatchingWorkflow:
             active.model,
             self._surrogate_inputs(keep(state[:, kept])),
             [int(member_ids[j]) for j in kept],
-            self.raw_observations.keys,
+            # A field response's keys are the operator's: its fields and times were checked
+            # when the run was built.
+            active.simulator.own_keys(self.raw_observations.keys),
             coarse=None
             if not companion
             else np.ascontiguousarray(
@@ -1460,6 +1462,7 @@ class HistoryMatchingWorkflow:
                 tolerances=surrogate.tolerances,
                 variances=np.ascontiguousarray(analysis.variances[chosen]),
                 kinds=surrogate.kinds,
+                per_time=surrogate.active.simulator.responses,
             )
         return verdicts
 
@@ -1563,6 +1566,9 @@ class HistoryMatchingWorkflow:
                 if exhausted
                 else f'on_check_failure = "{policy}"'
             )
+            # A refit is refused with field responses: the checks save no state fields.
+            responses = surrogate.active.simulator.responses
+            choices = '"simulator"' if responses else '"refit" or "simulator"'
             logger.error(
                 "surrogate check failed",
                 extra={"event": "surrogate_check_failed", "iteration": iteration,
@@ -1572,7 +1578,7 @@ class HistoryMatchingWorkflow:
                 f"iteration {iteration}: the surrogate fails its check against the simulator "
                 f"({'; '.join(problems)}); the run stops before the update ({reason}), at "
                 "its last checkpoint. Resume it once [surrogate] in its config.json says what "
-                'to do (on_check_failure = "refit" or "simulator"), or rebuild the surrogate'
+                f"to do (on_check_failure = {choices}), or rebuild the surrogate"
             )
         if policy == "refit":
             model_keys = surrogate.active.model.keys
@@ -2088,6 +2094,7 @@ class HistoryMatchingWorkflow:
                 tolerances=self.surrogate.tolerances,
                 variances=np.ascontiguousarray(observations.variances[rows]),
                 kinds=self.surrogate.kinds,
+                per_time=self.surrogate.active.simulator.responses,
             )
         return verdicts
 

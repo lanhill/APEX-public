@@ -13,6 +13,7 @@ from apex.algorithms.data_assimilation import (
     localizations,
 )
 from apex.algorithms.data_assimilation.localization import (
+    ProjectedAdaptiveLocalization,
     Taper,
     _fix_fixed_points,
     adaptive_taper,
@@ -21,6 +22,7 @@ from apex.algorithms.data_assimilation.localization import (
     gaspari_cohn,
     pack_taper,
     unpack_taper,
+    varying_rows,
 )
 from apex.domain import DataKey
 
@@ -340,13 +342,13 @@ def test_the_fixed_threshold_defaults_to_three_over_root_n() -> None:
     rng = np.random.default_rng(3)
     state, forecast = rng.standard_normal((40, 100)), rng.standard_normal((6, 100))
     forecast[0] = state[0] + 0.1 * rng.standard_normal(100)  # one strong correlation
-    loc = PriorAdaptiveLocalization([40], threshold="fixed")
+    loc = PriorAdaptiveLocalization([40])
 
     loc.prepare(state, forecast, [], np.random.default_rng(0))
 
     from apex.algorithms.data_assimilation.localization import correlation
 
-    assert loc._fixed_cutoff(100) == pytest.approx(0.3)
+    assert loc._fixed_or_none(100) == pytest.approx(0.3)
     expected = (np.abs(correlation(state, forecast)) > 3 / np.sqrt(100)).astype(float)
     np.testing.assert_array_equal(loc.dense_taper(), expected)
     assert expected[0].any()
@@ -358,7 +360,7 @@ def test_the_per_update_plugin_takes_the_fixed_threshold_too() -> None:
 
     rng = np.random.default_rng(4)
     a, b = rng.standard_normal((50, 30)), rng.standard_normal((30, 30))
-    loc = AdaptiveLocalization([20, 30], threshold="fixed")
+    loc = AdaptiveLocalization([20, 30])
 
     taper = loc._taper(a, b, np.random.default_rng(0))
 
@@ -367,7 +369,7 @@ def test_the_per_update_plugin_takes_the_fixed_threshold_too() -> None:
     )
 
 
-def test_the_universal_default_is_unchanged_and_the_sigmoid_centres_on_the_cutoff() -> None:
+def test_the_universal_threshold_is_unchanged_and_the_sigmoid_centres_on_the_cutoff() -> None:
     corr = np.array([[0.3, 0.1], [0.5, 0.9]])
     shuffled = np.array([[0.05, -0.1], [0.08, 0.02]])
     universal = adaptive_taper(corr, shuffled, [2], 1.0, "hard")
@@ -381,7 +383,7 @@ def test_the_fixed_threshold_draws_the_same_stream_as_the_universal_one() -> Non
     rng = np.random.default_rng(5)
     state, forecast = rng.standard_normal((10, 20)), rng.standard_normal((4, 20))
     a, b = np.random.default_rng(1), np.random.default_rng(1)
-    PriorAdaptiveLocalization([10]).prepare(state, forecast, [], a)
+    PriorAdaptiveLocalization([10], threshold="universal").prepare(state, forecast, [], a)
     PriorAdaptiveLocalization([10], threshold="fixed").prepare(state, forecast, [], b)
     assert a.random() == b.random()
 
@@ -389,7 +391,8 @@ def test_the_fixed_threshold_draws_the_same_stream_as_the_universal_one() -> Non
 @pytest.mark.parametrize(
     ("options", "message"),
     [
-        ({"cutoff": 0.3}, "threshold = 'fixed'"),
+        ({"cutoff": 0.3, "threshold": "universal"}, "threshold = 'fixed'"),
+        ({"cutoff": 0.3, "threshold_scale": 1.0}, "threshold = 'fixed'"),
         ({"threshold": "fixed", "threshold_scale": 0.5}, "give the threshold itself"),
         ({"threshold": "fixed", "cutoff": 1.2}, r"\(0, 1\)"),
         ({"threshold": "adaptive"}, "'universal' or 'fixed'"),
@@ -402,10 +405,251 @@ def test_inconsistent_threshold_options_are_refused(
         PriorAdaptiveLocalization([4], **options)  # type: ignore[arg-type]
 
 
-def test_three_over_root_n_needs_ten_members() -> None:
+@pytest.mark.parametrize("cls", [PriorAdaptiveLocalization, AdaptiveLocalization])
+def test_options_that_ask_for_an_estimated_threshold_get_it(
+    cls: type[PriorAdaptiveLocalization] | type[AdaptiveLocalization],
+) -> None:
+    """``3/sqrt(N)`` by default; a scale scales the universal one."""
+    assert cls([4]).threshold == "fixed"
+    assert cls([4], cutoff=0.4)._fixed_or_none(100) == 0.4
+    for scale in (1.0, 0.5):
+        scaled = cls([4], threshold_scale=scale)
+        assert (scaled.threshold, scaled.threshold_scale) == ("universal", scale)
+    assert cls([4], threshold="universal").threshold_scale == 1.0
+
+
+def test_the_projected_localizations_default_is_the_fixed_threshold_too() -> None:
+    """``3/sqrt(N)`` unless an estimated one is asked for; ``cutoff`` alone is PET's multiplier."""
+    from apex.algorithms.data_assimilation.localization import ProjectedAdaptiveLocalization as P
+
+    default = P([6])
+    assert default.threshold == "fixed"
+    kind, level = default._level(100)
+    assert kind == "fixed"
+    assert level == pytest.approx(0.3)
+    assert default._level(9) == ("universal", 1.0)
+    assert (P([6], cutoff=0.5).threshold, P([6], cutoff=0.5).cutoff) == ("adaptive", 0.5)
+    assert P([6], threshold="adaptive").cutoff == 0.3
+    with pytest.raises(ValueError, match="keeps nothing with 9 members"):
+        default.check_members(9)
+    P([6], threshold="adaptive").check_members(9)
+    rng = np.random.default_rng(2)
+    a, p, x = rng.normal(size=(6, 40)), rng.normal(size=(3, 40)), rng.normal(size=(3, 40))
+    np.testing.assert_array_equal(
+        default.projected_step(a, p, x, np.random.default_rng(0)),
+        P([6], threshold="fixed", cutoff=3 / np.sqrt(40)).projected_step(
+            a, p, x, np.random.default_rng(0)
+        ),
+    )
+
+
+def test_constant_rows_do_not_change_the_default_threshold() -> None:
+    """Inactive cells: the active rows' taper is the same with and without them. The universal
+    threshold drops only when it counts them (``noise_rows = "all"``)."""
+    rng = np.random.default_rng(8)
+    active, forecast = rng.standard_normal((60, 100)), rng.standard_normal((5, 100))
+    full = np.vstack([active, np.full((60, 100), 7.0)])
+
+    def kept(state: np.ndarray, threshold: Any, rows: Any = "varying") -> np.ndarray:  # noqa: ANN401
+        loc = PriorAdaptiveLocalization([len(state)], threshold=threshold, noise_rows=rows)
+        loc.prepare(state, forecast, [], np.random.default_rng(0))
+        taper = loc.dense_taper()
+        assert taper is not None
+        return taper[:60]
+
+    np.testing.assert_array_equal(kept(full, "fixed"), kept(active, "fixed"))
+    np.testing.assert_array_equal(kept(full, "universal"), kept(active, "universal"))
+    assert kept(full, "universal", "all").sum() > kept(active, "universal").sum()
+
+
+def test_a_small_ensemble_is_fine_with_nothing_localized() -> None:
+    """Every variable unlocalized: no threshold is used, so none is refused, nor restored."""
+    rng = np.random.default_rng(1)
+    for storage in ("dense", "recompute"):
+        loc = PriorAdaptiveLocalization(
+            [4], unlocalized=["x"], variable_names=["x"], taper_storage=storage
+        )
+        loc.check_members(8)
+        loc.prepare(rng.normal(size=(4, 8)), rng.normal(size=(3, 8)), [], rng)
+        again = PriorAdaptiveLocalization([4], unlocalized=["x"], variable_names=["x"])
+        again.restore_state(loc.export_state())
+        for taper in (loc.dense_taper(), again.dense_taper()):
+            assert taper is not None
+            np.testing.assert_array_equal(taper, np.ones((4, 3)))
+
+
+def test_three_over_root_n_needs_ten_members(caplog: pytest.LogCaptureFixture) -> None:
+    """Refused for a run's start; a taper made with fewer estimates its threshold (failed
+    members may leave fewer), with a warning. A cutoff of the user's is always used."""
     loc = PriorAdaptiveLocalization([4], threshold="fixed")
     with pytest.raises(ValueError, match="keeps nothing with 9 members"):
-        loc._fixed_cutoff(9)
+        loc.check_members(9)
+    assert loc._fixed_or_none(9) is None
+    for n in (20, 20, 9, 9):  # told again only when the members' number changes
+        loc._announce(n)
+    told = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert ["9 members are left" in m for m in told] == [False, True]
+    assert "keeps only strong correlations" in told[0]
+    assert loc._fixed_or_none(10) == pytest.approx(3 / np.sqrt(10))
+    assert PriorAdaptiveLocalization([4], cutoff=0.4)._fixed_or_none(9) == 0.4
+
+
+@pytest.mark.parametrize("taper", ["hard", "soft", "sigmoid"])
+@pytest.mark.parametrize("storage", ["dense", "packed", "recompute"])
+def test_below_ten_members_the_prior_taper_is_the_universal_one(
+    taper: Any,  # noqa: ANN401 (parametrized literals)
+    storage: Any,  # noqa: ANN401
+) -> None:
+    """Every storage, a variable of one row and one mostly constant, and a restored taper.
+
+    A sigmoid becomes the soft taper (the user's decision, 2026-12-16)."""
+    rng = np.random.default_rng(5)
+    state, forecast = rng.standard_normal((31, 9)), rng.standard_normal((4, 9))
+    state[11:25] = 1.0  # 14 of the third variable's 20 rows
+    made = []
+    for threshold in (None, "universal"):
+        used: Any = "soft" if taper == "sigmoid" and threshold else taper
+        loc = PriorAdaptiveLocalization(
+            [10, 1, 20], taper=used, threshold=threshold, taper_storage=storage
+        )
+        loc.prepare(state, forecast, [], np.random.default_rng(0))
+        again = PriorAdaptiveLocalization(
+            [10, 1, 20], taper=used, threshold=threshold, taper_storage=storage
+        )
+        again.restore_state(loc.export_state())
+        made += [loc.dense_taper(), again.dense_taper()]
+    for other in made[1:]:
+        np.testing.assert_array_equal(made[0], other)
+
+
+@pytest.mark.parametrize("taper", ["hard", "soft"])
+@pytest.mark.parametrize("storage", ["dense", "packed", "recompute"])
+def test_constant_rows_do_not_count_in_the_universal_threshold(
+    taper: Any,  # noqa: ANN401 (parametrized literals)
+    storage: Any,  # noqa: ANN401
+) -> None:
+    """Inactive cells, as PET-fork's tapering gets active cells only: the varying rows'
+    tapers are those of a state without the constant rows. ``noise_rows = "all"`` is the old
+    estimate, written out. A variable of constant rows only has no correlations."""
+    rng = np.random.default_rng(6)
+    forecast = rng.standard_normal((5, 40))
+    active, other = rng.standard_normal((12, 40)), rng.standard_normal((8, 40))
+    cells = np.full((30, 40), 0.1)  # its mean rounds, so its anomalies are not exactly 0
+    cells[::3][:10] = active[:10]
+    cells[1:3] = active[10:]
+    varies = np.ptp(cells, axis=1) > 0
+    active = cells[varies]
+
+    def prepared(blocks: list[int], state: Any, **options: Any) -> Any:  # noqa: ANN401
+        loc = PriorAdaptiveLocalization(
+            blocks, taper=taper, threshold="universal", taper_storage=storage, **options
+        )
+        loc.prepare(state, forecast, [], np.random.default_rng(0))
+        return loc.dense_taper()
+
+    found = prepared([30, 8, 4], np.vstack([cells, other, np.full((4, 40), 0.1)]))
+    alone = prepared([12, 8], np.vstack([active, other]))
+    np.testing.assert_allclose(found[:30][varies], alone[:12], atol=1e-12)
+    np.testing.assert_allclose(found[30:38], alone[12:], atol=1e-12)
+    if taper == "hard":
+        assert not found[:30][~varies].any()
+        assert not found[38:].any()
+
+    before = prepared([30], cells, noise_rows="all")
+    order = derangement(np.random.default_rng(0), 40)
+    corr = np.abs(np.corrcoef(active, forecast)[:12, 12:])
+    shuffled = np.zeros((30, 5))
+    shuffled[varies] = np.corrcoef(active[:, order], forecast)[:12, 12:]
+    level = np.sqrt(2 * np.log(30)) * np.median(np.abs(shuffled), axis=0) / 0.6745
+    np.testing.assert_allclose(level, 0, atol=1e-12)  # 18 of 30 rows are constant
+    expected = corr > level if taper == "hard" else gaspari_cohn((1 - corr) / (1 - level))
+    np.testing.assert_allclose(before[varies], expected, atol=1e-7)
+
+
+@pytest.mark.parametrize("value", [0.0, 0.1, 1e6 + 0.1, 1e20, 1e30])
+@pytest.mark.parametrize("n", [12, 97, 100])
+def test_a_constant_row_is_found_whatever_its_value(value: float, n: int) -> None:
+    """The standard deviation of a constant 1e20 is 49152 at 100 members, since its mean
+    rounds: such rows counted, and at 1e30 the varying ones did not (the review)."""
+    rng = np.random.default_rng(2)
+    state = np.vstack([rng.standard_normal((20, n)), np.full((30, n), value)])
+    expected = np.arange(50) < 20
+    np.testing.assert_array_equal(varying_rows(state, [50]), expected)
+    anomalies = state - state.mean(axis=1, keepdims=True)
+    np.testing.assert_array_equal(varying_rows(anomalies, [50]), expected)
+    np.testing.assert_array_equal(varying_rows(1e-15 * state[:20], [20]), np.ones(20, bool))
+    state[3, 1] = np.nan
+    with pytest.raises(ValueError, match="1 state rows hold values that are not finite"):
+        varying_rows(state, [50])
+
+
+def test_all_rows_count_as_before_when_asked() -> None:
+    """``noise_rows = "all"``, written out: the median and ``n`` over every row, a third of them
+    constant."""
+    rng = np.random.default_rng(12)
+    state, forecast = rng.standard_normal((30, 40)), rng.standard_normal((6, 40))
+    state[20:] = 0.1
+    loc = PriorAdaptiveLocalization([30], taper="soft", threshold="universal", noise_rows="all")
+    loc.prepare(state, forecast, [], np.random.default_rng(0))
+    order = derangement(np.random.default_rng(0), 40)
+    shuffled = np.zeros((30, 6))
+    shuffled[:20] = np.corrcoef(state[:20][:, order], forecast)[:20, 20:]
+    level = np.sqrt(2 * np.log(30)) * np.median(np.abs(shuffled), axis=0) / 0.6745
+    assert np.all(level > 0.05)
+    corr = np.abs(np.corrcoef(state[:20], forecast)[:20, 20:])
+    expected = gaspari_cohn((1 - corr) / (1 - level))
+    np.testing.assert_allclose(loc.dense_taper()[:20], expected, atol=1e-12)
+
+
+@pytest.mark.parametrize("n", [9, 12])
+def test_below_ten_members_the_other_two_replace_a_sigmoid(
+    n: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    """By the soft taper with the universal threshold, inactive cells left out; not from 10 on."""
+    rng = np.random.default_rng(9)
+    state, projected = rng.standard_normal((20, n)), rng.standard_normal((4, n))
+    state[5:17] = 0.3
+    gain = rng.standard_normal((n, 4))
+
+    def steps(**options: Any) -> list[np.ndarray]:  # noqa: ANN401
+        update = AdaptiveLocalization([20], **options)
+        rank_r = ProjectedAdaptiveLocalization([20], **options)
+        return [
+            update.localized_step(state, gain, projected, np.random.default_rng(1)),
+            rank_r.projected_step(state, projected, 2 * projected, np.random.default_rng(1)),
+        ]
+
+    default, soft = steps(taper="sigmoid"), steps(taper="soft", threshold="universal")
+    for found, expected in zip(default, soft, strict=True):
+        assert np.array_equal(found, expected) == (n == 9)
+    assert caplog.text.count("replaces the sigmoid") == (2 if n == 9 else 0)
+
+
+@pytest.mark.parametrize("threshold", ["universal", "adaptive"])
+def test_constant_rows_do_not_count_in_the_other_two(threshold: Any) -> None:  # noqa: ANN401
+    """The per-update and the projected localization: the varying rows' steps are those of a
+    state without the constant rows."""
+    rng = np.random.default_rng(7)
+    active, projected = rng.standard_normal((12, 40)), rng.standard_normal((6, 40))
+    active -= active.mean(axis=1, keepdims=True)
+    state = np.zeros((40, 40))
+    state[::4][:10], state[1:3] = active[:10], active[10:]
+    varies = np.ptp(state, axis=1) > 0
+    active = state[varies]
+
+    def step(blocks: list[int], values: Any, **options: Any) -> Any:  # noqa: ANN401
+        generator = np.random.default_rng(1)
+        if threshold == "universal":
+            per_update = AdaptiveLocalization(blocks, threshold="universal", **options)
+            gain, innovations = rng_gain, projected
+            return per_update.localized_step(values, gain, innovations, generator)
+        loc = ProjectedAdaptiveLocalization(blocks, threshold="adaptive", cutoff=1.0, **options)
+        return loc.projected_step(values, projected, 2 * projected, generator)
+
+    rng_gain = rng.standard_normal((40, 6))
+    alone = step([12], active)
+    np.testing.assert_allclose(step([40], state)[varies], alone, atol=1e-12)
+    assert np.abs(step([40], state, noise_rows="all")[varies] - alone).max() > 1e-3
 
 
 @pytest.mark.parametrize("cls", [PriorAdaptiveLocalization, AdaptiveLocalization])

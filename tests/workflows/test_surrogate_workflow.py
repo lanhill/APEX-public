@@ -1589,9 +1589,9 @@ def test_builds_and_checks_tell_the_field_stack_their_plugin(
     told: list[str | None] = []
     original = surrogates._field_stack
 
-    def spy(*args: object) -> tuple[object, int, float | None]:
+    def spy(*args: object, **named: object) -> tuple[object, int, float | None]:
         told.append(cast(str | None, args[5]))
-        return original(*args)  # type: ignore[arg-type]
+        return original(*args, **named)  # type: ignore[arg-type]
 
     monkeypatch.setattr(surrogates, "_field_stack", spy)
     surrogate_models.register("test_affine_fields")(_AffineFields)

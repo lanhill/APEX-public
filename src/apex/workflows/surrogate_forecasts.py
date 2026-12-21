@@ -156,6 +156,9 @@ class SurrogateForecasting:
         run's simulator does, and runs on the run's executor before each surrogate forecast.
     stored_coarse
         The coarse stack as a refit's manifest in a given folder records it.
+    apex_commit
+        The commit of the code running the run, recorded in its refits' manifests: a refit is
+        fitted by this code, not the original's (``None``: unknown).
     """
 
     def __init__(
@@ -176,8 +179,10 @@ class SurrogateForecasting:
         stored_coarse: Callable[[Path], CoarseSection] | None = None,
         model_error: ModelErrorModel | None = None,
         step_dates: Mapping[int, str] | None = None,
+        apex_commit: str | None = None,
     ) -> None:
         self.section = section
+        self.apex_commit = apex_commit
         # the run's model-error model, computed on the surrogate's
         # block states for the members it forecasts (the deck's report dates by step).
         self.model_error = model_error
@@ -445,7 +450,7 @@ class SurrogateForecasting:
             gate=fitted.gate,
             snapshots=SnapshotReference(path=f"../{SNAPSHOTS}", digest=combined.digest()),
             fit=FitRecord(stream_state=fitted.stream_state),
-            apex_commit=manifest.apex_commit,
+            apex_commit=self.apex_commit,
             coarse=(
                 manifest.coarse
                 if self.stored_coarse is None

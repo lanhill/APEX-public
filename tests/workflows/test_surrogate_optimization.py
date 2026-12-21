@@ -1068,6 +1068,29 @@ def test_refits_resume_bit_identically_after_an_interruption(
     assert layout.read_history(part.run_dir) == history
 
 
+def test_an_optimizations_refit_records_the_commit_of_the_code_that_fitted_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A refit's manifest names the commit of the code running the optimization."""
+    _case(tmp_path, "case")
+    model = _build(tmp_path)
+    original = surrogates.load_surrogate(model).manifest.apex_commit
+    monkeypatch.setattr(
+        surrogates, "code_version",
+        lambda: {"apex": "0", "commit": "the refit's commit", "uncommitted": None},
+    )  # fmt: skip
+    extra = _with_surrogate(model, check_every=1, simulate_every=2, refit=True, outside="simulator")
+    run = optimization.optimize(_case(tmp_path, "run", extra=extra))
+    refits = [
+        r["surrogate_refit"] for r in layout.read_history(run.run_dir) if "surrogate_refit" in r
+    ]
+    assert refits
+    for record in refits:
+        manifest = surrogates.load_surrogate(run.run_dir / record["path"]).manifest
+        assert manifest.apex_commit == "the refit's commit"
+    assert surrogates.load_surrogate(model).manifest.apex_commit == original != "the refit's commit"
+
+
 def test_latest_refits_on_the_rows_since_the_last(tmp_path: Path) -> None:
     _case(tmp_path, "case")
     model = _build(tmp_path)

@@ -729,7 +729,10 @@ def test_a_run_from_before_the_rename_resumes_with_its_per_update_localization(
     linear_case: CaseFactory,
 ) -> None:
     """Until 2026-09-28 "adaptive" meant per update; such runs must resume as they began."""
-    localization = '{ name = "adaptive_per_update", options = { taper = "soft" } }'
+    # With the threshold such runs had by default.
+    localization = (
+        '{ name = "adaptive_per_update", options = { taper = "soft", threshold = "universal" } }'
+    )
     # An explicit reduction, which the snapshot keeps: only the localization is migrated.
     method = _localized_gies(localization).replace(
         "schedule = { ", "schedule = { reduction = 0.9, "
@@ -740,8 +743,9 @@ def test_a_run_from_before_the_rename_resumes_with_its_per_update_localization(
     composition.start(parts.config, max_steps=3)
     run_dir = parts.directory / "runs" / "parts"
     # Make it look like a run started before the rename: the old name, no version marker.
-    snapshot = run_dir / "config.json"
-    snapshot.write_text(snapshot.read_text().replace('"adaptive_per_update"', '"adaptive"'))
+    snapshot = json.loads((run_dir / "config.json").read_text())
+    snapshot["method"]["localization"] = {"name": "adaptive", "options": {"taper": "soft"}}
+    (run_dir / "config.json").write_text(json.dumps(snapshot))
     (run_dir / "snapshot_version").unlink()
 
     resumed = composition.resume(run_dir)

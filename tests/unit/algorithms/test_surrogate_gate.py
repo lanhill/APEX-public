@@ -42,6 +42,23 @@ def test_sigma_ratio_is_the_rms_of_the_normalized_errors_per_datatype() -> None:
                     tolerances=tight).datatypes[0].passed  # fmt: skip
 
 
+def test_each_time_of_a_datatype_may_have_to_pass_by_itself() -> None:
+    """Pooled, the exact first time hides the second: sqrt(0.6^2 / 2) = 0.42."""
+    keys = [DataKey("2020-01-01", "MAP", 0), DataKey("2021-01-01", "MAP", 0)]
+    s, y = np.array([[0.0], [0.6]]), np.zeros((2, 1))
+    pooled = gate(s, y, keys, [0], variances=np.ones(2))
+    apart = gate(s, y, keys, [0], variances=np.ones(2), per_time=["MAP"])
+    assert pooled.datatypes[0].error == pytest.approx(0.6 / np.sqrt(2))
+    assert pooled.passed
+    assert apart.datatypes[0].error == pytest.approx(0.6)
+    assert not apart.passed
+    for late in (np.nan, np.inf):  # whichever time comes first
+        for error in ([[0.1], [late]], [[late], [0.1]]):
+            found = gate(np.array(error), y, keys, [0], variances=np.ones(2), per_time=["MAP"])
+            assert found.datatypes[0].error is None
+            assert not found.passed
+
+
 def test_relative_errors_judge_pressure_by_its_change_and_rates_by_their_magnitude() -> None:
     # One run; keys out of time order on purpose (the gate orders each series by time).
     keys = [

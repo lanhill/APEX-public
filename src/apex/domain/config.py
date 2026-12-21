@@ -1110,6 +1110,34 @@ class GeophysicsSection(_Strict):
         return self
 
 
+class FieldResponseSection(_Strict):
+    """``[[field_responses]]``: observed field data computed from a run's states.
+
+    Each entry answers one ``[[observations.fields]]`` datatype: ``operator`` (e.g.
+    ``group_sum``) turns the state field ``field``, which the simulator writes at the observed
+    times, into the datatype's values (a saturation log, a plume map).
+    """
+
+    datatype: str = Field(
+        min_length=1, description="The `[[observations.fields]]` datatype it answers."
+    )
+    operator: str = Field(min_length=1, description="A plugin of `field_operators`: `group_sum`.")
+    field: str = Field(min_length=1, description="The state field it reads, e.g. `SGAS`.")
+    options: dict[str, Any] = Field(
+        default_factory=dict, description='The operator\'s options, e.g. { groups_file = "..." }.'
+    )
+
+    @model_validator(mode="after")
+    def _one_field(self) -> Self:
+        if "field" in self.options:
+            raise ValueError("give field beside operator, not in its options")
+        return self
+
+    def plugin(self) -> PluginSection:
+        """Return the operator as a plugin section, its field among the options."""
+        return PluginSection(name=self.operator, options={"field": self.field, **self.options})
+
+
 class CollectSection(_Strict):
     """``[collect]``: every simulator run kept in a run store, models updated.
 
@@ -1243,6 +1271,18 @@ class HistoryMatchConfig(_Strict):
             )
         return data
 
+    @model_validator(mode="after")
+    def _field_responses_observed(self) -> Self:
+        names = [r.datatype for r in self.field_responses]
+        if repeated := sorted({n for n in names if names.count(n) > 1}):
+            raise ValueError(f"[[field_responses]] repeat the datatypes {repeated}")
+        observed = {f.datatype for f in self.observations.fields}
+        if unknown := sorted(set(names) - observed):
+            raise ValueError(
+                f"[[field_responses]] answer {unknown}, which no [[observations.fields]] observes"
+            )
+        return self
+
     run: RunSection
     state: StateSection
     prior: PriorSection
@@ -1265,6 +1305,14 @@ class HistoryMatchConfig(_Strict):
     geophysics: GeophysicsSection | None = Field(
         default=None,
         description="Geophysical data (AVO) forecast from the deck's runs.",
+    )
+    #: Left out of every dump while empty, as ``noise_free``: a run without it keeps its
+    #: identity, and older copies of APEX still read its snapshot.
+    field_responses: list[FieldResponseSection] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description="Observed field data (logs, plume maps) computed from the fields the "
+        "simulator writes.",
     )
     output: OutputSection = Field(default_factory=OutputSection)
     case: CaseSection = Field(default_factory=CaseSection)

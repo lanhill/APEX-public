@@ -82,7 +82,7 @@ def test_a_version_6_run_is_read_with_the_dense_taper(linear_case: CaseFactory) 
     old = composition.snapshot_config(RunDirectory(run_dir)).method.localization
 
     assert old is not None
-    assert old.options == {"taper": "soft", **DENSE}
+    assert old.options == {"taper": "soft", "threshold": "universal", "noise_rows": "all", **DENSE}
 
 
 def test_an_older_run_resumes_as_the_dense_computation(linear_case: CaseFactory) -> None:
@@ -92,16 +92,16 @@ def test_an_older_run_resumes_as_the_dense_computation(linear_case: CaseFactory)
         'name = "esmda"\noptions = { inflation = [2, 2] }\n'
         'strategy = { name = "approx", options = { energy = 1.0 } }\n'
         'localization = { name = "adaptive_prior", options = { taper = "soft", '
-        'taper_storage = "dense", block_rows = 0 } }'
+        'threshold = "universal", taper_storage = "dense", block_rows = 0 } }'
     )
     reference = composition.start(linear_case(name="ref", method=dense, ensemble_size=30).config)
     case = linear_case(name="old", method=dense, ensemble_size=30)
     run_dir = case.directory / "runs" / "old"
     composition.start(case.config, max_steps=1)
-    # What an older APEX wrote: no storage options in the snapshot, version 6.
+    # What an older APEX wrote: none of these options in the snapshot, version 6.
     snapshot = json.loads((run_dir / "config.json").read_text())
     options = snapshot["method"]["localization"]["options"]
-    del options["taper_storage"], options["block_rows"]
+    del options["taper_storage"], options["block_rows"], options["threshold"]
     (run_dir / "config.json").write_text(json.dumps(snapshot))
     (run_dir / "snapshot_version").write_text("6\n")
 

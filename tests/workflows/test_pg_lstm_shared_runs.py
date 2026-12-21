@@ -23,11 +23,12 @@ import pytest
 from numpy.typing import NDArray
 
 from apex.core.plugins import simulators
-from apex.core.simulation import MemberInput
+from apex.core.simulation import INITIALIZATION_FILE, MemberInput
 from apex.domain.observations import DataKey
 from apex.services import composition
 from apex.simulation.model_error import ONE_ATMOSPHERE
 from apex.testing import full_iterates
+from apex.workflows.kernel_model_error import KernelRBFModel
 from apex.workflows.model_error import PGLSTMModel
 
 SCHEDULE = """\
@@ -167,8 +168,9 @@ def _planted(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         if self.control_aware:  # the planted deck's controls: field units, WHISTCTL LRAT
             self.use_history_settings("field", ["LRAT"])
 
-    monkeypatch.setattr(PGLSTMModel, "case_states", case_states)
-    monkeypatch.setattr(PGLSTMModel, "check_simulator", check_simulator)
+    for model in (PGLSTMModel, KernelRBFModel):  # kernel_rbf's control_aware too (0081 rev. 3)
+        monkeypatch.setattr(model, "case_states", case_states)
+        monkeypatch.setattr(model, "check_simulator", check_simulator)
     try:
         yield
     finally:
@@ -437,3 +439,39 @@ def test_the_statistics_writer_reads_a_run_of_the_prior(tmp_path: Path) -> None:
     composition.start(_case(run, SHARED, SHARED_SIZE, UNLOCALIZED), max_steps=0)
     with pytest.raises(ConfigError, match="per-well networks"):
         read_pretraining_data(run / "runs" / "run")
+
+
+KERNEL = """state_variable = "nn_params"
+output_scale = "none"
+inputs = "well_block_means"
+block_weights = "equal"
+init_layout = "consistent"
+n_centres = 6
+locality_threshold = 0.0"""
+
+
+def test_a_kernel_run_keeps_the_bounds_and_moves_its_parameters(tmp_path: Path) -> None:
+    """kernel_rbf's control-aware correction through the workflow:
+    initialized from iteration 0 in the transformed space, every iterate's corrected
+    forecast within the bounds, and the update moves its parameters."""
+    folder = tmp_path / "kernel"
+    schedule = folder / "Hist"
+    folder.mkdir()
+    schedule.write_text(SCHEDULE)
+    size = KernelRBFModel(
+        schedule_file=schedule, report_steps=[1, 2, 3, 4], producers=["P1", "P2"],
+        injectors=["I1"], report_dates=DATES, n_centres=6, inputs="well_block_means",
+        correction="control_aware", output_scale="none",
+    ).n_params  # fmt: skip
+    config = _case(folder, KERNEL, size, "{}")
+    config.write_text(config.read_text().replace('name = "pg_lstm"', 'name = "kernel_rbf"'))
+    composition.start(config)
+    iterates = _iterates(folder)
+    keys = _history_keys(folder)
+    assert len(iterates) >= 2
+    for iterate in iterates:
+        _check_bounds(iterate, keys)
+    theta = [it["state"][2:] for it in iterates]
+    assert np.any(theta[0] != 0)
+    assert not np.array_equal(theta[-1], theta[0])
+    assert (folder / "runs" / "run" / INITIALIZATION_FILE).is_file()

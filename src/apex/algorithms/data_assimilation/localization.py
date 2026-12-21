@@ -60,6 +60,7 @@ from apex.domain.observations import DataKey
 logger = logging.getLogger(__name__)
 
 Taper = Literal["hard", "soft", "sigmoid"]
+NoiseRows = Literal["varying", "all"]
 #: Upstream PET's ``threshold`` rules (``auto_ada_loc.py``).
 Threshold = Literal["adaptive", "fixed", "universal"]
 
@@ -235,6 +236,105 @@ def gaspari_cohn(z: NDArray[np.float64]) -> NDArray[np.float64]:
     return y
 
 
+#: A row whose range is below this share of its block's largest is constant: rounding in the
+#: updates leaves differences of about 1e-16 of a constant row's values.
+_CONSTANT_RANGE = 1e-10
+
+
+def varying_rows(values: NDArray[np.float64], block_sizes: Sequence[int]) -> NDArray[np.bool_]:
+    """Return which rows of ``values`` ``(n_rows, n)`` vary over the ensemble, ``(n_rows,)``.
+
+    A grid's inactive cells hold one value in every member. They correlate as 0 with anything,
+    so counting them in a noise level lowers it. The range ``max - min`` is exactly 0 for
+    them, whatever their value (1e20 too, where a standard deviation is not 0 because the mean
+    rounds). "Constant" is relative to the largest range of the row's block, so a variable
+    with small values is not taken for constant.
+
+    Raises
+    ------
+    ValueError
+        If a value is not finite: the noise level would be undefined for the whole variable.
+    """
+    spread = np.ptp(values, axis=-1)
+    if not np.all(np.isfinite(spread)):
+        rows = np.flatnonzero(~np.isfinite(spread))
+        raise ValueError(
+            f"{rows.size} state rows hold values that are not finite (the first: row {rows[0]}), "
+            "so no correlation threshold can be estimated"
+        )
+    result = np.empty(spread.shape, dtype=np.bool_)
+    start = 0
+    for size in block_sizes:
+        block = spread[start : start + size]
+        result[start : start + size] = block > _CONSTANT_RANGE * block.max()
+        start += size
+    return result
+
+
+def _noise_level(
+    shuffled: NDArray[np.float64], counted: NDArray[np.bool_] | None
+) -> tuple[NDArray[np.float64], int]:
+    """Return ``sigma = median|rho_s| / 0.6745`` per column, and the number of rows it counts.
+
+    ``shuffled``: a block's correlations with a shuffled ensemble ``(n_rows, n_columns)``;
+    ``counted``: its rows to count (``None``: all). With none to count, ``sigma`` is 0.
+    """
+    if counted is not None and not counted.all():
+        shuffled = shuffled[counted]
+    if shuffled.shape[0] == 0:
+        return np.zeros(shuffled.shape[1]), 0
+    noise: NDArray[np.float64] = np.median(np.abs(shuffled), axis=0) / 0.6745
+    return noise, shuffled.shape[0]
+
+
+def universal_levels(
+    state: NDArray[np.float64],
+    predicted: NDArray[np.float64],
+    block_sizes: Sequence[int],
+    rng: np.random.Generator,
+) -> NDArray[np.float64]:
+    """Return the universal threshold per state variable and datum, ``(n_blocks, n_data)``.
+
+    For the strategies that select data per row (``adaptive_rows``, ``ert_adaptive``) when
+    fewer than 10 members are left: ``sqrt(2 ln n) sigma``, ``sigma`` from the plain sample
+    correlations of ``predicted`` ``(n_data, N)`` with the shuffled ``state``
+    ``(n_state, N)``, counting the ``n`` rows of the variable that vary.
+    """
+    if sum(block_sizes) != state.shape[0]:
+        raise ValueError(f"block sizes {list(block_sizes)} do not add up to {state.shape[0]} rows")
+
+    def normalised(m: NDArray[np.float64]) -> NDArray[np.float64]:
+        centred = m - m.mean(axis=-1, keepdims=True)
+        norm = np.sqrt((centred * centred).sum(axis=-1, keepdims=True))
+        return np.divide(centred, norm, out=np.zeros_like(centred), where=norm > 0)
+
+    order = derangement(rng, state.shape[-1])
+    data = normalised(predicted)
+    varies = varying_rows(state, block_sizes)
+    levels = np.zeros((len(block_sizes), data.shape[0]))
+    start = 0
+    for index, size in enumerate(block_sizes):
+        rows = start + np.flatnonzero(varies[start : start + size])
+        start += size
+        if rows.size == 0:
+            continue
+        shuffled = normalised(state[rows][:, order])
+        width = max(1, _CORRELATION_ELEMENTS // rows.size)
+        for c in range(0, data.shape[0], width):
+            noise, count = _noise_level(shuffled @ data[c : c + width].T, None)
+            levels[index, c : c + width] = _universal_cutoff(noise, count, 1.0)
+    return levels
+
+
+def block_of_rows(
+    block_sizes: Sequence[int] | None, rows: NDArray[np.intp] | NDArray[np.int64]
+) -> NDArray[np.intp]:
+    """Return the index of the block each of ``rows`` lies in (``None``: one block)."""
+    if block_sizes is None:
+        return np.zeros(rows.shape, dtype=np.intp)
+    return np.searchsorted(np.cumsum(block_sizes), rows, side="right")
+
+
 def adaptive_taper(
     corr: NDArray[np.float64],
     corr_shuffled: NDArray[np.float64] | None,
@@ -243,6 +343,7 @@ def adaptive_taper(
     taper: Taper,
     fixed: float | None = None,
     exempt: Sequence[bool] = (),
+    counted: NDArray[np.bool_] | None = None,
 ) -> NDArray[np.float64]:
     """Taper correlations against their noise level, per state block and column.
 
@@ -256,7 +357,9 @@ def adaptive_taper(
     Gaspari-Cohn to ``(1 - |rho|) / (1 - threshold)``; ``sigmoid`` is PET's
     ``expit(50 (|rho| - (1 - threshold_scale)))``, which does not use the universal
     threshold (with ``fixed``: ``expit(50 (|rho| - fixed))``). The blocks flagged in
-    ``exempt`` (one flag per block, or none) are not localized: their rows are 1.
+    ``exempt`` (one flag per block, or none) are not localized: their rows are 1. Only the
+    rows flagged in ``counted`` ``(n_rows,)`` count in ``sigma`` and ``n_block`` (``None``:
+    all; :func:`varying_rows` leaves out inactive cells).
     """
     if sum(block_sizes) != corr.shape[0]:
         raise ValueError(f"block sizes {list(block_sizes)} do not add up to {corr.shape[0]} rows")
@@ -272,17 +375,87 @@ def adaptive_taper(
             continue
         magnitude = np.abs(corr[rows])
         if fixed is not None:
+            n_counted = size
             cutoff = np.full(corr.shape[1], float(fixed))
         else:
             if corr_shuffled is None:
                 raise ValueError("the universal threshold needs the shuffled correlations")
-            noise = np.median(np.abs(corr_shuffled[rows]), axis=0) / 0.6745  # (n_columns,)
-            cutoff = _universal_cutoff(noise, size, threshold_scale)
-        hopeless = _hopeless(cutoff, size)
+            noise, n_counted = _noise_level(
+                corr_shuffled[rows], None if counted is None else counted[rows]
+            )
+            cutoff = _universal_cutoff(noise, n_counted, threshold_scale)
+        hopeless = _hopeless(cutoff, n_counted)
         result[rows] = _taper_values(magnitude, cutoff, taper, fixed, threshold_scale)
         result[rows][:, hopeless] = 0.0
         start += size
     return result
+
+
+#: A default threshold 3/sqrt(N) above this (fewer than 36 members) is warned about.
+_HIGH_THRESHOLD = 0.5
+
+
+def _log_threshold(
+    name: str, threshold: str, members: int, default: float | None = None, taper: Taper = "hard"
+) -> None:
+    """Log the chosen threshold; ``default`` is ``3/sqrt(N)`` when that is the one used."""
+    logger.info("%s: correlation threshold %s, %d members", name, threshold, members)
+    if default is not None and default >= 1.0:
+        warn_few_members(name, members, taper)
+    elif default is not None and default > _HIGH_THRESHOLD:
+        logger.warning(
+            "%s: with %d members the default threshold 3/sqrt(N) = %.2g keeps only strong "
+            "correlations, so most of the state is hardly updated; give a lower cutoff to keep "
+            "more (and more noise)", name, members, default,
+        )  # fmt: skip
+
+
+def few_members_taper(taper: Taper) -> Taper:
+    """Return the taper used with the universal threshold when fewer than 10 members are left.
+
+    ``soft`` for ``sigmoid`` (the user's decision, 2026-12-16): PET's sigmoid does not use the
+    universal threshold, and would keep at least half of every correlation.
+    """
+    return "soft" if taper == "sigmoid" else taper
+
+
+def warn_few_members(name: str, members: int, taper: Taper = "hard") -> None:
+    """Warn that the universal threshold replaces ``3/sqrt(N)`` for ``members`` (below 10)."""
+    logger.warning(
+        "%s: %d members are left, for which the default threshold 3/sqrt(N) keeps nothing; "
+        "updates with them use the universal threshold, estimated from a shuffled ensemble. For "
+        "a large variable it often keeps nothing either; for one with a single varying value it "
+        "is 0, so every correlation counts (a hard taper does not localize that variable)%s",
+        name, members,
+        "; the soft taper (Gaspari-Cohn) replaces the sigmoid" if taper == "sigmoid" else "",
+    )  # fmt: skip
+
+
+def too_few(members: int) -> bool:
+    """Whether ``3/sqrt(N)`` would keep nothing (fewer than 10 members).
+
+    A run starts with at least 10 (``check_members``), but failed members can leave fewer.
+    Stopping there would lose the simulations made, and every resume would stop again, so the
+    update uses the universal threshold (the user's decision, 2026-12-16).
+    """
+    return 3.0 / math.sqrt(members) >= 1.0
+
+
+def _noise_bound(members: int) -> float:
+    """Return ``3/sqrt(N)``, three standard deviations of a sample correlation where there is none.
+
+    Raises
+    ------
+    ValueError
+        If it is 1 or more (fewer than 10 members): nothing would be kept.
+    """
+    value = 3.0 / math.sqrt(members)
+    if value >= 1.0:
+        raise ValueError(
+            f"the fixed threshold 3/sqrt(N) = {value:.3g} keeps nothing with {members} "
+            "members: give cutoff below 1, or threshold = 'universal'"
+        )
+    return value
 
 
 def _universal_cutoff(
@@ -295,7 +468,7 @@ def _universal_cutoff(
     return cutoff
 
 
-def _hopeless(cutoff: NDArray[np.float64], size: int) -> NDArray[np.bool_]:
+def _hopeless(cutoff: NDArray[np.float64], counted: int) -> NDArray[np.bool_]:
     """Return the columns whose cutoff is 1 or more, with a warning if there are any.
 
     A correlation magnitude never exceeds 1, so a cutoff >= 1 means nothing in the column is
@@ -306,10 +479,10 @@ def _hopeless(cutoff: NDArray[np.float64], size: int) -> NDArray[np.bool_]:
     if np.any(hopeless):
         logger.warning(
             "adaptive localization: %d of %d columns have a noise cutoff >= 1 "
-            "(ensemble too small for block of %d); their updates are zeroed",
+            "(ensemble too small for a block of %d counted rows); their updates are zeroed",
             int(hopeless.sum()),
             hopeless.size,
-            size,
+            counted,
         )
     return hopeless
 
@@ -362,6 +535,7 @@ def threshold_taper(
     threshold: Threshold,
     cutoff: float,
     taper: Taper,
+    counted: NDArray[np.bool_] | None = None,
 ) -> NDArray[np.float64]:
     """Taper correlations against their noise level, per state block and column (upstream PET).
 
@@ -378,6 +552,8 @@ def threshold_taper(
         Correlations with the ensemble and with a shuffled one, ``(n_state, n_columns)``.
     block_sizes
         State block sizes; they add up to ``n_state``.
+    counted
+        The rows that count in ``sigma`` and ``n_block``, ``(n_state,)`` (``None``: all).
 
     Returns
     -------
@@ -393,11 +569,13 @@ def threshold_taper(
     for size in block_sizes:
         rows = slice(start, start + size)
         magnitude = np.abs(corr[rows])
-        noise = np.median(np.abs(corr_shuffled[rows]), axis=0) / 0.6745  # (n_columns,)
+        noise, n_counted = _noise_level(
+            corr_shuffled[rows], None if counted is None else counted[rows]
+        )  # (n_columns,)
         if threshold == "fixed":
             level = np.full(noise.shape, cutoff)
         elif threshold == "universal":
-            level = math.sqrt(2 * math.log(size)) * noise
+            level = math.sqrt(2 * math.log(max(n_counted, 1))) * noise
         elif threshold == "adaptive":
             level = cutoff * noise
         else:
@@ -410,12 +588,22 @@ def threshold_taper(
         # threshold reaches this at ordinary sizes (field blocks of 1e5 cells, N <~ 25).
         hopeless = level >= 1
         if np.any(hopeless):
+            # Only the universal threshold depends on the block's rows (sqrt(2 ln n) sigma):
+            # a fixed one is its value, an adaptive one its cutoff times the noise level.
+            if threshold == "fixed":
+                cause = f"the fixed threshold {cutoff:.3g}"
+            elif threshold == "adaptive":
+                cause = f"the adaptive cutoff {cutoff:.3g} times the noise level"
+            else:
+                cause = f"ensemble too small for a block of {n_counted} counted rows"
             logger.warning(
-                "adaptive_projected localization: %d of %d columns have a threshold >= 1 "
-                "(ensemble too small for a block of %d); their updates are zeroed",
+                "adaptive_projected localization: %d of %d columns of the state block at "
+                "rows %d-%d have a threshold >= 1 (%s); their updates are zeroed",
                 int(hopeless.sum()),
                 hopeless.size,
-                size,
+                start,
+                start + size - 1,
+                cause,
             )
         block = result[rows]
         if taper == "hard":
@@ -534,27 +722,38 @@ class _AdaptiveBase(EmitsDiagnostics):
     def __init__(
         self,
         block_sizes: Sequence[int],
-        threshold_scale: float = 1.0,
+        threshold_scale: float | None = None,
         taper: Taper = "hard",
-        threshold: Literal["universal", "fixed"] = "universal",
+        threshold: Literal["universal", "fixed"] | None = None,
         cutoff: float | None = None,
         unlocalized: TextList = (),
         variable_names: Sequence[str] | None = None,
+        noise_rows: NoiseRows = "varying",
     ) -> None:
+        if noise_rows not in ("varying", "all"):
+            raise ValueError(f"noise_rows must be 'varying' or 'all', got {noise_rows!r}")
+        self.noise_rows: NoiseRows = noise_rows
         if not block_sizes or any(size < 1 for size in block_sizes):
             raise ValueError(
                 f"block_sizes must be positive state-variable sizes, got {block_sizes}"
             )
         self._exempt = _unlocalized_blocks(unlocalized, variable_names, block_sizes)
-        if threshold_scale <= 0:
+        if threshold_scale is not None and threshold_scale <= 0:
             raise ValueError(f"threshold_scale must be positive, got {threshold_scale}")
+        if threshold is None:
+            # A configuration that scales the universal threshold asks for it: it keeps what it
+            # computed when that threshold was the default (until 2026-12-16).
+            threshold = "fixed" if threshold_scale is None else "universal"
         if taper not in ("hard", "soft", "sigmoid"):
             raise ValueError(f"taper must be 'hard', 'soft' or 'sigmoid', got {taper!r}")
         if threshold not in ("universal", "fixed"):
             raise ValueError(f"threshold must be 'universal' or 'fixed', got {threshold!r}")
         if threshold == "universal" and cutoff is not None:
-            raise ValueError("cutoff is the fixed threshold: give it with threshold = 'fixed'")
-        if threshold == "fixed" and threshold_scale != 1.0:
+            raise ValueError(
+                "cutoff is the fixed threshold: give it with threshold = 'fixed' (the default "
+                "without threshold_scale)"
+            )
+        if threshold == "fixed" and threshold_scale not in (None, 1.0):
             raise ValueError(
                 "threshold_scale scales the universal threshold: with threshold = 'fixed' give "
                 "the threshold itself as cutoff"
@@ -562,10 +761,11 @@ class _AdaptiveBase(EmitsDiagnostics):
         if cutoff is not None and not 0 < cutoff < 1:
             raise ValueError(f"cutoff must be in (0, 1), got {cutoff}")
         self.block_sizes = tuple(int(size) for size in block_sizes)
-        self.threshold_scale = threshold_scale
+        self.threshold_scale = 1.0 if threshold_scale is None else threshold_scale
         self.taper: Taper = taper
-        self.threshold = threshold
+        self.threshold: Literal["universal", "fixed"] = threshold
         self.cutoff = cutoff
+        self._announced: int | None = None
         self._restrictions: list[tuple[slice, ParameterMask]] = []
 
     def _taper(
@@ -574,6 +774,7 @@ class _AdaptiveBase(EmitsDiagnostics):
         # The shuffle is drawn either way, so the localization stream is the same (the
         # fixed threshold does not need the shuffled copy itself).
         order = derangement(rng, a.shape[-1])
+        self._announce(a.shape[-1])
         # Unlocalized variables (``exempt``) keep their whole step (rows of ones): their
         # correlations with the data may be real but weak per entry (a network's weights),
         # and are not computed (a large network's would be two dense (n_rows, n_columns)
@@ -595,53 +796,78 @@ class _AdaptiveBase(EmitsDiagnostics):
         sizes: Sequence[int],
     ) -> NDArray[np.float64]:
         """Return the taper of ``a``'s rows (blocks ``sizes``) against ``b``'s."""
-        if self.threshold == "fixed":
-            taper = adaptive_taper(
-                correlation(a, b), None, sizes, 1.0, self.taper,
-                fixed=self._fixed_cutoff(a.shape[-1]),
-            )  # fmt: skip
+        fixed = self._fixed_or_none(a.shape[-1])
+        if fixed is not None:
+            taper = adaptive_taper(correlation(a, b), None, sizes, 1.0, self.taper, fixed=fixed)
         else:
             taper = adaptive_taper(
                 correlation(a, b),
                 correlation(a[:, order], b),
                 sizes,
                 self.threshold_scale,
-                self.taper,
+                self._taper_rule(a.shape[-1]),
+                counted=self._counted(a, sizes),
             )
         return taper
+
+    def _counted(self, a: NDArray[np.float64], sizes: Sequence[int]) -> NDArray[np.bool_] | None:
+        """Return the rows the noise level counts (``None``: all)."""
+        return varying_rows(a, sizes) if self.noise_rows == "varying" else None
 
     def check_members(self, n: int) -> None:
         """Refuse an ensemble of ``n`` members a fixed ``3/sqrt(N)`` threshold keeps nothing with.
 
         Called when a run is validated, so the refusal comes before any simulation (as
-        ``adaptive_rows``', #216). A run whose failed members leave fewer than 10 stops at
-        its next taper with the same message.
+        ``adaptive_rows``', #216). A run whose failed members leave fewer than 10 goes on
+        with the universal threshold (:func:`too_few`).
 
         Raises
         ------
         ValueError
-            If ``threshold = "fixed"`` without ``cutoff`` and ``3/sqrt(n)`` is 1 or more.
+            If ``threshold = "fixed"`` without ``cutoff`` and ``3/sqrt(n)`` is 1 or more, and
+            some variable is localized.
         """
-        if self.threshold == "fixed":
-            self._fixed_cutoff(n)
+        if self._uses_default():
+            _noise_bound(n)
 
-    def _fixed_cutoff(self, members: int) -> float:
-        """Return the fixed threshold: ``cutoff``, or ``3/sqrt(N)`` for ``N`` members.
+    def _announce(self, members: int) -> None:
+        """Log which threshold the options chose, again when the members' number changes."""
+        if self._announced == members or (self._exempt and all(self._exempt)):
+            return
+        self._announced = members
+        default = 3.0 / math.sqrt(members) if self._uses_default() else None
+        if self.threshold != "fixed" or (default is not None and default >= 1.0):
+            found = f"estimated (universal, threshold_scale = {self.threshold_scale:g})"
+        elif default is not None:
+            found = f"fixed, {default:.3g} (3/sqrt(N))"
+        else:
+            found = f"fixed, {self.cutoff:.3g} (cutoff)"
+        _log_threshold(type(self).__name__, found, members, default, self.taper)
 
-        Raises
-        ------
-        ValueError
-            If ``3/sqrt(N)`` is 1 or more (fewer than 10 members): nothing would be kept.
+    def _uses_default(self) -> bool:
+        """Whether the threshold is ``3/sqrt(N)`` and some variable is localized."""
+        exempt = bool(self._exempt) and all(self._exempt)
+        return self.threshold == "fixed" and self.cutoff is None and not exempt
+
+    def _taper_rule(self, members: int) -> Taper:
+        """Return the taper used with ``members`` (:func:`few_members_taper` below 10)."""
+        if self._uses_default() and too_few(members):
+            return few_members_taper(self.taper)
+        return self.taper
+
+    def _fixed_or_none(self, members: int) -> float | None:
+        """Return the fixed threshold; ``None``: estimate it, or nothing is localized.
+
+        ``cutoff``, or ``3/sqrt(N)`` for ``N`` members; below 10, where that keeps nothing,
+        the universal threshold is estimated instead (:meth:`_announce` warns).
         """
+        if self.threshold != "fixed" or (self._exempt and all(self._exempt)):
+            return None
         if self.cutoff is not None:
             return self.cutoff
-        value = 3.0 / math.sqrt(members)
-        if value >= 1.0:
-            raise ValueError(
-                f"the fixed threshold 3/sqrt(N) = {value:.3g} keeps nothing with {members} "
-                "members: give cutoff below 1"
-            )
-        return value
+        if too_few(members):
+            return None
+        return _noise_bound(members)
 
 
 @localizations.register("adaptive_per_update")
@@ -656,20 +882,24 @@ class AdaptiveLocalization(_AdaptiveBase):
     block_sizes
         Sizes of the state variables (set from the state layout).
     threshold_scale
-        Multiplier of the universal threshold (PET ``autoadaloc`` value, ``nstd``).
+        Multiplier of the universal threshold (PET ``autoadaloc`` value, ``nstd``), default 1.
+        Giving it selects ``threshold = "universal"``.
     taper
         ``"hard"`` (default), ``"soft"`` or ``"sigmoid"`` (PET ``type``).
     threshold
-        ``"universal"`` (default): ``threshold_scale * sqrt(2 ln n_block) * sigma`` from the
-        shuffled correlations; ``"fixed"``: ``cutoff`` for every datum and cell (the user,
-        2026-10-20). The universal threshold grows with the block's size, so with many
-        cells and few members it can keep almost nothing (0.45 for 18,000 cells and 100
-        members); a fixed one does not.
+        ``"fixed"`` (default since 2026-12-16, unless ``threshold_scale`` is given):
+        ``cutoff`` for every datum and cell; ``"universal"``: ``threshold_scale *
+        sqrt(2 ln n_block) * sigma`` from the shuffled correlations, over the ``n_block`` rows
+        of the variable that ``noise_rows`` counts. The universal threshold
+        grows with the block's size, so with many cells and few members it can keep almost
+        nothing (0.45 for 18,000 cells and 100 members); a fixed one does not.
     cutoff
         The fixed threshold, in ``(0, 1)``; by default ``3/sqrt(N)`` for ``N`` members, three
         standard deviations of a sample correlation where there is none (Vossepoel, Evensen &
-        van Leeuwen 2025, eq. 6; 0.3 at 100). Only with ``threshold = "fixed"``, which also
-        takes no ``threshold_scale``. The ``hard`` taper keeps exactly ``|rho| > cutoff``;
+        van Leeuwen 2025, eq. 6; 0.3 at 100), which needs at least 10 members
+        to start (if failed members leave fewer, the universal one is used). Only with
+        ``threshold = "fixed"``, which also takes no ``threshold_scale``. The ``hard`` taper
+        keeps exactly ``|rho| > cutoff``;
         ``soft`` (Gaspari-Cohn of ``(1 - |rho|) / (1 - cutoff)``) reaches 0 only at
         ``|rho| = 2 cutoff - 1``, so below 0.5 it keeps a little of every correlation.
     unlocalized
@@ -679,10 +909,16 @@ class AdaptiveLocalization(_AdaptiveBase):
         2026-11-07: 0.0025% kept). Default none.
     variable_names
         Names of the state variables (set from the state layout).
+    noise_rows
+        Which rows an estimated threshold counts: ``"varying"`` (default) leaves out rows
+        constant over the ensemble, such as a grid's inactive cells; ``"all"`` counts them
+        too, which lowers the threshold and lets noise through (the rule until 2026-12-16;
+        runs started before resume with it). Unused by a fixed threshold.
 
     Differences from PET: the shuffle comes from the run's ``localization`` stream (a
     true derangement); thresholds are per state variable of the layout (PET: per
-    ``prod(FIELD)`` rows); columns whose cutoff is >= 1 are zeroed rather than reversed.
+    ``prod(FIELD)`` rows); columns whose cutoff is >= 1 are zeroed rather than reversed; the
+    default threshold is ``3/sqrt(N)`` (PET: the universal one).
     """
 
     available_diagnostics: ClassVar[Mapping[str, str]] = {
@@ -1214,20 +1450,22 @@ class PriorAdaptiveLocalization(_AdaptiveBase, _GainTaper):
         Sizes of the state variables (set from the state layout).
     threshold_scale
         Multiplier of the universal threshold (positive, default 1); larger keeps fewer
-        correlations. Not with ``threshold = "fixed"``.
+        correlations. Giving it selects ``threshold = "universal"``; not with ``"fixed"``.
     taper
         How correlations are kept: ``"hard"`` (default) keeps those above the threshold
         and drops the rest, ``"soft"`` scales them down smoothly with Gaspari-Cohn, and
         ``"sigmoid"`` uses a steep logistic step.
     threshold
-        ``"universal"`` (default): a threshold per state variable and datum, estimated
-        from correlations with a shuffled ensemble and growing with the variable's size;
-        ``"fixed"``: ``cutoff`` everywhere. With many cells and few members the universal
-        threshold can keep almost nothing; a fixed one does not.
+        ``"fixed"`` (default since 2026-12-16, unless ``threshold_scale`` is given):
+        ``cutoff`` for every datum and cell, whatever the variable's size; ``"universal"``: a
+        threshold per state variable and datum, estimated from correlations with a shuffled
+        ensemble and growing with the variable's size: with many cells and few members it can
+        keep almost nothing.
     cutoff
         The fixed threshold on ``|correlation|``, in ``(0, 1)``; by default ``3/sqrt(N)``
-        for ``N`` members (0.3 at 100), three standard deviations of a sample correlation
-        where there is none. Only with ``threshold = "fixed"``.
+        for ``N`` members (0.3 at 100; at least 10 members to start, and the universal one if
+        failed members leave fewer), three standard deviations of a sample correlation where
+        there is none. Only with ``threshold = "fixed"``.
     unlocalized
         State variables updated without localization (their taper rows are 1), e.g. a
         model-error network's parameters ``nn_params``, whose single weights correlate too
@@ -1235,6 +1473,11 @@ class PriorAdaptiveLocalization(_AdaptiveBase, _GainTaper):
         2026-11-07: 0.0025% kept). Default none.
     variable_names
         Names of the state variables (set from the state layout).
+    noise_rows
+        Which rows an estimated threshold counts: ``"varying"`` (default) leaves out rows
+        constant over the ensemble, such as a grid's inactive cells; ``"all"`` counts them
+        too, which lowers the threshold and lets noise through (the rule until 2026-12-16;
+        runs started before resume with it). Unused by a fixed threshold.
     taper_storage
         How the taper is kept between updates (memory and time differ; the results agree
         with ``"dense"`` up to rounding, about 1e-15 relative, since BLAS may round the
@@ -1282,7 +1525,8 @@ class PriorAdaptiveLocalization(_AdaptiveBase, _GainTaper):
     Differences from PET: PET-fork's ``ini_only`` branch multiplies the taper with gain
     built from state anomalies divided by the prior standard deviation and never scales
     back, so its step is off by that factor unless every prior std is 1. APEX uses the
-    unscaled anomalies.
+    unscaled anomalies. The default threshold is ``3/sqrt(N)`` (PET: the universal one; ADR
+    0004 revision 10).
     """
 
     available_diagnostics: ClassVar[Mapping[str, str]] = {
@@ -1292,9 +1536,9 @@ class PriorAdaptiveLocalization(_AdaptiveBase, _GainTaper):
     def __init__(
         self,
         block_sizes: Sequence[int],
-        threshold_scale: float = 1.0,
+        threshold_scale: float | None = None,
         taper: Taper = "hard",
-        threshold: Literal["universal", "fixed"] = "universal",
+        threshold: Literal["universal", "fixed"] | None = None,
         cutoff: float | None = None,
         unlocalized: TextList = (),
         variable_names: Sequence[str] | None = None,
@@ -1302,10 +1546,12 @@ class PriorAdaptiveLocalization(_AdaptiveBase, _GainTaper):
         block_rows: int = 4096,
         tapered_rows: Annotated[Mapping[str, int], TEXT] | None = None,
         frozen: TextList = (),
+        noise_rows: NoiseRows = "varying",
     ) -> None:
         super().__init__(
-            block_sizes, threshold_scale, taper, threshold, cutoff, unlocalized, variable_names
-        )
+            block_sizes, threshold_scale, taper, threshold, cutoff, unlocalized, variable_names,
+            noise_rows,
+        )  # fmt: skip
         if frozen:
             self._freeze(frozen, variable_names, tapered_rows or {})
         if tapered_rows:
@@ -1466,7 +1712,8 @@ class PriorAdaptiveLocalization(_AdaptiveBase, _GainTaper):
         state = np.ascontiguousarray(_normalised(prior_state))
         data = np.ascontiguousarray(_normalised(prior_predicted))
         n_data = data.shape[0]
-        fixed = self._fixed_cutoff(n) if self.threshold == "fixed" else None
+        fixed = self._fixed_or_none(n)
+        self._announce(n)
         blocks: list[tuple[int, int, bool, NDArray[np.float64] | None]] = []
         start = 0
         for index, size in enumerate(self.block_sizes):
@@ -1476,17 +1723,20 @@ class PriorAdaptiveLocalization(_AdaptiveBase, _GainTaper):
                 start = stop
                 continue
             if fixed is not None:
+                n_counted = size
                 cutoff = np.full(n_data, float(fixed))
             else:
-                shuffled = _normalised(prior_state[start:stop][:, order])
+                values = prior_state[start:stop]
+                counted = self._counted(values, [size])
+                n_counted = size if counted is None else int(counted.sum())
+                shuffled = _normalised(values[:, order])
                 noise = np.empty(n_data)
                 width = max(1, _CORRELATION_ELEMENTS // size)
                 for c in range(0, n_data, width):
                     corr = shuffled @ data[c : c + width].T / n
-                    noise[c : c + width] = np.median(np.abs(corr), axis=0)
-                noise /= 0.6745
-                cutoff = _universal_cutoff(noise, size, self.threshold_scale)
-            _hopeless(cutoff, size)
+                    noise[c : c + width], _ = _noise_level(corr, counted)
+                cutoff = _universal_cutoff(noise, n_counted, self.threshold_scale)
+            _hopeless(cutoff, n_counted)
             blocks.append((start, stop, False, cutoff))
             start = stop
         restrictions = [
@@ -1494,7 +1744,7 @@ class PriorAdaptiveLocalization(_AdaptiveBase, _GainTaper):
             for rows, mask in self._restrictions
         ]
         return _TaperBuilder(
-            state, data, blocks, restrictions, self.taper, fixed, self.threshold_scale
+            state, data, blocks, restrictions, self._taper_rule(n), fixed, self.threshold_scale
         )
 
     def export_state(self) -> dict[str, NDArray[Any]]:
@@ -1534,9 +1784,16 @@ class PriorAdaptiveLocalization(_AdaptiveBase, _GainTaper):
              np.unpackbits(arrays[f"recompute_mask_{k}"], axis=1, count=n_data).astype(bool))
             for k, (first, last) in enumerate(restricted)
         ]  # fmt: skip
-        fixed = self._fixed_cutoff(state.shape[-1]) if self.threshold == "fixed" else None
+        n = state.shape[-1]
+        fixed = self._fixed_or_none(n)
         return _TaperBuilder(
-            state, data, blocks, restrictions, self.taper, fixed, self.threshold_scale
+            state,
+            data,
+            blocks,
+            restrictions,
+            self._taper_rule(n),
+            fixed,
+            self.threshold_scale,
         )
 
     def restrict(self, rows: slice, mask: ParameterMask) -> None:
@@ -1800,17 +2057,27 @@ class ProjectedAdaptiveLocalization(EmitsDiagnostics):
         Sizes of the state variables (set from the state layout); each has its own noise
         levels (PET: per ``parameters`` block).
     threshold
-        ``"adaptive"`` (default): ``cutoff * sigma``; ``"fixed"``: ``cutoff``;
-        ``"universal"``: ``sqrt(2 ln n_block) * sigma`` (PET ``threshold``).
+        ``"fixed"`` (default since 2026-12-16, unless ``cutoff`` alone is given): ``cutoff``;
+        ``"adaptive"`` (PET's default): ``cutoff * sigma``; ``"universal"``:
+        ``sqrt(2 ln n_block) * sigma`` (PET ``threshold``).
     cutoff
-        The multiplier of ``sigma`` (``"adaptive"``) or the threshold itself (``"fixed"``,
-        in ``(0, 1)``); PET ``cutoff`` (also ``nstd``), default 0.3. Unused by
+        The threshold itself (``"fixed"``, in ``(0, 1)``), by default ``3/sqrt(N)`` for ``N``
+        members (at least 10 to start; the universal one if failed members leave fewer); or
+        the multiplier of ``sigma`` (``"adaptive"``; PET ``cutoff``,
+        also ``nstd``), default 0.3, which ``cutoff`` without ``threshold`` is. Unused by
         ``"universal"``.
     taper
         ``"hard"`` (default), ``"soft"`` or ``"sigmoid"`` (PET ``type``: ``hard``,
         ``soft``, ``sigm``).
+    noise_rows
+        Which rows an estimated threshold counts: ``"varying"`` (default) leaves out rows
+        constant over the ensemble, such as a grid's inactive cells; ``"all"`` counts them
+        too, which lowers the threshold and lets noise through (the rule until 2026-12-16;
+        runs started before resume with it). Unused by a fixed threshold.
 
-    Differences from PET: noise levels are per state variable of the layout (PET: per
+    Differences from PET: rows constant over the ensemble do not count in a noise level
+    (PET counts every row of a block; ``noise_rows = "all"``, which ``apex pet-import``
+    writes); noise levels are per state variable of the layout (PET: per
     ``parameters`` block of ``prod(field)`` or ``active`` rows, one block by default);
     columns whose threshold is >= 1 are zeroed (PET's soft taper amplifies there, its
     sigmoid gives up to 0.5); rows zeroed by PET's absolute ``1e-6`` std floor (a small
@@ -1818,7 +2085,8 @@ class ProjectedAdaptiveLocalization(EmitsDiagnostics):
     ``localization`` stream, as PET's (fixed points allowed). PET's ``projection =
     "ensemble"`` is not ported: it multiplies ``X2`` ``(r, N)`` by ``D_anom`` ``(n_data,
     N)``, which fails unless ``r == N == n_data`` (recorded in pet_parity.md);
-    ``adaptive_per_update`` tapers in the ensemble space.
+    ``adaptive_per_update`` tapers in the ensemble space. The default threshold is
+    ``3/sqrt(N)`` (PET: ``0.3 sigma``).
     """
 
     available_diagnostics: ClassVar[Mapping[str, str]] = {
@@ -1830,29 +2098,60 @@ class ProjectedAdaptiveLocalization(EmitsDiagnostics):
     def __init__(
         self,
         block_sizes: Sequence[int],
-        threshold: Threshold = "adaptive",
-        cutoff: float = 0.3,
+        threshold: Threshold | None = None,
+        cutoff: float | None = None,
         taper: Taper = "hard",
+        noise_rows: NoiseRows = "varying",
     ) -> None:
+        if noise_rows not in ("varying", "all"):
+            raise ValueError(f"noise_rows must be 'varying' or 'all', got {noise_rows!r}")
+        self.noise_rows: NoiseRows = noise_rows
         if not block_sizes or any(size < 1 for size in block_sizes):
             raise ValueError(
                 f"block_sizes must be positive state-variable sizes, got {block_sizes}"
             )
+        if threshold is None:
+            # A cutoff alone is PET's multiplier of the noise level, the default until
+            # 2026-12-16: such a configuration keeps what it computed.
+            threshold = "fixed" if cutoff is None else "adaptive"
         if threshold not in ("adaptive", "fixed", "universal"):
             raise ValueError(
                 f"threshold must be 'adaptive', 'fixed' or 'universal', got {threshold!r}"
             )
-        if not cutoff > 0:
+        if cutoff is None and threshold != "fixed":
+            cutoff = 0.3
+        if cutoff is not None and not cutoff > 0:
             raise ValueError(f"cutoff must be positive, got {cutoff}")
-        if threshold == "fixed" and not cutoff < 1:
+        if threshold == "fixed" and cutoff is not None and not cutoff < 1:
             # A correlation magnitude never exceeds 1: a fixed threshold >= 1 keeps nothing.
             raise ValueError(f"a fixed threshold must be in (0, 1), got cutoff = {cutoff}")
         if taper not in ("hard", "soft", "sigmoid"):
             raise ValueError(f"taper must be 'hard', 'soft' or 'sigmoid', got {taper!r}")
         self.block_sizes = tuple(int(size) for size in block_sizes)
         self.threshold: Threshold = threshold
-        self.cutoff = float(cutoff)
+        self.cutoff = None if cutoff is None else float(cutoff)
         self.taper: Taper = taper
+        self._announced: int | None = None
+
+    def check_members(self, n: int) -> None:
+        """Refuse an ensemble of ``n`` members a fixed ``3/sqrt(N)`` threshold keeps nothing with.
+
+        Raises
+        ------
+        ValueError
+            If the threshold is ``3/sqrt(n)`` and 1 or more (fewer than 10 members). A run
+            that failed members leave with fewer goes on with the universal threshold.
+        """
+        if self.cutoff is None:
+            _noise_bound(n)
+
+    def _level(self, members: int) -> tuple[Threshold, float]:
+        """Return the threshold's kind and its ``cutoff`` for ``members`` (ignored: universal)."""
+        if self.cutoff is not None:
+            return self.threshold, self.cutoff
+        if too_few(members):
+            return "universal", 1.0
+        return self.threshold, _noise_bound(members)
 
     def prepare(
         self,
@@ -1906,15 +2205,29 @@ class ProjectedAdaptiveLocalization(EmitsDiagnostics):
                 "PET's absolute 1e-6 and are not updated (rescale such variables)",
                 int(frozen.sum()),
             )
+        threshold, level = self._level(n_ensemble)
+        if self._announced != n_ensemble:
+            self._announced = n_ensemble
+            found = {
+                "fixed": f"fixed, {level:.3g} ({'3/sqrt(N)' if self.cutoff is None else 'cutoff'})",
+                "adaptive": f"estimated, {level:g} times the noise level (PET's)",
+            }.get(threshold, "estimated (universal)")
+            default = 3.0 / math.sqrt(n_ensemble) if self.cutoff is None else None
+            _log_threshold(type(self).__name__, found, n_ensemble, default, self.taper)
         # PET: corr_matrix(X, Y) and corr_matrix(X[:, rng.permutation(ne)], Y).
         shuffled = state_anomalies[:, rng.permutation(n_ensemble)]
         taper = threshold_taper(
             pearson_correlation(state_anomalies, projected_anomalies),
             pearson_correlation(shuffled, projected_anomalies),
             self.block_sizes,
-            self.threshold,
-            self.cutoff,
-            self.taper,
+            threshold,
+            level,
+            few_members_taper(self.taper)
+            if self.cutoff is None and too_few(n_ensemble)
+            else self.taper,
+            varying_rows(state_anomalies, self.block_sizes)
+            if self.noise_rows == "varying" and threshold != "fixed"  # only a noise level counts
+            else None,
         )  # (n_state, r)
         self._diagnostics.add("localization", "taper", taper)
         # C_xp = dX P^T, the state-projected-data covariance (n_state, r).

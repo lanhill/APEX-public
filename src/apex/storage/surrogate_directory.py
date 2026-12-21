@@ -15,6 +15,8 @@
       fields_connectivity.npz   the first run's mesh and cell graph, for a plugin with
                            ``uses_connectivity`` when its simulator's reader gives them
                            (``apex.domain.cell_graph.cell_graph_arrays``)
+      active_cells/        the active cells of the runs whose state fields were read, a file
+                           per distinct set of them
       simulations/member_<id>/   the simulator's work directories ([output] keep_simulations)
       coarse/              the coarse stack's runs ([coarse]; the coarse-only members too),
                            laid out as members/, snapshots.jsonl, simulations/
@@ -41,6 +43,7 @@ in a batch interrupted before then is run again on resume.
 import json
 import os
 import shutil
+import zipfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -64,6 +67,8 @@ GATE = "gate.json"
 SUMMARY = "summary.json"
 CHECK = "check.json"
 FIELDS_CONNECTIVITY = "fields_connectivity.npz"
+#: The active cells of the runs whose fields were read (``simulation.state_fields``).
+ACTIVE_CELLS = "active_cells"
 FAILED_MARKER = "APEX_FAILED"
 #: A build validated by folds: each fold's out-of-fold predictions
 #: (``folds/fold_<k>.npz``, a resume reads them) and the folds' record (``folds.json``).
@@ -80,6 +85,11 @@ def _write_text(path: Path, text: str) -> None:
     temporary = path.with_name(f".{path.name}.tmp")
     temporary.write_text(text, encoding="utf-8")
     os.replace(temporary, path)
+
+
+#: What reading a file that is not a whole ``.npz`` of ours raises (cut short, empty, a
+#: ``.npy``: no context manager).
+_UNREADABLE = (OSError, KeyError, ValueError, TypeError, EOFError, zipfile.BadZipFile)
 
 
 def _save_npz(path: Path, arrays: Mapping[str, NDArray[Any]]) -> None:
@@ -291,10 +301,25 @@ class SurrogateDirectory:
             raise ConfigError(f"cannot read {path}: {error}") from error
 
     def load_design(self) -> StoredDesign | None:
-        """Return the saved design, or ``None`` if it has not been drawn."""
+        """Return the saved design, or ``None`` if it has not been drawn.
+
+        Raises
+        ------
+        ConfigError
+            If its file cannot be read.
+        """
         path = self.path / DESIGN
         if not path.is_file():
             return None
+        try:
+            return self._read_design(path)
+        except _UNREADABLE as error:
+            raise ConfigError(
+                f"cannot read the design {path}: {type(error).__name__}: {error}"
+            ) from error
+
+    @staticmethod
+    def _read_design(path: Path) -> StoredDesign:
         with np.load(path, allow_pickle=False) as data:
             names = [str(n) for n in data["variables"]]
             outputs = "held_out_outputs" in data.files
@@ -542,6 +567,146 @@ class SurrogateDirectory:
         return path
 
 
+def snapshots_digest(path: Path) -> str:
+    """Return the digest a ``snapshots.npz`` records, without reading its arrays.
+
+    :func:`load_snapshots` checks it against the content.
+
+    Raises
+    ------
+    ConfigError
+        If the file is not one.
+    """
+    try:
+        with np.load(path, allow_pickle=False) as data:
+            return str(data["digest"])
+    except _UNREADABLE as error:
+        raise ConfigError(
+            f"cannot read the snapshots {path}: {type(error).__name__}: {error}"
+        ) from error
+
+
+@dataclass(frozen=True)
+class SnapshotHeader:
+    """What a ``snapshots.npz`` holds, without its values (:func:`read_snapshot_header`).
+
+    ``coarse_only`` is the number of runs on the coarse stack only, and ``field_cells`` the
+    cells of each state field.
+    """
+
+    sizes: Mapping[str, int]
+    keys: tuple[DataKey, ...]
+    fit_only_keys: tuple[DataKey, ...]
+    run_ids: tuple[int, ...]
+    failed: tuple[int, ...]
+    calibration_ids: tuple[int, ...]
+    coarse: bool
+    coarse_only: int
+    field_cells: Mapping[str, int]
+    field_times: tuple[str | float, ...]
+    provenance: SnapshotProvenance
+
+    @classmethod
+    def of(cls, snapshots: SnapshotSet) -> "SnapshotHeader":
+        """Return the header of snapshots in memory."""
+        only = snapshots.coarse_only_outputs
+        return cls(
+            sizes={v.name: v.size for v in snapshots.layout.variables},
+            keys=snapshots.keys,
+            fit_only_keys=snapshots.fit_only_keys,
+            run_ids=snapshots.run_ids,
+            failed=snapshots.failed,
+            calibration_ids=snapshots.calibration_ids,
+            coarse=snapshots.coarse_outputs is not None,
+            coarse_only=0 if only is None else only.shape[1],
+            field_cells={name: value.shape[0] for name, value in snapshots.fields.items()},
+            field_times=tuple(snapshots.field_times),
+            provenance=snapshots.provenance,
+        )
+
+
+def read_snapshot_header(path: Path) -> SnapshotHeader:
+    """Read what a ``snapshots.npz`` holds without reading its values.
+
+    For validation and plans, which a service makes of files that may be large: shapes come from
+    the arrays' own headers. The content is not checked against its digest
+    (:func:`load_snapshots` does, when the build reads it).
+
+    Raises
+    ------
+    ConfigError
+        If the file is not one.
+    """
+
+    def keys_of(text: object) -> tuple[DataKey, ...]:
+        return tuple(DataKey(t, d, i) for t, d, i in json.loads(str(text)))
+
+    try:
+        with np.load(path, allow_pickle=False) as data, zipfile.ZipFile(path) as archive:
+            held = set(data.files)
+            names = json.loads(str(data["field_names"])) if "field_names" in held else []
+            ids = {
+                name: tuple(int(i) for i in data[name]) if name in held else ()
+                for name in ("run_ids", "failed", "calibration_ids")
+            }
+            return SnapshotHeader(
+                sizes={str(v["name"]): int(v["size"]) for v in json.loads(str(data["layout"]))},
+                keys=keys_of(data["keys"]),
+                fit_only_keys=keys_of(data["fit_only_keys"]) if "fit_only_keys" in held else (),
+                **ids,
+                coarse="coarse_outputs" in held,
+                coarse_only=_stored_shape(archive, "coarse_only_outputs")[1]
+                if "coarse_only_outputs" in held
+                else 0,
+                field_cells={
+                    str(n): _stored_shape(archive, f"field_{i}")[0] for i, n in enumerate(names)
+                },
+                field_times=tuple(json.loads(str(data["field_times"]))) if names else (),
+                provenance=SnapshotProvenance.model_validate_json(str(data["provenance"])),
+            )
+    except _UNREADABLE as error:
+        raise ConfigError(
+            f"cannot read the snapshots {path}: {type(error).__name__}: {error}"
+        ) from error
+
+
+def _stored_shape(archive: zipfile.ZipFile, name: str) -> tuple[int, ...]:
+    """Return the shape of an ``.npz`` array from its header."""
+    with archive.open(f"{name}.npy") as stream:
+        version = np.lib.format.read_magic(stream)
+        read = (
+            np.lib.format.read_array_header_1_0
+            if version == (1, 0)
+            else np.lib.format.read_array_header_2_0
+        )
+        shape: tuple[int, ...] = read(stream)[0]
+    return shape
+
+
+def read_snapshot_inputs(
+    path: Path, header: SnapshotHeader
+) -> tuple[dict[str, NDArray[np.float64]], dict[str, NDArray[np.float64]]]:
+    """Return the inputs of the file's runs and of its own calibration runs, and nothing else.
+
+    Raises
+    ------
+    ConfigError
+        If the file is not one.
+    """
+    try:
+        with np.load(path, allow_pickle=False) as data:
+            runs = {name: data[f"input_{i}"] for i, name in enumerate(header.sizes)}
+            own = {
+                name: data[f"calibration_input_{i}"]
+                for i, name in enumerate(header.sizes if header.calibration_ids else ())
+            }
+    except _UNREADABLE as error:
+        raise ConfigError(
+            f"cannot read the snapshots {path}: {type(error).__name__}: {error}"
+        ) from error
+    return runs, own
+
+
 def load_snapshots(path: Path) -> SnapshotSet:
     """Read a ``snapshots.npz`` written by :meth:`SurrogateDirectory.save_snapshots`.
 
@@ -600,8 +765,10 @@ def load_snapshots(path: Path) -> SnapshotSet:
                 gradients=data["gradients"] if "gradients" in data.files else None,
             )
             recorded = str(data["digest"])
-    except (OSError, KeyError, ValueError) as error:
-        raise ConfigError(f"cannot read the snapshots {path}: {error}") from None
+    except _UNREADABLE as error:
+        raise ConfigError(
+            f"cannot read the snapshots {path}: {type(error).__name__}: {error}"
+        ) from error
     if snapshots.digest() != recorded:
         raise ConfigError(f"the snapshots {path} do not match their recorded digest")
     return snapshots

@@ -25,7 +25,7 @@ Differences: the schedule is read with a general record tokenizer (PET-fork spli
 import fnmatch
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
@@ -59,7 +59,7 @@ from apex.core.simulation import (
 )
 from apex.domain.case_state import SI_UNITS, StateTime, to_si
 from apex.domain.observations import DataKey
-from apex.domain.wells import PHASES, STATIC, WellSchedule, feature_names
+from apex.domain.wells import PHASES, STATIC, ProducerControls, WellSchedule, feature_names
 from apex.simulation.deck import report_values
 
 __all__ = [
@@ -276,26 +276,6 @@ ONE_ATMOSPHERE = {"metric": 1.01325, "field": 101325.0 / 6894.757293168}
 _CONTROL_KEYWORDS = ("WCONHIST", "WCONPROD", "WELTARG", "WHISTCTL", "TSTEP", "DATES")
 #: The history control modes :func:`producer_controls` supports.
 SUPPORTED_HISTORY_CONTROLS = ("LRAT",)
-
-
-@dataclass(frozen=True)
-class ProducerControls:
-    """A history producer's liquid-rate target and BHP floor at each report step.
-
-    Attributes
-    ----------
-    name
-        The well.
-    liquid_target
-        ``(n_steps,)``: its ``WCONHIST`` oil plus water rate at each report step, in the
-        deck's surface rate unit (sm3/day or stb/day); 0 while it has none.
-    bhp_floor
-        ``(n_steps,)``: its BHP limit, one atmosphere in the deck's pressure unit.
-    """
-
-    name: str
-    liquid_target: NDArray[np.float64]
-    bhp_floor: NDArray[np.float64]
 
 
 def producer_controls(

@@ -115,10 +115,42 @@ Suppose a history-matching case `CASE.toml` has 20 uncertain scalar inputs and y
 - `file`: columns of a stored ensemble, `ensemble_file`, an `.npz` with one `(size, n)` array per state variable.
 - `run`: the forecasts a history-matching run already holds. No simulator runs. The run must be of the same simulator stack, and its stored forecasts must be the keys' raw values. Members whose stored forecasts are not finite at every key are recorded as failed and left out. The held-out members are taken first from the run's members, chosen by the seed, and the training members come from the rest.
 - `store`: the runs a run store holds of the case's simulator stack (`store_dir`). No simulator runs. Each run is read again at the keys from its stored summary files, so a build may take keys the producing workflow never asked for. The stack is named by the `[simulator]` section alone: the simulator, the version its program reports where the members ran, its options without the program and without options that never change a run (`keep_files`, `timeout_s`, ...), and the deck template's folder by content. The version is the one where the case's members run, so the build's case keeps the `[execution]` the runs were made with (an executor that runs members on other machines asks them). Runs are taken in the order of their input digests; the held-out and training members are chosen among them by the seed, as with `run`. A build is named by the runs the store holds, not by its folder, so once the store has grown a new build goes in another `output_dir`. For a history-matching case without `[[parameterizations]]` (the store keeps the simulator's inputs, which are then the state), without fields and without a coarse stack. Runs a history match already kept enter a store with `apex runstore import RUN_DIR --store DIR`: only the members that finished (no failure marker, a log that ends normally, the case's keys and the schedule's last report date read), each with its attempts, under the program version the run recorded; a live run, a run whose input files changed since, and a run with model error are refused (files the deck includes are not recorded by a run, so a change to them is not seen: keep them as the run had them).
+- `snapshots`: runs chosen by id from a build's `snapshots.npz`. No simulator runs. See [Several models from the same runs](#several-models-from-the-same-runs).
+
+### Several models from the same runs
+
+To compare surrogates, fit them on the same runs and gate them on the same held-out runs. Make the runs once, then build each model from them:
+
+1. Write a build whose `[design]` gives every run you need, and make them with `uv run apex surrogate build BANK.toml --runs-only`. It writes `snapshots.npz` and stops; no model is fitted. (The same command without `--runs-only` fits one on these runs.)
+2. Name the runs each model takes in a JSON file, by their ids in `snapshots.npz` (its array `run_ids`):
+
+   ```json
+   {"training": [12, 13, 14, 15], "held_out": [0, 1]}
+   ```
+
+3. Give each model's build the plan `snapshots`:
+
+   ```toml
+   [design]
+   plan = "snapshots"
+   snapshots_file = "runs/bank/snapshots.npz"
+   runs_file = "split.json"
+   training = 4
+   held_out = 2
+   ```
+
+- Exactly the runs named are used, in that order. A run that is missing, failed or named twice is refused and named, and so is a held-out run whose inputs equal a training run's.
+- The case may ask for fewer keys, fields or field times than the file holds, but for none it lacks. Its simulator, options and deck must be those of the runs. The simulator's version is not compared, nor are the options, the deck and the case of a file that does not record their digests: check these yourself.
+- `calibration` names calibration runs, for a plugin that takes them (the file's own, or any of its runs). Without it there are none. `coarse_only` names runs on the coarse stack only, by position, since the file keeps them without ids; give their number as `coarse_only` in `[design]` too.
+- `[[parameterizations]]` are allowed: the file holds what the simulator received. For an optimization with them, keep the `design.npz` of the build that made the runs beside the file. It holds the controls, whose range the model's checks need. Name that build's file, not one of a build that itself took its runs from a file.
+- The build is identified by the file's content and the ids, so moving the files does not change it. For a plugin that takes the cell graph, building again after the graph beside the file changed fits the model again. A resume reads the file again, so keep it as long as you may resume.
+- With `--max-runs`, continue with `--resume DIR --runs-only`. A resume without `--runs-only`, or by the job service, fits a model once the runs are made.
+- `--runs-only` also records the simulator's cell graph when its case-state reader gives one, for surrogates on unstructured grids. An executor that reads the members' results on other hosts records none, and warns.
+- Not for plugins that learn from the simulator's gradients, nor with `--runs-only` for a plan that chooses its runs by fitting the surrogate.
 
 ### Versions updated from new runs
 
-A model registry keeps a surrogate's versions under `<registry>/<name>/versions/v<n>/`, each a complete build that is never changed in place; `registry.json` names the current one. `apex surrogate register BUILD_DIR NAME --root REGISTRY` takes a finished build that passed its gate in as version 1. `apex surrogate update NAME --root REGISTRY --store STORE` builds the next version from every run of the model's stack in the store (plan `store`), with the current version's share of held-out runs, once at least `--min-new-runs` (20) new runs reached the store (`--force` builds anyway); it runs no simulator. The new version is promoted only if it passes its gate; one that fails is kept, marked failed, and the current version stays. Each version's `lineage.json` records its parent, its runs and the current version's error on the new runs. `apex surrogate versions NAME --root REGISTRY` lists them.
+A model registry keeps a surrogate's versions under `<registry>/<name>/versions/v<n>/`, each a complete build that is never changed in place; `registry.json` names the current one. `apex surrogate register BUILD_DIR NAME --root REGISTRY` takes a finished build that passed its gate in as version 1. `apex surrogate update NAME --root REGISTRY --store STORE` builds the next version from every run of the model's stack in the store (plan `store`), with the first version's share of held-out runs, once at least `--min-new-runs` (20) new runs reached the store (`--force` builds anyway); it runs no simulator. Every run keeps its role from version to version: what a promoted version trained on is never held out later. Only the new runs are divided, and runs that reach the store while an update is building wait for the next one. The new version is promoted only if it passes its gate; one that fails is kept, marked failed, and the current version stays. Each version's `lineage.json` records its parent, its runs and their roles, and the current version's error on the new runs. `apex surrogate versions NAME --root REGISTRY` lists them.
 
 A history match keeps its runs and updates models through `[collect]`:
 
@@ -296,7 +328,7 @@ sigma_ratio = 0.5
 - **The gate** judges each predicted field by one pooled relative RMS error over its cells, dates and held-out runs: the RMS error over the RMS change from the first date for a pressure, over the field's range for other fields. Cells that are 0 throughout (inactive) are left out. The tolerance is `[gate] relative`'s for the field's kind (0.05 for pressures and saturations). `apex surrogate check` runs and gates the fields too.
 - **The deck's restarts** are checked before any run, as far as its text tells: a field date with no restart is refused.
 - **Refused:** a plugin that predicts no fields; fields with a `[coarse]` stack, an adaptive plan or plan `run`; a case with `[geophysics]`.
-- **History matching** still refuses field observations with a surrogate. Here the fields serve predictions and figures.
+- **History matching** can match logs and maps computed from these fields ([Logs and maps as data](field_responses.md)). A build with `outputs = "observations"` then saves the fields they need itself. The gate marks a field saved only for them as not required: the logs and maps must pass instead. Other field observations are refused with a surrogate.
 
 ## Responses for the fit only
 

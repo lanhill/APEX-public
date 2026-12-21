@@ -187,6 +187,8 @@ The configuration APEX builds, and its inputs, are in `apex_runs/<name>.inputs/`
 - Only local runs are supported.
 - RFT, breakthrough and seismic responses are not written back to ERT's storage; summaries and `GEN_DATA` are.
 - A deck must use APEX's member id, which is written as `APEX_MEMBER` in each run path, and not ERT's realization number. The two can differ, so if your deck uses the realization number to pick a file or a seed, switch it to the member id.
+- The workflow job `APEX_UPDATE` reads `apex.toml` at every update and keeps no record of the defaults a case started with. If you update APEX between two iterations, a changed default applies from the next one. Write the localization's `threshold` in `apex.toml` (for example `threshold = "fixed"`) so that it stays the same: its default changed on 2026-12-16. To continue a case from before that date with an estimated threshold, write `noise_rows = "all"` too.
+- `APEX_UPDATE` refuses a case with too few realizations for the default threshold (fewer than 10) at its first update, counting failed ones too. It does not check later updates: a case restarted at a later iteration, or one whose failed realizations leave fewer than 10, goes on with the universal threshold and a warning.
 
 ## An ERT case as a native APEX case
 

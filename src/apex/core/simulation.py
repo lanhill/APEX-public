@@ -1043,6 +1043,34 @@ class StatefulFieldModel(CaseFieldModel, Protocol):
 
 
 @runtime_checkable
+class FieldOperator(Protocol):
+    """Computes one observed field from a run's state fields.
+
+    A field is ``(n_cells, n)``, the ensemble axis last, over the whole structured grid in
+    Eclipse (F) order, or over an unstructured mesh's own cells.
+    """
+
+    @property
+    def fields(self) -> tuple[str, ...]:
+        """The state fields it reads, as the simulator names them (``"SGAS"``)."""
+        ...
+
+    @property
+    def size(self) -> int:
+        """The number of values it gives: the observed field's indices are 0 to ``size - 1``."""
+        ...
+
+    @property
+    def cells(self) -> NDArray[np.int64]:
+        """The cells it reads, ``(m,)``: they must lie in the mesh and be active."""
+        ...
+
+    def apply(self, fields: Mapping[str, NDArray[np.float64]]) -> NDArray[np.float64]:
+        """Return the values ``(size, n)`` of the fields, each ``(n_cells, n)``."""
+        ...
+
+
+@runtime_checkable
 class PriorGenerator(Protocol):
     """Draws the initial ensemble of one state variable."""
 

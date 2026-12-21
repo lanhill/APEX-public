@@ -251,7 +251,7 @@ def test_rows_without_spread_are_not_updated() -> None:
 
 def test_the_default_threshold_needs_ten_members(caplog: pytest.LogCaptureFixture) -> None:
     with pytest.raises(ValueError, match="keeps no data"):
-        _apex_step("ert_adaptive", _problem(n=9))
+        update_strategies.create("ert_adaptive").check_members(9)  # type: ignore[attr-defined]
     with caplog.at_level("WARNING"):
         _apex_step("ert_adaptive", _problem(n=20), threshold=0.999)
     assert "kept no state-datum pairs" in caplog.text

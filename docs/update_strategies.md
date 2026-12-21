@@ -162,7 +162,7 @@ A localized `gies` run, with a soft taper and a fixed correlation cutoff of 0.3:
 name = "gies"
 
 [method.strategy]
-name = "local_rlmmac"
+name = "rlmmac"
 
 [method.localization]
 name = "adaptive"
@@ -171,10 +171,11 @@ options = { taper = "soft", threshold = "fixed", cutoff = 0.3 }
 
 **Options of `adaptive`**
 
-- `threshold`: `"universal"` (default) or `"fixed"`. The universal threshold is estimated per state variable and datum from correlations with a shuffled ensemble, and it grows with the variable's size. With many cells and few members it can keep almost nothing; a fixed threshold does not.
-- `threshold_scale`: number, default `1.0`, positive. A multiplier of the universal threshold; larger keeps fewer correlations. Not with `threshold = "fixed"`.
-- `cutoff`: number in `(0, 1)`, unset by default, which means `3/sqrt(N)` for `N` members (0.3 at 100). The fixed threshold on the absolute correlation. Only with `threshold = "fixed"`.
-- `taper`: `"hard"` (default), `"soft"` or `"sigmoid"`. `"hard"` keeps correlations above the threshold and drops the rest, `"soft"` scales them down smoothly (Gaspari-Cohn), and `"sigmoid"` uses a steep logistic step.
+- `threshold`: `"fixed"` (default) or `"universal"`. The fixed threshold is `cutoff` for every datum and cell. The universal one is estimated per state variable and datum from correlations with a shuffled ensemble, and it grows with the variable's size: with many cells and few members it can keep almost nothing. (The universal threshold was the default until 2026-12-16; runs started before keep it when they resume.)
+- `threshold_scale`: positive number, unset by default. A multiplier of the universal threshold; larger keeps fewer correlations. Giving it selects `threshold = "universal"`; with `"fixed"` every value but 1 is refused.
+- `noise_rows`: `"varying"` (default) or `"all"`. Which cells the universal threshold counts. `"varying"` leaves out cells that are constant over the ensemble, such as inactive cells; `"all"` counts them too, which lowers the threshold and lets noise through. It was the rule until 2026-12-16, and runs started before keep it when they resume.
+- `cutoff`: number in `(0, 1)`, unset by default, which means `3/sqrt(N)` for `N` members (0.3 at 100). A run needs at least 10 members to start with this default; if failed members later leave fewer, the universal threshold is used, with a warning. Below 36 members a warning says that the default keeps only strong correlations. The fixed threshold on the absolute correlation. Only with `threshold = "fixed"`.
+- `taper`: `"hard"` (default), `"soft"` or `"sigmoid"`. `"hard"` keeps correlations above the threshold and drops the rest, `"soft"` scales them down smoothly (Gaspari-Cohn), and `"sigmoid"` uses a steep logistic step. With the default threshold, `"soft"` keeps part of every correlation from 37 members on: a correlation of zero has the weight 0.03 at 100 members and 0.14 at 1,000. Use `"hard"`, or a `cutoff` above 0.5, to remove it.
 - `unlocalized`: list of strings, default empty. State variables updated without localization (their taper rows are 1). Use it for variables whose single entries correlate too weakly with the data for the threshold, for example a parameter vector named `nn_params`, which would otherwise be switched off almost entirely.
 - `frozen`: list of strings, default empty. State variables never updated (their taper rows are 0): they keep their prior draw while the others are updated. Not together with `unlocalized` for the same variable, and not for every variable.
 - `tapered_rows`: a parity option for replicating a published study; see [the reference](reference/plugins/localizations.md).
@@ -197,8 +198,8 @@ options = { threshold = "fixed", cutoff = 0.3, unlocalized = ["nn_params"], tape
 
 **Options of `adaptive_per_update`**
 
-- `threshold`, `cutoff`, `taper` and `unlocalized` work as in `adaptive`. With `threshold = "fixed"` the option `threshold_scale` is not accepted. The `hard` taper keeps exactly the correlations with `|rho| > cutoff`; `soft` reaches 0 only at `|rho| = 2 cutoff - 1`, so below 0.5 it keeps a little of every correlation.
-- `threshold_scale`: number, default `1.0`. A multiplier of the universal threshold.
+- `threshold`, `noise_rows`, `cutoff`, `taper` and `unlocalized` work as in `adaptive`. With `threshold = "fixed"` the option `threshold_scale` is not accepted. The `hard` taper keeps exactly the correlations with `|rho| > cutoff`; `soft` reaches 0 only at `|rho| = 2 cutoff - 1`, so below 0.5 it keeps a little of every correlation.
+- `threshold_scale`: number, unset by default. A multiplier of the universal threshold, which it selects.
 
 **Options of `distance`**
 
@@ -214,7 +215,7 @@ options = { threshold = "fixed", cutoff = 0.3, unlocalized = ["nn_params"], tape
 **`adaptive_rows`**
 
 - `energy`: number, default `0.98`.
-- `threshold`: correlation threshold in `[0, 1)`. Unset by default, which means `3 / sqrt(N)` for `N` members. Below 10 members that default is 1 or more and the run is refused, so set `threshold` yourself. A higher threshold keeps fewer correlations.
+- `threshold`: correlation threshold in `[0, 1)`. Unset by default, which means `3 / sqrt(N)` for `N` members. That default needs at least 10 members to start; if failed members later leave fewer, the universal threshold is used, with a warning. Set `threshold` yourself to start with fewer. A higher threshold keeps fewer correlations.
 - `max_batch_mb`: number, default `256.0`.
 
 **`approx`**
@@ -226,7 +227,7 @@ options = { threshold = "fixed", cutoff = 0.3, unlocalized = ["nn_params"], tape
 **`ert_adaptive`**
 
 - `truncation`: number, default `0.99`.
-- `threshold`: correlation threshold. Unset by default: ERT's `3 / sqrt(N)`, which keeps nothing below ten members (the run is refused there; set `threshold` for small ensembles).
+- `threshold`: correlation threshold. Unset by default: ERT's `3 / sqrt(N)`, which needs at least 10 members to start; if failed members later leave fewer, the universal threshold is used, with a warning. Set `threshold` yourself to start with fewer.
 - `n_jobs`: integer, default `1`. Worker processes for the per-row-pattern inversions; 1 keeps the analysis within the run's own core.
 - `max_batch_mb`: number, default `256.0`.
 
@@ -424,8 +425,8 @@ uv run apex validate config.toml
 - **The ERT strategies need the `ert` extra.** Install it with `uv sync --locked --inexact --extra ert` (`--inexact` keeps the extras you already have); without it, `apex validate` refuses `ert_adaptive`, `ert_esmda` and `ert_localized` and says so.
 - **`ert_localized` needs `taper_file`.** It has no default, so the section is invalid without it, and the file's shape must match your state and data.
 - **Different defaults.** `energy` is `0.95` in `gmac`, `local_rlmmac` and `rlmmac`, and `0.98` elsewhere. The ERT strategies use `truncation` with `0.99`.
-- **Small ensembles and `threshold`.** The default `3 / sqrt(N)` is refused below ten members for `adaptive_rows` and `ert_adaptive`.
-- **Universal thresholds on large states.** With many cells and few members, the `adaptive` and `adaptive_per_update` localizations with `threshold = "universal"` can keep almost nothing. Use `threshold = "fixed"` with a `cutoff`, and do not combine it with `threshold_scale`.
+- **Small ensembles and `threshold`.** The default `3 / sqrt(N)` is refused below ten members for `adaptive_rows`, `ert_adaptive` and the adaptive localizations when a run starts: give a `cutoff`, or `threshold = "universal"`. If failed members leave fewer than ten later, they go on with the universal threshold and a warning. That threshold often keeps nothing of a large variable, and it is 0 for a variable with a single varying value: a `hard` taper then keeps every correlation of that variable, and a `soft` one still scales them. A `sigmoid` taper, which does not use that threshold, is replaced by the `soft` one for such updates.
+- **Universal thresholds on large states.** With many cells and few members, the `adaptive` and `adaptive_per_update` localizations with `threshold = "universal"` can keep almost nothing. Leave `threshold` and `threshold_scale` out to get the default `3 / sqrt(N)`.
 - **`es` and `esmda` refuse `full`.** Use `approx` with them.
 - **`gn_enrml` refuses `rlmmac`, `local_rlmmac` and `gmac`.** It runs at damping 0; use `approx`, `full`, `subspace`, `subspace2` or `margis`.
 - **Localization with `gies`.** Use `local_rlmmac`; `local_analysis` and `adaptive_rows` are refused.

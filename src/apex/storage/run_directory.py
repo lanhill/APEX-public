@@ -93,7 +93,7 @@ from apex.core.errors import WorkflowError
 from apex.domain.results import IterationRecord
 
 #: Version of new runs' configuration snapshots (see :meth:`RunDirectory.snapshot_version`).
-SNAPSHOT_VERSION = 8
+SNAPSHOT_VERSION = 9
 
 #: The key prefix of an array stored as a reference to another file's.
 REFERENCE_PREFIX = "ref:"
@@ -259,6 +259,9 @@ class RunDirectory:
         Version 8 (2026-12-14): intermediate iterates in float32 and no resume state after
         the end by default (``[output] intermediate_iterates``, ``keep_resume_state``; ADR
         0009 revision 2); older snapshots keep every file as it was written.
+        Version 9 (2026-12-16): the adaptive localizations' threshold defaults to ``3/sqrt(N)``;
+        older snapshots keep the threshold estimated from shuffled
+        correlations.
         """
         marker = self.path / "snapshot_version"
         return int(marker.read_text().strip()) if marker.exists() else 1

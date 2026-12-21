@@ -5,7 +5,7 @@ generated: reference
 
 # Configuring history match: reference
 
-Every one of these 18 items, with its options, as APEX's code defines them. Written from the code; the user guide teaches their use.
+Every one of these 19 items, with its options, as APEX's code defines them. Written from the code; the user guide teaches their use.
 
 ## `history_match:case`
 
@@ -61,6 +61,11 @@ a plugin switch contradicts `[output]`.
 | option | type | default | description |
 |---|---|---|---|
 | `min_success_fraction` | number | 0.9 | Drop failed members and continue while at least this fraction of the current ensemble succeeds; otherwise abort. |
+
+## `history_match:field_responses`
+
+Observed field data (logs, plume maps) computed from the fields the simulator writes.
+
 
 ## `history_match:geophysics`
 
@@ -205,7 +210,9 @@ ES-MDA (redrawn each step) and once for iterative methods. …
 | `diagnostics` | array | | Diagnostics to save (checkpoints/diagnostics_<k>.npz), e.g. ["taper", "strategy.singular_values"]; default none. A bare name applies to every plugin producing it, 'role.name' to one role (method, strategy, localization). A plugin section's own diagnostics table overrides this for that plugin. |
 | `diagnostics_every` | integer | 1 | Save diagnostics every k-th iteration. A plugin's diagnostics.every overrides it. |
 | `diagnostics_max_mb` | number | 200.0 | Size limit per item and step (MB); larger items are skipped, noted in the step's index. A plugin's diagnostics.max_mb overrides it. |
-| `keep_simulations` | string | all | Which simulator work directories (runs/<name>/simulations/iter_<k>/) to keep: all (default); failed (only failed members'); last (only the latest forecast's); failed_and_last (the latest forecast's and every failed member's); none. Results never depend on them. |
+| `intermediate_iterates` | string | float32 | Precision of the state in saved iterates the run cannot need again: float32 (default) rewrites them in single precision once a later checkpoint is written (relative error about 6e-8; the forecasts stay float64; the prior, the latest iterate and cross validation's current selection are never rewritten); float64 keeps every iterate as computed. |
+| `keep_resume_state` | boolean | false | Keep the algorithm's resume state (checkpoints/algorithm_state_<n>.npz) after the run completes. Off by default: a complete run has nothing to continue (its resume gives its result, unchanged, either way), and its results never read it. A run stopped before the end always keeps it. |
+| `keep_simulations` | string | failed_and_last | Which simulator work directories (runs/<name>/simulations/iter_<k>/) to keep: all; failed (only failed members'); last (only the latest forecast's); failed_and_last (the latest forecast's and every failed member's; the default since 2026-12-14, was all); none. Results never depend on them. |
 | `save_raw_forecasts` | boolean | false | With data transforms: also save the untransformed forecasts (raw_predicted) in each saved step. |
 | `save_rejected_trials` | boolean | false | Iterative methods: also save each rejected trial ensemble and forecast (checkpoints/trial_<k>.npz). |
 

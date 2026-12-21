@@ -33,6 +33,7 @@ from apex.algorithms.data_assimilation.registries import (
     methods,
     update_strategies,
 )
+from apex.algorithms.field_operators import field_operators
 from apex.algorithms.geophysics.registries import (
     avo_attributes,
     displacement_kernels,
@@ -66,6 +67,8 @@ REGISTRIES: dict[str, Registry[Any]] = {
     "data_transforms": plugins.data_transforms,
     "parameterizations": plugins.parameterizations,
     "model_error_models": plugins.model_error_models,
+    # observed field data computed from a run's states, `[[field_responses]]`.
+    "field_operators": field_operators,
     "metrics": plugins.metrics,
     "stopping_rules": plugins.stopping_rules,
     "forecast_scores": plugins.forecast_scores,
@@ -119,6 +122,7 @@ WORKFLOWS: dict[str, str] = {
             "data_transforms",
             "parameterizations",
             "model_error_models",
+            "field_operators",
             "metrics",
             "stopping_rules",
             "chop_components",
@@ -668,6 +672,7 @@ def plugin_sections(config: HistoryMatchConfig) -> list[tuple[str, PluginSection
         *(("parameterizations", section) for section in config.parameterizations),
         *((("model_error_models", config.model_error),) if config.model_error else ()),
         *geophysics_sections(config),
+        *(("field_operators", r.plugin()) for r in config.field_responses),
         # "data_mismatch" names the objective, always recorded, not a plugin.
         *(("metrics", s) for s in config.metrics or [] if s.name != "data_mismatch"),
     ]

@@ -21,11 +21,12 @@ import datetime as dt
 import hashlib
 import math
 import re
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal, Self
+from typing import Annotated, Any, Literal, Self
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -66,6 +67,14 @@ DomainExtent = Literal["box", "hull", "mahalanobis"]
 DEFAULT_RELATIVE: Mapping[QuantityKind, float] = MappingProxyType(
     {"pressure": 0.05, "rate": 0.05, "plume": 0.1, "mass": 0.01, "other": 0.05}
 )
+
+
+#: Core's design plans (``[design] plan``), and of them those that simulate nothing.
+CORE_PLANS = ("prior", "lhs", "file", "run", "store", "snapshots")
+STORED_PLANS = ("run", "store", "snapshots")
+
+#: A run's id in a snapshot file.
+RunId = Annotated[int, Field(strict=True, ge=0)]
 
 
 class _Frozen(BaseModel):
@@ -154,10 +163,13 @@ class SnapshotProvenance(_Frozen):
     options_digest: str | None = Field(default=None, description="SHA-256 of its options.")
     deck_digest: str | None = Field(default=None, description="SHA-256 of the deck template.")
     case_digest: str | None = Field(default=None, description="SHA-256 of the case's inputs.")
-    plan: str | None = Field(default=None, description="The design: prior, lhs, file or run.")
+    plan: str | None = Field(default=None, description="The design's plan.")
     seed: int | None = None
     apex_commit: str | None = None
-    source: str | None = Field(default=None, description="The run directory, if any.")
+    source: str | None = Field(
+        default=None,
+        description="A run's or a store's folder, or a snapshot file's digest.",
+    )
     coarse: "SnapshotProvenance | None" = Field(
         default=None, description="The coarse stack's, for coarse-corrected surrogates."
     )
@@ -874,7 +886,8 @@ class DatatypeGate(_Frozen):
         default=None, description="The kind of quantity, for a relative measure."
     )
     error: float | None = Field(
-        description="RMS error / sigma, the largest relative error, or a field's pooled "
+        description="RMS error / sigma (of [[field_responses]] data, the largest of their "
+        "times'), the largest relative error, or a field's pooled "
         "relative RMS error; None: not finite (a prediction that is not finite, or an error "
         "against a reference of scale 0)."
     )
@@ -895,6 +908,13 @@ class DatatypeGate(_Frozen):
     tolerance: float
     values: int = Field(description="How many values were compared.")
     passed: bool
+    #: Left out of every dump while True: records without reported entries keep their bytes.
+    required: bool = Field(
+        default=True,
+        exclude_if=lambda value: value,
+        description="Whether the verdict needs it; false for a state field saved only to "
+        "compute [[field_responses]], which is reported (the data computed from it must pass).",
+    )
 
 
 class RankGate(_Frozen):
@@ -904,6 +924,32 @@ class RankGate(_Frozen):
     tolerance: float
     runs: int
     passed: bool
+
+
+class ResponseGate(_Frozen):
+    """A map or log of ``[[field_responses]]`` at one time, as a gate compared it."""
+
+    operator: str = Field(description="Digest of the operator, its field and its groups.")
+    indices: str = Field(description="Digest of the value indices compared.")
+    variances: str = Field(
+        description="Digest of the observation errors it was judged by, in the indices' order."
+    )
+    rms: float | None = Field(
+        description="The RMS error over those indices in the data's own units, which judges it "
+        "for other observation errors too; None: not finite."
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _known_form(cls, data: object) -> object:
+        """Say what to do with a record of before a gate named the indices it compared."""
+        if isinstance(data, str) or (isinstance(data, Mapping) and "indices" not in data):
+            raise ValueError(
+                "a gate of [[field_responses]] recorded by an earlier development version of "
+                "APEX, which did not say which values it compared: build the surrogate again, or "
+                "delete the check's folder and check it again"
+            )
+        return data
 
 
 class GateResult(_Frozen):
@@ -917,6 +963,13 @@ class GateResult(_Frozen):
     rank: RankGate | None = None
     tolerances: GateTolerances
     passed: bool
+    #: Left out of every dump while empty: gates without field responses keep their bytes.
+    responses: dict[str, ResponseGate] = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+        description="The [[field_responses]] gated, by 'datatype@time': a history match with "
+        "others, or with errors too small for them, needs a check first.",
+    )
 
     def failures(self) -> list[str]:
         """Return what failed, one line each (empty if it passed)."""
@@ -924,12 +977,12 @@ class GateResult(_Frozen):
             f"{d.datatype}: {d.measure} error "
             f"{'not finite' if d.error is None else format(d.error, '.4g')} > {d.tolerance:.4g}"
             for d in self.datatypes
-            if not d.passed
+            if d.required and not d.passed
         ]
         if self.rank is not None and not self.rank.passed:
             rho = "undefined" if self.rank.correlation is None else f"{self.rank.correlation:.4g}"
             lines.append(f"objective rank correlation {rho} < {self.rank.tolerance:.4g}")
-        if not self.datatypes and self.rank is None:
+        if not any(d.required for d in self.datatypes) and self.rank is None:
             lines.append("nothing was gated")
         return lines
 
@@ -1256,6 +1309,8 @@ class DesignSection(_Frozen):
       free snapshots, read from their stored summary files at the keys, no
       simulator run; for a case without ``[[parameterizations]]`` (the store keeps the
       simulator's inputs, which are then the state) and without fields or a coarse stack;
+    - ``snapshots``: the runs ``runs_file`` names by id, from a build's ``snapshots_file``,
+      no simulator run;
     - another plan of the registry ``surrogate_designs``, with its
       ``options``: e.g. an adaptive plan that chooses training runs where the surrogate is
       uncertain (the held-out runs are drawn from the prior first, fixed by the seed).
@@ -1263,10 +1318,11 @@ class DesignSection(_Frozen):
     With ``[[parameterizations]]`` in the case, the design is drawn in state space and each
     member mapped to the properties its simulator reads, which are the surrogate's inputs.
 
-    ``coarse_only`` (with a ``[coarse]`` stack; plans ``prior``, ``lhs`` and ``file``) adds
-    members run on the coarse stack only, drawn after the held-out and the training runs (so
-    those stay the same for a given seed; plan ``file``: the next columns), e.g. for a
-    network pretrained on many cheap coarse runs and fine-tuned on the fewer fine ones.
+    ``coarse_only`` (with a ``[coarse]`` stack; plans ``prior``, ``lhs`` and ``file``, and
+    ``snapshots``, which names runs already made) adds members run on the coarse stack
+    only, drawn after the held-out and the training runs (so those stay the same for a
+    given seed; plan ``file``: the next columns), e.g. for a network pretrained on many
+    cheap coarse runs and fine-tuned on the fewer fine ones.
 
     ``validation``: ``held_out`` (the default) gates the shipped model
     on its held-out runs; ``folds`` makes every design run a training run (``held_out = 0``)
@@ -1275,12 +1331,12 @@ class DesignSection(_Frozen):
     ``folds`` (K, default 5) near-equal folds (``numpy.array_split``); each fold is predicted
     by the plugin fitted on the other folds' runs, the gate is evaluated once over every
     run's out-of-fold prediction, and the shipped model is fitted on every run, so it is not
-    itself gated. Plans ``prior``, ``lhs``, ``file``, ``run`` and ``store`` only.
+    itself gated. Not for a plan of the registry that fits as it goes.
     """
 
     plan: str = Field(
         default="prior",
-        description="prior, lhs, file, run, store, or another plan of the registry "
+        description="prior, lhs, file, run, store, snapshots, or another plan of the registry "
         "surrogate_designs.",
     )
     options: dict[str, JsonValue] = Field(
@@ -1319,6 +1375,31 @@ class DesignSection(_Frozen):
     )
     run_dir: Path | None = Field(default=None, description="run: a history-matching run.")
     store_dir: Path | None = Field(default=None, description="store: a run store's folder.")
+    held_out_digests: tuple[str, ...] | None = Field(
+        default=None,
+        description="store: the held-out runs by their input digests (set by apex surrogate "
+        "update, which keeps every run's role from version to version), with "
+        "training_digests; unset: chosen by a keyed hash of the digests.",
+    )
+    training_digests: tuple[str, ...] | None = Field(
+        default=None,
+        description="store, with held_out_digests: the training runs likewise. Runs of the "
+        "store that no role names are not used.",
+    )
+    calibration_digests: tuple[str, ...] = Field(
+        default=(),
+        description="store, with held_out_digests: the calibration runs likewise.",
+    )
+    snapshots_file: Path | None = Field(
+        default=None,
+        description="snapshots: a build's snapshots.npz, whose runs runs_file chooses from .",
+    )
+    runs_file: Path | None = Field(
+        default=None,
+        description="snapshots: a JSON file naming the runs by their ids in snapshots_file: "
+        "training, held_out and, optionally, calibration and coarse_only (the last by "
+        "position).",
+    )
     iterations: Literal["all"] | list[int] = Field(
         default="all", description="run: its saved iterates whose members are pooled."
     )
@@ -1366,6 +1447,17 @@ class DesignSection(_Frozen):
         # And the run store's folder: builds of other plans keep their bytes.
         if document.get("store_dir") is None:
             document.pop("store_dir", None)
+        # And the snapshot file's chosen runs.
+        for name in ("snapshots_file", "runs_file"):
+            if document.get(name) is None:
+                document.pop(name, None)
+        # And the roles an update fixes (2026-12-16).
+        if document.get("held_out_digests") is None:
+            document.pop("held_out_digests", None)
+        if document.get("training_digests") is None:
+            document.pop("training_digests", None)
+        if not document.get("calibration_digests"):
+            document.pop("calibration_digests", None)
         return document
 
     @property
@@ -1391,9 +1483,9 @@ class DesignSection(_Frozen):
                 f"validation = 'folds' makes every design run a training run: held_out must be "
                 f"0, got {self.held_out}"
             )
-        if self.plan not in ("prior", "lhs", "file", "run", "store"):
+        if self.plan not in CORE_PLANS:
             raise ValueError(
-                f"validation = 'folds' is for plans prior, lhs, file, run and store; plan "
+                f"validation = 'folds' is for plans {', '.join(CORE_PLANS)}; plan "
                 f"{self.plan!r} chooses its runs with the surrogate and its held-out runs"
             )
         if self.n_folds > self.training:
@@ -1405,8 +1497,11 @@ class DesignSection(_Frozen):
 
     @model_validator(mode="after")
     def _plan_inputs(self) -> Self:
-        needs = {"file": "ensemble_file", "run": "run_dir", "store": "store_dir"}
-        for plan, option in needs.items():
+        needs = (
+            ("file", "ensemble_file"), ("run", "run_dir"), ("store", "store_dir"),
+            ("snapshots", "snapshots_file"), ("snapshots", "runs_file"),
+        )  # fmt: skip
+        for plan, option in needs:
             given = getattr(self, option) is not None
             if (self.plan == plan) != given:
                 raise ValueError(
@@ -1414,7 +1509,36 @@ class DesignSection(_Frozen):
                     if given
                     else f"plan = {plan!r} needs {option}"
                 )
-        if self.options and self.plan in ("prior", "lhs", "file", "run", "store"):
+        if self.held_out_digests is None or self.training_digests is None:
+            if self.calibration_digests or self.held_out_digests != self.training_digests:
+                raise ValueError(
+                    "held_out_digests and training_digests go together, and "
+                    "calibration_digests need them"
+                )
+        elif self.plan != "store":
+            raise ValueError("held_out_digests and training_digests are for plan = 'store'")
+        else:
+            fixed = (*self.held_out_digests, *self.training_digests, *self.calibration_digests)
+            if len(set(fixed)) != len(fixed):
+                raise ValueError(
+                    "held_out_digests, training_digests and calibration_digests name a run twice"
+                )
+            if self.calibration is not None and len(self.calibration_digests) > self.calibration:
+                raise ValueError(
+                    f"calibration = {self.calibration}, but calibration_digests name "
+                    f"{len(self.calibration_digests)} runs"
+                )
+            if len(self.training_digests) != self.training:
+                raise ValueError(
+                    f"training = {self.training}, but training_digests name "
+                    f"{len(self.training_digests)} runs"
+                )
+            if len(self.held_out_digests) != self.held_out:
+                raise ValueError(
+                    f"held_out = {self.held_out}, but held_out_digests name "
+                    f"{len(self.held_out_digests)} runs"
+                )
+        if self.options and self.plan in CORE_PLANS:
             raise ValueError(f"plan = {self.plan!r} takes no options")
         if self.box and self.plan != "lhs":
             raise ValueError("box is for plan = 'lhs'")
@@ -1422,12 +1546,38 @@ class DesignSection(_Frozen):
             raise ValueError("iterations are for plan = 'run'")
         if self.coarse_only and self.plan in ("run", "store"):
             raise ValueError(
-                f"coarse_only is for drawn designs (prior, lhs, file): plan = {self.plan!r} "
+                f"coarse_only is for plans prior, lhs, file and snapshots: plan = {self.plan!r} "
                 "reuses stored forecasts and has no coarse runs; remove coarse_only"
             )
         for name, (lower, upper) in self.box.items():
             if not (math.isfinite(lower) and math.isfinite(upper) and lower <= upper):
                 raise ValueError(f"box of {name!r} needs finite bounds, lower <= upper")
+        return self
+
+
+class ChosenRuns(_Frozen):
+    """The runs a build takes from a snapshot file (``[design] runs_file``).
+
+    Ids are the runs' member ids in the file (``run_ids``, or ``calibration_ids``); the
+    coarse-only runs, which the file keeps without ids, are given by their positions in it.
+    Exactly these are used, in this order.
+    """
+
+    training: tuple[RunId, ...]
+    held_out: tuple[RunId, ...] = ()
+    calibration: tuple[RunId, ...] = ()
+    coarse_only: tuple[RunId, ...] = ()
+
+    @model_validator(mode="after")
+    def _once(self) -> Self:
+        for what, ids in (
+            ("training, held_out and calibration",
+             (*self.training, *self.held_out, *self.calibration)),
+            ("coarse_only", self.coarse_only),
+        ):  # fmt: skip
+            twice = sorted(i for i, n in Counter(ids).items() if n > 1)
+            if twice:
+                raise ValueError(f"{what} name runs {twice} more than once")
         return self
 
 
@@ -1583,7 +1733,9 @@ class SurrogateBuildPlan(_Frozen):
         description="validation = 'folds': K, the folds the fitting procedure is gated on "
         "(absent: gated on the held-out runs).",
     )
-    simulator_runs: int = Field(description="Full runs the design needs (0 for plan 'run').")
+    simulator_runs: int = Field(
+        description="Full runs the design needs (0 for plans run, store, snapshots)."
+    )
     coarse_only: int = Field(default=0, description="Of them, runs on the coarse stack only.")
     calibration: int = Field(
         default=0,
@@ -1642,7 +1794,12 @@ class SurrogateBuildSummary(_Frozen):
     held_out_runs: int
     failed: list[int] = Field(default_factory=list)
     pending: int = 0
-    simulator_runs: int = Field(description="Full runs taken (0 for plan 'run').")
+    simulator_runs: int = Field(description="Full runs taken (0 for plans run, store, snapshots).")
+    runs_only: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="The build made its runs and stopped before the fit, as asked (--runs-only).",
+    )
     coarse_only_runs: int = Field(
         default=0, description="Successful runs on the coarse stack only ([design] coarse_only)."
     )

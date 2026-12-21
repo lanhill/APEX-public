@@ -229,6 +229,18 @@ def test_a_template_expression_alone_on_a_line_is_noted(tmp_path: Path) -> None:
     assert "is a template expression" in note
 
 
+def test_a_record_that_begins_with_an_expression_is_no_keyword(tmp_path: Path) -> None:
+    """A regression: EQUIL's record with templated depths made every restart unsure."""
+    dates = "RPTRST\n BASIC=2 /\nDATES\n 1 JUN 2020 /\n/\n"
+    deck = _deck(tmp_path, "EQUIL\n ${'%.8g' % top} ${p['a']} 0 /", dates)
+    assert not restart_schedule(deck).unresolved
+    for alone in ("${a} ${b}", "${f({1: 2})}", "${{'a': {'b': {}}}['a']}", "${a}\\",
+                  "${a.replace('}', '')}", "${a}<%doc>b</%doc>", "${a} DATES",
+                  "${a} /"):  # fmt: skip
+        deck = _deck(tmp_path, "", dates + alone)
+        assert restart_schedule(deck).unresolved
+
+
 # --- what the text says about the output files ----------------------------
 
 

@@ -556,6 +556,8 @@ class SurrogateSummarizer:
             notes.append("speedup counts each member's coarse run with its prediction")
         elif cost.simulation == "early":
             notes.append("no speedup: each member is also simulated up to the model's date")
+        if summary.runs_only:
+            notes.append("runs only, as asked (--runs-only): no model is fitted")
         if summary.gate is not None:
             for entry in summary.gate.datatypes:
                 error = math.inf if entry.error is None else entry.error
@@ -563,6 +565,11 @@ class SurrogateSummarizer:
                 rows.append(_single("gate_tolerance", entry.datatype, 1, entry.tolerance))
             rows.append(_single("gate_passed", "all", 1, float(summary.gate.passed)))
             notes += [f"gate failed: {line}" for line in summary.gate.failures()]
+            if reported := [d.datatype for d in summary.gate.datatypes if not d.required]:
+                notes.append(
+                    f"gate: {', '.join(reported)} measured only, not required to pass (the "
+                    "field responses computed from it are)"
+                )
         if folds is not None:
             rows.append(_single("folds", "all", 1, folds.folds))
             for fold in folds.per_fold:

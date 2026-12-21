@@ -256,3 +256,25 @@ def test_a_wrapper_is_judged_by_the_method_it_runs() -> None:
     _method_steps(method)
     assert method["max_iterations"].startswith("not used")
     assert method["steps"] == 4
+
+
+def test_a_hyper_localization_checks_the_ensemble_before_the_run(linear_case: CaseFactory) -> None:
+    """It is created at the start only; 3/sqrt(N) with 8 members was refused after the prior's
+    simulations (the review)."""
+    method = _chop(LENGTH_SCALES, ', hyper_localization = "adaptive_prior"')
+    case = linear_case(ensemble_size=8, method=method)
+    with pytest.raises((ConfigError, ValueError), match="keeps nothing with 8 members"):
+        composition.start(case.config)
+    assert not list(case.directory.glob("runs/*/checkpoints/iter_0.npz"))
+
+    # A wrong option is said then too, not swallowed.
+    named = '{ name = "adaptive_prior", options = { taper = "round" } }'
+    method = _chop(LENGTH_SCALES, f", hyper_localization = {named}")
+    with pytest.raises(ConfigError, match="hyper_localization 'adaptive_prior': taper must be"):
+        composition.build_run(
+            composition.load_config(linear_case(name="bad", method=method).config)
+        )
+
+    named = '{ name = "adaptive_prior", options = { threshold = "universal" } }'
+    method = _chop(LENGTH_SCALES, f", hyper_localization = {named}")
+    composition.start(linear_case(name="universal", ensemble_size=8, method=method).config)

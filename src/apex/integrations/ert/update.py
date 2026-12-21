@@ -73,6 +73,8 @@ class ErtUpdateInput:
         APEX checks it as its own (``sum(1 / alpha) = 1``).
     iteration
         ERT's prior iteration: the step of the schedule (0 for the first update).
+    members
+        The ensemble's realizations, failed ones included (``None``: the arrays' number).
     """
 
     parameters: Mapping[str, NDArray[np.float64]]
@@ -83,6 +85,7 @@ class ErtUpdateInput:
     keys: Sequence[DataKey]
     schedule: tuple[float, ...]
     iteration: int
+    members: int | None = None
 
     @property
     def inflation(self) -> float:
@@ -200,11 +203,12 @@ def apex_update(
     Raises
     ------
     ConfigError
-        If the method cannot be built for these parameters.
+        If the method cannot be built for these parameters, or (at the first step) cannot
+        work with so few members. Later steps are not checked, also in a case restarted there.
     ValueError
         If the arrays do not agree.
     """
-    from apex.services.composition import build_method
+    from apex.services.composition import build_method, check_ensemble_size
 
     layout = layout_of(update)
     section = config.method.model_copy(
@@ -212,6 +216,10 @@ def apex_update(
     )
     method = build_method(section, layout)
     assert isinstance(method, ESMDA)  # the section names esmda
+    if update.iteration == 0:
+        # As validation does for APEX's own runs; failed members later leave fewer.
+        n = next(iter(update.parameters.values())).shape[-1]
+        check_ensemble_size(method, update.members or n)
     state = np.ascontiguousarray(
         np.vstack([np.asarray(b, dtype=np.float64) for b in update.parameters.values()])
     )

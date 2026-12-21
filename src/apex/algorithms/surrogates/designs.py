@@ -33,9 +33,10 @@ from numpy.typing import ArrayLike, NDArray
 
 from apex.core.plugins import surrogate_designs
 from apex.core.surrogates import BuiltinDesign
+from apex.domain.surrogate import CORE_PLANS
 
 #: Core's plans; packages add others through ``surrogate_designs``.
-BUILTIN_PLANS = ("prior", "lhs", "file", "run", "store")
+BUILTIN_PLANS = CORE_PLANS
 DesignPlan = str
 
 
@@ -61,12 +62,17 @@ class StoreDesign(BuiltinDesign):
     """The runs a run store holds of the case's stack (``store_dir``): no runs."""
 
 
+class SnapshotsDesign(BuiltinDesign):
+    """Runs chosen by id from a build's ``snapshots.npz`` (``snapshots_file``): no runs."""
+
+
 _BUILTIN_CLASSES: dict[str, type[BuiltinDesign]] = {
     "prior": PriorDesign,
     "lhs": LatinHypercubeDesign,
     "file": FileDesign,
     "run": RunDesign,
     "store": StoreDesign,
+    "snapshots": SnapshotsDesign,
 }
 
 

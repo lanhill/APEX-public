@@ -472,7 +472,7 @@ def test_pets_autoadaloc_becomes_adaptive_projected(tmp_path: Path) -> None:
     method = tomllib.loads(result.config.read_text())["method"]
     assert method["localization"] == {
         "name": "adaptive_projected",
-        "options": {"threshold": "fixed", "cutoff": 0.4, "taper": "sigmoid"},
+        "options": {"threshold": "fixed", "cutoff": 0.4, "taper": "sigmoid", "noise_rows": "all"},
     }
     config = load_config(result.config)
     assert config.method.localization is not None
@@ -482,7 +482,9 @@ def test_pets_autoadaloc_becomes_adaptive_projected(tmp_path: Path) -> None:
         _pet_case(tmp_path / "b", _localized(ESMDA, shorthand)), tmp_path / "apex_b"
     )
     options = tomllib.loads(other.config.read_text())["method"]["localization"]["options"]
-    assert options == {"threshold": "adaptive", "cutoff": 2.0, "taper": "hard"}
+    assert options == {
+        "threshold": "adaptive", "cutoff": 2.0, "taper": "hard", "noise_rows": "all",
+    }  # fmt: skip
 
 
 def test_pets_distance_loc_becomes_distance_entries_in_eclipse_terms(tmp_path: Path) -> None:

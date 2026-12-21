@@ -10,6 +10,7 @@ items:
   - cli:apex stop
   - cli:apex summary
   - config:history_match:method
+  - config:history_match:observations
   - config:history_match:output
   - config:prediction:prediction
   - plugin:damping_schemes:rlmmac
@@ -20,9 +21,12 @@ items:
   - plugin:localizations:adaptive_projected
   - plugin:localizations:distance
   - plugin:localizations:distance_entries
+  - plugin:methods:es
+  - plugin:methods:esmda
   - plugin:methods:gies
   - plugin:methods:gn_enrml
   - plugin:methods:lm_enrml
+  - plugin:methods:multilevel_esmda
   - plugin:surrogate_designs:prior
   - plugin:surrogate_designs:run
   - plugin:update_strategies:adaptive_rows
@@ -68,6 +72,10 @@ A *block* is one state variable: the values of one parameter over the grid. `blo
 
 Options such as `unlocalized` and `frozen` (adaptive plugins) and `parameter` (`distance_entries` entries) take state variable names. These are the variables declared in the `[state]` section of your own run configuration, that is, the parameters your history match updates. Spell them exactly as that section does; a name that matches nothing localizes nothing.
 
+### What PET is
+
+PET is the upstream history-matching tool whose settings several APEX plugins follow. Where this page gives a PET name (for example `autoadaloc`), it is only so you can match an APEX option to a PET setting. You do not need PET to use APEX.
+
 ## Choosing a plugin
 
 The four adaptive plugins have no positions to set: you choose a taper and a threshold. The two distance plugins use kernels around cells that you place and size yourself.
@@ -79,7 +87,7 @@ The four adaptive plugins have no positions to set: you choose a taper and a thr
 | `adaptive` | adaptive localization with the taper built once from the prior (`ini_only`) | the default starting point |
 | `adaptive_prior` | an alias of `adaptive`: identical behaviour and options | you meet this name in older material; otherwise write `adaptive` |
 | `adaptive_per_update` | automatic and adaptive localization, recomputed at every update (`autoadaloc`) | you want the taper recomputed at every update |
-| `adaptive_projected` | upstream PET's adaptive localization (`autoadaloc`) in the projected-data space, as PET does it | you need to reproduce PET's own `autoadaloc` settings (`threshold = "adaptive"` and `cutoff` as a multiplier of `sigma`); otherwise you can ignore it |
+| `adaptive_projected` | upstream PET's adaptive localization (`autoadaloc`) in the projected-data space, as PET does it | you need to reproduce PET's own `autoadaloc` settings; otherwise you can ignore it |
 | `distance` | distance-based localization around well locations (`dist_loc`) | one radius and taper for a set of named wells |
 | `distance_entries` | upstream PET's distance localization (`distance_loc`), one entry per data and variable | you want per-entry control of centre, reach, shape and target |
 
@@ -87,9 +95,9 @@ Between the two `autoadaloc` plugins: `adaptive_per_update` has a `threshold_sca
 
 A run has one localization, chosen in `[method.localization]`: `name` is the plugin, and its options go in `[method.localization.options]`. It is passed to the update strategy, so `[method.strategy]` must name a strategy that receives a localization: `approx`, `rlmmac`, `local_analysis` and `local_rlmmac` do. `adaptive_rows` is not passed one, so do not combine it with `[method.localization]`.
 
-Which strategy goes with which method:
+Which strategy goes with which method (the full list is on the [update strategies page](update_strategies.md)):
 
-- `approx` works with `es`, `esmda`, `lm_enrml`, `gn_enrml` and `gies`'s peers listed in the strategy page; the snippets below use `approx` with `lm_enrml`. Do not set its `sensitivities` option together with a localization.
+- `approx` works with `es`, `esmda`, `lm_enrml`, `gn_enrml` and `gies`. It does not work with `multilevel_esmda`. The snippets below use `approx` with `lm_enrml`. Do not set its `sensitivities` option together with a localization.
 - `gies` runs local analysis with `local_rlmmac`.
 - `rlmmac` and `local_rlmmac` need the forecast at the mean state, so use them with `gies` or `lm_enrml`, not with `es`, `esmda` or `gn_enrml`.
 - `multilevel_esmda` runs only its hybrid update: leave out `[method.strategy]` there.
@@ -105,59 +113,84 @@ The adaptive plugins are correlation-based localization, from:
 - X. Luo, T. Bhakta and G. Nævdal (2018). Correlation-based adaptive localization with applications to ensemble-based 4D-seismic history matching. *SPE Journal* 23(2), 396–427. [doi:10.2118/185936-PA](https://doi.org/10.2118/185936-PA)
 - X. Luo and T. Bhakta (2020). Automatic and adaptive localization for ensemble-based history matching. *Journal of Petroleum Science and Engineering* 184, 106559. [doi:10.1016/j.petrol.2019.106559](https://doi.org/10.1016/j.petrol.2019.106559)
 
-`adaptive` and `adaptive_prior` share nine optional options:
+### How the threshold works
+
+The update computes the correlation between each state value and each datum. A correlation is kept only if it is above a *threshold*; the *taper* decides how the kept correlations are weighted. `threshold` chooses how the threshold is found:
+
+- `"fixed"` (the default for `adaptive`, `adaptive_prior` and `adaptive_per_update`, since 2026-12-16, unless `threshold_scale` is given): the threshold is `cutoff` everywhere, whatever the size of the variable. If `cutoff` is unset, it is `3/sqrt(N)` for `N` members (0.3 at 100), three standard deviations of a sample correlation where there is none. That needs at least 10 members to start. If failed members later leave fewer, the universal threshold is used. A fixed threshold takes no `threshold_scale`.
+- `"universal"`: a threshold per state variable and datum, estimated from correlations with a shuffled ensemble. In this estimate, `sigma` is the spread of those shuffled correlations and `n_block` is the number of cells of the variable that are counted (see `noise_rows`). The threshold grows with the size of the variable. Giving `threshold_scale` selects it.
+
+For `adaptive_per_update` the universal threshold is `threshold_scale * sqrt(2 ln n_block) * sigma`. It grows with the block, so with many cells and few members it can keep almost nothing: with 18,000 cells and 100 members it is 0.45, and only correlations above that survive. A fixed threshold does not have this problem.
+
+`noise_rows` says which cells an estimated threshold counts: `"varying"` (default) leaves out cells that are constant over the ensemble, such as inactive cells; `"all"` counts them too, which lowers the threshold and lets noise through. `"all"` was the rule until 2026-12-16, and runs started before then resume with it. A fixed threshold ignores `noise_rows`.
+
+Keep the default fixed threshold unless you want the threshold to follow the size of each variable.
+
+### Options of `adaptive` and `adaptive_prior`
+
+These two share ten optional options:
 
 | Option | Type | Default | Allowed values |
 |---|---|---|---|
-| `threshold_scale` | number | `1.0` | positive; larger keeps fewer correlations; not with `threshold = "fixed"` |
+| `threshold_scale` | number or unset | unset | positive; multiplies the universal threshold and selects it; larger keeps fewer correlations; not with `threshold = "fixed"` |
 | `taper` | string | `"hard"` | `"hard"`, `"soft"`, `"sigmoid"` |
-| `threshold` | string | `"universal"` | `"universal"`, `"fixed"` |
-| `cutoff` | number or unset | unset | in `(0, 1)`; only with `threshold = "fixed"` |
+| `threshold` | string or unset | `"fixed"`; `"universal"` if `threshold_scale` is given | `"fixed"`, `"universal"` |
+| `cutoff` | number or unset | unset (then `3/sqrt(N)`) | in `(0, 1)`; only with `threshold = "fixed"` |
 | `unlocalized` | list of strings | empty | names of state variables updated without localization |
 | `taper_storage` | string | `"auto"` | `"auto"`, `"dense"`, `"packed"`, `"recompute"` |
-| `block_rows` | integer | `4096` | state rows per block; `0` forms each whole |
+| `block_rows` | integer | `4096` | state rows per block; `0` uses no blocks (see below) |
 | `tapered_rows` | table of integers or unset | unset | a parity option, see below |
 | `frozen` | list of strings | empty | names of state variables that are never updated |
+| `noise_rows` | string | `"varying"` | `"varying"` or `"all"` |
 
-`adaptive_per_update` has exactly five options: `threshold_scale`, `taper`, `threshold`, `cutoff` and `unlocalized`. They mean the same as in the table above, including `threshold = "fixed"` with `cutoff` (and no `threshold_scale`). It has no `taper_storage`, `block_rows`, `tapered_rows` or `frozen`.
+`adaptive_per_update` has exactly six options: `threshold_scale`, `taper`, `threshold`, `cutoff`, `unlocalized` and `noise_rows`. They mean the same as in the table above. It has no `taper_storage`, `block_rows`, `tapered_rows` or `frozen`.
 
-Use `unlocalized` for state variables whose individual values correlate too weakly with the data for any threshold, such as the parameters of a model-error neural model (`nn_params`). Otherwise the threshold can switch them all off: in one case only 0.0025 % of such correlations were kept.
+### `unlocalized` and `frozen`
+
+Use `unlocalized` for state variables whose individual values correlate too weakly with the data for any threshold. A typical case is the parameters of a model-error neural network, here called `nn_params`: each weight alone correlates weakly with the data, so a threshold can switch them all off (in one case only 0.0025 % of such correlations were kept). Their taper rows are then 1, which means they are updated without localization.
+
+```toml
+[method]
+name = "lm_enrml"
+
+[method.strategy]
+name = "approx"
+
+[method.localization]
+name = "adaptive"
+
+[method.localization.options]
+unlocalized = ["nn_params"]
+```
+
+Replace `nn_params` with a variable name from your own `[state]` section. To see how much a taper keeps, save it as a diagnostic (see the worked example below): the saved file is `checkpoints/diagnostics_<k>.npz` in the run directory.
 
 `frozen` is the opposite: the listed variables keep their prior draw while the others are updated (their taper rows are 0). It cannot be combined with `unlocalized` or `tapered_rows` for the same variable, nor be set for every variable.
 
-`tapered_rows` is only for a study that replicates the Brugge MEC runs of the method's author: per variable, it gives the number of first rows the taper covers, for example `tapered_rows = { nn_params = 60048 }`. Leave it unset otherwise.
-
-### Choosing the threshold
-
-A correlation is kept only if it is above a threshold. `threshold` chooses how that threshold is found:
-
-- `"universal"` (default): a threshold per state variable and datum, estimated from correlations with a shuffled ensemble. It grows with the size of the variable.
-- `"fixed"`: the threshold is `cutoff` everywhere, whatever the size of the variable. If `cutoff` is unset, it is `3/sqrt(N)` for `N` members (0.3 at 100), three standard deviations of a sample correlation where there is none. A fixed threshold takes no `threshold_scale`.
-
-For `adaptive_per_update` the universal threshold is `threshold_scale * sqrt(2 ln n_block) * sigma`, where `n_block` is the size of the block and `sigma` comes from the shuffled correlations. It grows with the block, so with many cells and few members it can keep almost nothing: with 18,000 cells and 100 members it is 0.45, and only correlations above that survive. A fixed threshold does not have this problem.
-
-Use `"universal"` when you want the threshold to follow the size of each variable. Use `"fixed"` when you want one predictable cutoff, or when the universal one keeps almost nothing.
+`tapered_rows` is only for a study that replicates a published reference run which specifies it: per variable, it gives the number of first rows the taper covers, for example `tapered_rows = { nn_params = 60048 }`. Leave it unset otherwise.
 
 ### Choosing the taper
 
 With the default `"hard"` taper, exactly the correlations above the threshold are kept (`|rho| > cutoff`). `"soft"` scales them down smoothly with Gaspari-Cohn, and `"sigmoid"` uses a steep logistic step.
 
-For `adaptive_per_update` with a fixed threshold, the `soft` taper reaches 0 only at `|rho| = 2 cutoff - 1`. With `cutoff = 0.4` that is `|rho| = -0.2`, which no correlation can reach, so every correlation keeps some weight. With `cutoff = 0.6` it is `|rho| = 0.2`, so correlations at or below 0.2 get weight 0. Hence below a cutoff of 0.5 the soft taper keeps a little of every correlation.
+With a fixed threshold, the `soft` taper reaches 0 only at `|rho| = 2 cutoff - 1`. With `cutoff = 0.4` that is `|rho| = -0.2`, which no correlation can reach, so every correlation keeps some weight. With `cutoff = 0.6` it is `|rho| = 0.2`, so correlations at or below 0.2 get weight 0. Hence below a cutoff of 0.5 the soft taper keeps some of every correlation.
 
 Start with `"hard"`, then change one option at a time and compare the results.
 
 ### Taper storage (`adaptive` and `adaptive_prior`)
 
-`taper_storage` and `block_rows` change memory and time, not the result: results agree with `"dense"` up to rounding (about 1e-15 relative). Here `n_state` is the number of state rows (all cells of all state variables) and `n_data` the number of data.
+The *gain* is the matrix that turns the data mismatch into a change of the state; it has one row per state row and one column per datum. `n_state` is the number of state rows (all cells of all state variables) and `n_data` the number of data.
+
+`taper_storage` and `block_rows` change memory and time, not the result: results agree with `"dense"` up to rounding (about 1e-15 relative).
 
 - `"dense"`: the whole `(n_state, n_data)` taper, built at once (the original; the build needs about three such arrays);
 - `"packed"`: built a block of rows at a time, one bit per entry for a `hard` taper (no saving for `soft` and `sigmoid`);
 - `"recompute"`: keeps only the prior's normalised state and data and each variable's threshold, and rebuilds the rows of each block at every update (one more product of the size of the gain per update);
 - `"auto"` (default): `"packed"` for a `hard` taper, `"recompute"` otherwise.
 
-`block_rows` is the number of state rows per block when the taper is built and the gain is formed and tapered (default 4096, about 0.3 GB per temporary against 8,736 data). Any value works with any storage. The original computation is `taper_storage = "dense"` with `block_rows = 0`; runs started before these options existed resume with it. Resume a run in the same mode it started in.
+`block_rows` is the number of state rows per block when the taper is built and the gain is formed and tapered. One temporary array of a block holds `block_rows * n_data` doubles, so it takes about `block_rows * n_data * 8` bytes: with the default 4096 rows and 8,736 data that is about 0.3 GB. With `block_rows = 0` there are no blocks: each array is formed whole, as in the original computation, which needs the most memory. Any value works with any storage. The original computation is `taper_storage = "dense"` with `block_rows = 0`; runs started before these options existed resume with it.
 
-Rule: leave both at their defaults. If a run runs out of memory, try `taper_storage = "recompute"` (least memory, more time), or a smaller `block_rows`.
+Rule: leave both at their defaults. If a run runs out of memory, try `taper_storage = "recompute"` (least memory, more time), or a smaller `block_rows`. When you resume a run, keep `taper_storage` and `block_rows` as they were in the configuration it started with; resuming in the same mode is exact.
 
 ### Steps
 
@@ -197,17 +230,16 @@ threshold = "fixed"
 cutoff = 0.25
 ```
 
-Leave `cutoff` out to get the default `3/sqrt(N)`.
+Leave `cutoff` out to get `3/sqrt(N)`.
 
 ### `adaptive_projected`
 
-`adaptive_projected` has three optional options (it has no `threshold_scale` and no `unlocalized`):
+`adaptive_projected` has four optional options (it has no `threshold_scale` and no `unlocalized`):
 
-| Option | Type | Default | Allowed values |
-|---|---|---|---|
-| `threshold` | string | `"adaptive"` | `"adaptive"`: `cutoff * sigma`; `"fixed"`: `cutoff`; `"universal"`: `sqrt(2 ln n_block) * sigma` |
-| `cutoff` | number | `0.3` | the multiplier of `sigma` (`"adaptive"`) or the threshold itself (`"fixed"`, in `(0, 1)`); unused by `"universal"` |
-| `taper` | string | `"hard"` | `"hard"`, `"soft"`, `"sigmoid"` |
+- `threshold`: `"fixed"`, `"adaptive"` or `"universal"`. `"fixed"` uses `cutoff` itself; `"adaptive"` (PET's own choice) uses `cutoff * sigma`; `"universal"` uses `sqrt(2 ln n_block) * sigma`. Leave it out and it is `"fixed"` (since 2026-12-16), unless you give `cutoff` alone: then the multiplier reading of `cutoff` applies, as with `"adaptive"`.
+- `cutoff`: for `"fixed"`, the threshold itself, in `(0, 1)`; if you leave it out, it is `3/sqrt(N)` for `N` members (at least 10 members to start; the universal threshold is used if failed members leave fewer). For `"adaptive"`, the multiplier of `sigma`, 0.3 if you leave it out. `"universal"` ignores it.
+- `taper`: `"hard"` (default), `"soft"` or `"sigmoid"`.
+- `noise_rows`: `"varying"` (default) or `"all"`, as above.
 
 ```toml
 [method]
@@ -225,7 +257,7 @@ cutoff = 0.3
 taper = "sigmoid"
 ```
 
-Here `threshold` and `cutoff` are written at their defaults only to show the layout; `taper` is the one that changes.
+Here `threshold = "adaptive"` and `cutoff = 0.3` reproduce PET's settings; `taper` is the option that changes from its default.
 
 ## Steps for `distance`
 
@@ -237,7 +269,7 @@ Each state variable is one grid property in Eclipse order (`i` fastest), so ever
 | `positions` | table of lists of positions | required | each key is a well name; its value is the list of its completion cells, each `[i, j, k]` |
 | `radius` | number | required | localization length `c` in cells; the taper vanishes beyond `2c` for Gaspari-Cohn, beyond `c` for Furrer-Bengtsson |
 | `taper` | string | `"gaspari_cohn"` | `"gaspari_cohn"` or `"furrer_bengtsson"` |
-| `anisotropy` | pair of numbers | `[1.0, 0.0]` | `[ratio, angle in degrees]`; `[1, 0]` is isotropic. Leave it at the default at first; the [Anisotropy](#anisotropy) subsection below explains the same `[ratio, angle]` pair |
+| `anisotropy` | pair of numbers | `[1.0, 0.0]` | `[ratio, angle in degrees]`; `[1, 0]` is isotropic. Leave it at the default at first; the [Anisotropy](#anisotropy) subsection below explains the same pair |
 | `unlisted` | string | `"error"` | `"error"` or `"zero"` |
 
 `distance` has no `z_range`; for control of the layers a kernel covers, use `distance_entries`.
@@ -276,11 +308,10 @@ Replace `WELL1` with a well name from your own data.
 
 ### What a kernel is
 
-A kernel is a weighting around a centre cell. Each entry in `entries` defines one kernel, and its `taper` option chooses it: `gaspari_cohn`, `furrer_bengtsson`, `region` or `import`.
+A kernel is a weighting around a centre cell. Each entry in `entries` defines one kernel, and its `taper` option chooses it. This page covers three:
 
 - `gaspari_cohn` and `furrer_bengtsson` are defined by a centre `position` and a `radius`.
 - `import` takes the weights from a file of your own (`taper_file`), one value per grid cell, instead of from a centre and radius.
-- `region` is accepted by the plugin but is not taught here; use one of the other three kernels. `apex schema history_match` prints what the configuration accepts.
 
 The `radius` is the kernel's length in cells, not in metres. Treat the radii in the examples as illustrations and try values of your own.
 
@@ -291,8 +322,6 @@ The `radius` is the kernel's length in cells, not in metres. Treat the radii in 
 | `grid` | list of integers | required | the grid size, `[nx, ny, nz]` |
 | `entries` | list of entries | required | in order: a later entry replaces an earlier one for the (data, time, variable) it names, as in PET |
 | `actnum_file` | path | none | optional `.npy` or `.npz` file of active cells: one boolean per grid cell, in Eclipse order. When given, the tapers are taken over the active cells only (PET `actnum`) |
-
-`taper_file` is resolved relative to the configuration's folder.
 
 ### Entry options
 
@@ -306,16 +335,16 @@ Always set `taper` in every entry, because it has no default. Then set:
 | `data` | string | `"*"` | the data type it localizes; `"*"` means all |
 | `time` | string | `"*"` | the data time it localizes; `"*"` means all |
 | `parameter` | string | `"*"` | the state variable it localizes; `"*"` means all |
-| `taper` | string | none | `gaspari_cohn`, `furrer_bengtsson`, `region` or `import` |
+| `taper` | string | none | `gaspari_cohn`, `furrer_bengtsson` or `import` |
 | `position` | list of integers | none | the centre cell `[i, j, k]`, 1-based, as in Eclipse decks |
 | `radius` | number | none | the kernel's length, in cells |
 | `z_range` | string or integer | `"all"` | `"all"` puts the kernel in every layer; an integer `r` puts it in layers `k - r` to `k + r`, where `k` is the third number of `position` |
 | `anisotropy` | list of numbers | none | `[ratio, angle in degrees]` |
-| `taper_file` | string | none | the `import` kernel's taper, relative to the configuration's folder |
+| `taper_file` | string | none | the `import` kernel's taper (`.npy` or `.npz`), relative to the configuration's folder |
 
-Choose `r` so that `k - r` and `k + r` stay inside the grid.
+Choose `r` so that layers `k - r` and `k + r` lie inside the grid (layers 1 to `nz`).
 
-`data` and `parameter` must match the data types and state variable names of your own setup, spelled exactly (see the note on state variable names above). For example, `parameter = "pressure"` applies an entry only to a state variable called `pressure`, if your setup has one. Narrowing an entry by `time` is not covered on this page: leave `time` at `"*"`.
+`data` and `parameter` must match the data types and state variable names of your own setup, spelled exactly (see the note on state variable names above). For example, `parameter = "pressure"` applies an entry only to a state variable called `pressure`, if your setup has one. Leave `time` at `"*"`.
 
 ### Anisotropy
 
@@ -323,7 +352,7 @@ The offset of a cell is its displacement from the centre cell `position`. With `
 
 Numeric check: with `angle = 0` there is no rotation. A cell 4 cells away along `j` with ratio 2 then has an effective distance of 2 cells.
 
-Start with `angle = 0` to see the effect of the ratio alone, then add a rotation and compare.
+Start with `angle = 0` to see the effect of the ratio alone, then add a rotation and compare the results.
 
 ### Steps
 
@@ -405,15 +434,23 @@ The run writes its results to the run directory set by your configuration (see t
 uv run apex report path/to/run_dir
 ```
 
-The run is behaving if the data mismatch goes down from one step to the next. If it does, continue from the last checkpoint with:
+Read the printed data mismatch step by step: the run is behaving if it goes down from one step to the next. If it rises, check first that the names in `data`, `parameter` and `positions` match your setup, then that `radius` is not far too small for your grid, then try the `"hard"` taper. When it goes down, continue the run with `apex resume` (it takes the run directory and also accepts `--max-steps`). To ask a running run to stop at its next checkpoint, use `apex stop` with the run directory; `apex resume` continues it later.
 
-```bash
-uv run apex resume path/to/run_dir
+To check that the localization took effect, add a `diagnostics` switch to the localization section. It saves the taper even if `[output]` does not list it, and it overrides `[output]` diagnostics for this plugin:
+
+```toml
+[method]
+name = "lm_enrml"
+
+[method.strategy]
+name = "approx"
+
+[method.localization]
+name = "adaptive"
+diagnostics = { taper = true, max_mb = 100, every = 2 }
 ```
 
-`--max-steps` works with `apex resume` too. To ask a running run to stop at its next checkpoint, use `uv run apex stop path/to/run_dir`; `apex resume` continues it later.
-
-To check that the localization took effect, add a diagnostics switch to the localization section, for example `diagnostics = { taper = true }` under `[method.localization]`. It saves the taper even if `[output]` does not list it, and it overrides `[output]` diagnostics for this plugin (`max_mb` and `every` can be set there too). The run logs the resulting diagnostics plan and warns if a plugin switch contradicts `[output]`. Then run `apex summary` on the run directory of the localized run and on an unlocalized one, and compare the data mismatch at each step:
+Here `max_mb` is the size limit per item and step in MB (larger items are skipped), and `every = 2` saves diagnostics at every second iteration. The taper is written to `checkpoints/diagnostics_<k>.npz` in the run directory, and the run logs the resulting diagnostics plan and warns if a plugin switch contradicts `[output]`. To see the effect on the fit, run `apex summary` on the run directory of the localized run and on an unlocalized one, and compare the data mismatch at each step:
 
 ```bash
 uv run apex summary path/to/localized_run path/to/unlocalized_run
@@ -442,7 +479,7 @@ taper = "gaspari_cohn"
 position = [20, 20, 5]
 radius = 8
 z_range = 2
-anisotropy = [2, 45]
+anisotropy = [2, 0]
 
 [[method.localization.options.entries]]
 parameter = "saturation"
@@ -450,8 +487,6 @@ taper = "furrer_bengtsson"
 position = [10, 30, 3]
 radius = 5
 ```
-
-The first entry also rotates the offset by 45 degrees before the division.
 
 ### When entries overlap
 
@@ -461,7 +496,7 @@ A later entry replaces an earlier one for the (data, time, variable) it names. B
 
 - **Positions are 1-based.** The first cell is `[1, 1, 1]`, not `[0, 0, 0]`.
 - **`adaptive` and `adaptive_prior` are the same plugin.** Do not expect them to differ.
-- **A large variable can make the universal threshold strict.** If almost nothing is kept, lower `threshold_scale`, use `threshold = "fixed"`, or list the affected variables in `unlocalized`.
+- **A large variable can make the universal threshold strict.** If almost nothing is kept, use the default fixed threshold, lower `threshold_scale`, or list the affected variables in `unlocalized`.
 - **A fixed threshold takes no `threshold_scale`.**
 - **`frozen` variables are not updated at all.** Do not also list them in `unlocalized`.
 - **Anisotropy widens the reach along `j`.** A ratio of 2 doubles it.
@@ -476,13 +511,14 @@ A later entry replaces an earlier one for the (data, time, variable) it names. B
 - **Do not combine `approx` with `sensitivities` and a localization.**
 - **`rlmmac` and `local_rlmmac` do not go with `es`, `esmda` or `gn_enrml`.** Use them with `gies` or `lm_enrml`, or use `approx`.
 - **Do not confuse the plugin families.** `rlmmac` exists both as an update strategy and as a damping scheme; `state`, `prior` and `run` belong to other registries.
-- **Resume in the same taper mode.** For `adaptive` and `adaptive_prior`, resuming in the same `taper_storage` mode is exact.
+- **Resume with the same taper settings.** For `adaptive` and `adaptive_prior`, keep `taper_storage` and `block_rows` unchanged when you resume.
 
 ## What to read next
 
+- The [update strategies page](update_strategies.md), for which strategy goes with which method.
 - `apex plugins` lists every plugin with its options; add `--json` for full descriptions.
 - `apex schema` prints the JSON Schema of a configuration kind. Its argument `kind` is one of `history_match` (the default), `prediction`, `study`, `optimization`, `optimization_study` or `service`.
 - `apex summary` takes run directories, or folders holding runs, and reports every metric at every step. `--output` writes the Markdown (and a CSV next to it) to a file; `--title` sets the title. `apex report` prints the data mismatch history of one run and, with `--plots`, writes figures (`--output` sets their directory, `--font-size` their font size).
-- `apex predict` forecasts the ensembles of a finished history-matching run beyond history, from a prediction configuration (its `[prediction]` section). Once your localized run has finished, see the configuration reference for the prediction format.
-- The `[output]` section of the run configuration controls which results and diagnostics are saved.
+- `apex predict` forecasts the ensembles of a finished history-matching run beyond history, from a prediction configuration (`prediction:prediction`, the `[prediction]` section). It takes the configuration file and, like `apex run`, a `--progress` or `--no-progress` switch.
+- The configuration sections of a history-matching run that sit next to `[method]` (`history_match:method`): `[observations]` (`history_match:observations`) and `[output]` (`history_match:output`), which controls which results and diagnostics are saved.
 - The [configuration reference](../../reference/configuration/history_match.md), for the rest of a run configuration.

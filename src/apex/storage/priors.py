@@ -1,5 +1,6 @@
 """Prior generator that reads a stored ensemble."""
 
+import zipfile
 from pathlib import Path
 
 import numpy as np
@@ -61,6 +62,25 @@ class FilePrior:
                 f"{self.path}[{key!r}] has {block.shape[1]} members, need {n_ensemble}"
             )
         return block[:, :n_ensemble]
+
+
+def stored_members(path: Path, key: str) -> int | None:
+    """Return the members of the array ``key`` of a stored prior, from its header only.
+
+    ``None`` if the file or the array cannot be read (its generator says what is wrong).
+    """
+    try:
+        with zipfile.ZipFile(path) as archive, archive.open(f"{key}.npy") as handle:
+            version = np.lib.format.read_magic(handle)
+            read = (
+                np.lib.format.read_array_header_1_0
+                if version == (1, 0)
+                else np.lib.format.read_array_header_2_0
+            )
+            shape, _, _ = read(handle)
+    except (OSError, KeyError, ValueError, zipfile.BadZipFile):
+        return None
+    return int(shape[-1]) if shape else None
 
 
 def read_array(path: Path, key: str | None = None) -> NDArray[np.float64]:

@@ -233,7 +233,9 @@ function SurrogateView({ summary: s, job, path }: { summary: SurrogateBuildSumma
                     </td>
                     <td>{d.error === null ? "not finite" : fmt(d.error, 4)}</td>
                     <td>{fmt(d.tolerance, 4)}</td>
-                    <td className={d.passed ? "" : "error-text"}>{d.passed ? "yes" : "no"}</td>
+                    <td className={d.passed || d.required === false ? "" : "error-text"}>
+                      {d.passed ? "yes" : d.required === false ? "no (not required)" : "no"}
+                    </td>
                   </tr>
                 ))}
               </tbody>

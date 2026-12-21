@@ -258,8 +258,9 @@ def named_methods(goal: str, names: Iterable[str]) -> set[str]:
 #: name and options only): APEX runs it as ES-MDA strategies, with
 #: adaptive_rows its native counterpart (equal to ert_adaptive untruncated).
 ERT_LOCALIZATION_STRATEGIES = ("ert_esmda", "ert_adaptive")
-#: The adaptive strategies' default threshold (3/sqrt(N)) is refused below this ensemble.
-ERT_LOCALIZATION_MIN_MEMBERS = 10
+#: 3/sqrt(N), the default threshold of the adaptive localizations and strategies (ERT's too),
+#: is 1 or more below this ensemble, and refused.
+FIXED_THRESHOLD_MIN_MEMBERS = 10
 
 
 def ert_localization_goal(facts: PlanFacts, goal: str) -> bool:
@@ -297,9 +298,9 @@ def ert_localization_obstacle(facts: PlanFacts) -> str | None:
     if damping:
         return (f"the case has [method.damping] ({damping.get('name')}): ES-MDA adapts no "
                 "damping")  # fmt: skip
-    if facts.members is not None and facts.members < ERT_LOCALIZATION_MIN_MEMBERS:
+    if facts.members is not None and facts.members < FIXED_THRESHOLD_MIN_MEMBERS:
         return (f"the case has {facts.members} members: the adaptive strategies need at least "
-                f"{ERT_LOCALIZATION_MIN_MEMBERS}")  # fmt: skip
+                f"{FIXED_THRESHOLD_MIN_MEMBERS}")  # fmt: skip
     return None
 
 
@@ -1034,15 +1035,21 @@ def _localization_variants(facts: PlanFacts, goal: str) -> list[VariantProposal]
         same = REGISTRIES["localizations"].factory  # an alias is its plugin: adaptive, _prior
         names += [n for n in ADAPTIVE_LOCALIZATIONS
                   if same(n) is not same(first) and accepts_localization(method, n)]  # fmt: skip
+    # 3/sqrt(N), their default threshold, keeps nothing below 10 members.
+    small = facts.members is not None and facts.members < FIXED_THRESHOLD_MIN_MEMBERS
     variants = []
     for name in names:
         patch: dict[str, Any] = {"localization": {"name": name}}
+        if small and name in (*ADAPTIVE_LOCALIZATIONS, "adaptive"):
+            patch["localization"]["options"] = {"threshold": "universal"}
         if facts.case_method.get("strategy") is None and method.get("strategy") is not None:
             patch["strategy"] = method["strategy"]
         label = "adaptive_localization" if name == first else name
         variants.append(VariantProposal(
             name=label, patch={"method": patch},
-            rationale=f"adaptive localization ({name}) against spurious correlations",
+            rationale=f"adaptive localization ({name}) against spurious correlations"
+            + (f"; threshold = 'universal', since {facts.members} members are too few for the "
+               "default 3/sqrt(N)" if "options" in patch["localization"] else ""),
         ))  # fmt: skip
     return variants
 

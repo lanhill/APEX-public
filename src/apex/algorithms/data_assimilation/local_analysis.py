@@ -40,7 +40,11 @@ from apex.algorithms.data_assimilation.localization import (
     AdaptiveLocalization,
     Localization,
     PriorAdaptiveLocalization,
+    block_of_rows,
     refuse_projected,
+    too_few,
+    universal_levels,
+    warn_few_members,
 )
 from apex.algorithms.data_assimilation.registries import update_strategies
 from apex.algorithms.data_assimilation.update_strategies import check_shapes
@@ -93,7 +97,8 @@ class LocalAnalysisUpdate(EmitsDiagnostics):
     localization
         The data selection: a localization with a fixed taper from the prior
         (``adaptive_prior``/``adaptive``, ``distance``), from ``[method.localization]``.
-        Without one, ``adaptive_prior`` with a hard taper over ``block_sizes``.
+        Without one, ``adaptive_prior`` with a hard taper over ``block_sizes`` (threshold
+        ``3/sqrt(N)``).
     block_sizes
         State variable sizes (the composition passes them), for the default selection.
     weight
@@ -279,7 +284,8 @@ class LocalRLMMACUpdate(LocalAnalysisUpdate):
     localization
         The data selection: a localization with a fixed taper from the prior
         (``adaptive_prior``/``adaptive``, ``distance``), from ``[method.localization]``.
-        Without one, ``adaptive_prior`` with a hard taper over ``block_sizes``.
+        Without one, ``adaptive_prior`` with a hard taper over ``block_sizes`` (threshold
+        ``3/sqrt(N)``).
     block_sizes
         State variable sizes (set from the state layout), for the default selection.
     weight
@@ -348,7 +354,8 @@ class AdaptiveRowsUpdate(LocalAnalysisUpdate):
     Differences: none in the update: the truncation rule is ERT's too (the fraction of
                 the singular-value sum), save ERT's cap at rank N-1, which drops only a
                 rounding-level value (tested against the library at several truncations).
-                The default threshold is refused below 10 members, where ERT keeps nothing.
+                Below 10 members, where ERT keeps nothing, a run is refused at its start,
+                and one that failed members leave with fewer uses the universal threshold.
 
     At each update, state row ``i`` keeps the data ``j`` with ``|corr(x_i, y_j)| >
     threshold`` over the current ensemble (plain sample correlations; rows or data without
@@ -362,14 +369,20 @@ class AdaptiveRowsUpdate(LocalAnalysisUpdate):
         Fraction of the singular-value sum of each group's whitened data anomalies kept,
         in ``(0, 1]`` (default 0.98, as ``approx``).
     threshold
-        Correlation threshold in ``[0, 1)``; default ``3 / sqrt(N)`` (refused when that is
-        1 or more, below 10 members).
+        Correlation threshold in ``[0, 1)``; default ``3 / sqrt(N)``, which needs at least
+        10 members to start (if failed members leave fewer, the universal threshold is used).
     max_batch_mb
         Memory budget of one batch's ``(rows, n_data)`` correlations.
+    block_sizes
+        Sizes of the state variables (set from the state layout), for the universal
+        threshold; one block without them.
     """
 
     #: The family page that teaches choosing a strategy (``plugin_doc_page``).
     doc_page: ClassVar[str] = "update_strategies.md"
+
+    #: ``block_sizes`` are the state variables' only: a configuration may not give them.
+    sizes_from_layout: ClassVar[bool] = True
 
     available_diagnostics: ClassVar[Mapping[str, str]] = {
         "groups": "number of parameter groups (distinct data subsets) at this update, ()",
@@ -377,7 +390,11 @@ class AdaptiveRowsUpdate(LocalAnalysisUpdate):
     }
 
     def __init__(
-        self, energy: float = 0.98, threshold: float | None = None, max_batch_mb: float = 256.0
+        self,
+        energy: float = 0.98,
+        threshold: float | None = None,
+        max_batch_mb: float = 256.0,
+        block_sizes: Sequence[int] | None = None,
     ) -> None:
         if not 0.0 < energy <= 1.0:
             raise ValueError(f"energy must be a fraction in (0, 1], got {energy}")
@@ -388,7 +405,9 @@ class AdaptiveRowsUpdate(LocalAnalysisUpdate):
         self.energy = energy
         self.threshold = threshold
         self.max_batch_mb = max_batch_mb
+        self.block_sizes = None if block_sizes is None else tuple(int(b) for b in block_sizes)
         self.weight = False
+        self._warned: int | None = None
 
     # No localization (``[method.localization]`` is refused): the parent's fixed taper and
     # groups don't exist here, so their accessors fail loudly instead of reading one.
@@ -431,6 +450,27 @@ class AdaptiveRowsUpdate(LocalAnalysisUpdate):
         """
         self._threshold(n)
 
+    def _levels(
+        self,
+        state: NDArray[np.float64],
+        predicted: NDArray[np.float64],
+        rng: np.random.Generator | None,
+    ) -> NDArray[np.float64] | None:
+        """Return the universal threshold per state row's variable when too few members are left.
+
+        ``None`` with a ``threshold`` given or 10 members or more: :meth:`_threshold`'s then.
+        Draws from ``rng`` only when it is needed.
+        """
+        n = state.shape[-1]
+        if self.threshold is not None or not too_few(n):
+            return None
+        if rng is None:
+            raise ValueError("the universal threshold needs a random generator for its shuffle")
+        if self._warned != n:
+            self._warned = n
+            warn_few_members("adaptive_rows", n)
+        return universal_levels(state, predicted, self.block_sizes or (state.shape[0],), rng)
+
     def _threshold(self, n: int) -> float:
         """Return the correlation threshold for ``n`` members (see :meth:`selection`)."""
         threshold = self.threshold
@@ -449,12 +489,18 @@ class AdaptiveRowsUpdate(LocalAnalysisUpdate):
         rows: NDArray[np.intp],
         y: NDArray[np.float64],
         sy: NDArray[np.float64],
+        levels: NDArray[np.float64] | None = None,
     ) -> NDArray[np.bool_]:
         """Select from the data anomalies ``y`` ``(n_data, N)`` and their norms ``sy``.
 
-        ``step`` forms ``y`` and ``sy`` once for all batches.
+        ``step`` forms ``y``, ``sy`` and the universal ``levels`` ``(n_blocks, n_data)``
+        (:meth:`_levels`) once for all batches.
         """
-        threshold = self._threshold(state.shape[-1])
+        threshold: float | NDArray[np.float64]
+        if levels is None:
+            threshold = self._threshold(state.shape[-1])
+        else:
+            threshold = levels[block_of_rows(self.block_sizes, rows)]
         x = state[rows] - state[rows].mean(axis=-1, keepdims=True)
         sx = np.sqrt((x * x).sum(axis=-1))
         corr = x @ y.T  # (rows, n_data), normalised in place
@@ -484,7 +530,8 @@ class AdaptiveRowsUpdate(LocalAnalysisUpdate):
         ------
         ValueError
             If the shapes are inconsistent, ``damping`` is negative, a
-            ``reference_prediction`` is given, or the default threshold keeps nothing.
+            ``reference_prediction`` is given, or the universal threshold (fewer than 10
+            members) has no ``rng``.
         """
         check_shapes(state, predicted, perturbed_observations, data_error)
         data_anomalies = self._data_anomalies(predicted, reference_prediction)  # dY
@@ -501,10 +548,10 @@ class AdaptiveRowsUpdate(LocalAnalysisUpdate):
         batch = max(1, int(self.max_batch_mb * 2**20 / (2 * 8 * max(n_data, 1))))
         y = predicted - predicted.mean(axis=-1, keepdims=True)
         sy = np.sqrt((y * y).sum(axis=-1))
-        self._threshold(state.shape[-1])  # refuse a useless default before any work
+        levels = self._levels(state, predicted, rng)
         for start in range(0, n_state, batch):
             rows = np.arange(start, min(start + batch, n_state), dtype=np.intp)
-            mask = self._select(state, rows, y, sy)
+            mask = self._select(state, rows, y, sy, levels)
             selected[rows] = mask.sum(axis=1)
             for local_rows, data in selection_groups(mask):
                 subsets.add(data.tobytes())

@@ -24,11 +24,13 @@ over all of them, and the shipped model is fitted on every run. Each fold's pred
 saved as it ends, so a resume fits only the folds not done.
 """
 
+import hashlib
 import logging
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from functools import cached_property
+from typing import Any, NamedTuple
 
 import numpy as np
 from numpy.typing import NDArray
@@ -37,7 +39,7 @@ from apex.algorithms.surrogates.domain import model_coordinates, training_domain
 from apex.algorithms.surrogates.gate import gate, reference_scales
 from apex.core.errors import SimulationError, WorkflowError
 from apex.core.progress import GuardedProgress, NullProgress, ProgressReporter
-from apex.core.simulation import Executor, MemberFailure, MemberInput, Simulator
+from apex.core.simulation import Executor, FieldOperator, MemberFailure, MemberInput, Simulator
 from apex.core.surrogates import (
     CoarseCorrectedSurrogate,
     EarlyStartSurrogate,
@@ -45,6 +47,7 @@ from apex.core.surrogates import (
     FoldAwareSurrogate,
     SurrogateModel,
 )
+from apex.core.warn_once import once_per_operation
 from apex.domain.observations import DataKey
 from apex.domain.surrogate import (
     FOLDS_NOTE,
@@ -54,10 +57,12 @@ from apex.domain.surrogate import (
     GateResult,
     GateTolerances,
     QuantityKind,
+    ResponseGate,
     SnapshotSet,
     TrainingDomain,
 )
 from apex.execution.streaming import parallel_width as parallel_width  # re-exported
+from apex.simulation.state_fields import field_response_values
 from apex.storage.surrogate_directory import MemberRecord, SurrogateDirectory
 
 logger = logging.getLogger(__name__)
@@ -392,6 +397,131 @@ def gated_rows(model: SurrogateModel, keys: Sequence[DataKey]) -> list[int] | No
     return rows
 
 
+class MapErrors(NamedTuple):
+    """A map's observed value indices and observation errors.
+
+    Digests of the indices and of the variances in their order, and the smallest and the
+    largest standard deviation.
+    """
+
+    indices: str
+    variances: str
+    smallest: float
+    largest: float
+
+
+@dataclass(frozen=True)
+class DerivedData:
+    """``[[field_responses]]`` data gated from a surrogate's fields.
+
+    Attributes
+    ----------
+    operators
+        Each datatype's operator.
+    keys, variances
+        ``(n,)``: the observed keys and their errors' variances, gated by ``sigma_ratio``.
+    reported
+        The state fields saved only for them: measured, not required to pass.
+    """
+
+    operators: Mapping[str, FieldOperator]
+    keys: tuple[DataKey, ...]
+    variances: NDArray[np.float64]
+    reported: frozenset[str]
+    #: What is computed: ``datatype@time`` to a digest of its operator.
+    signatures: Mapping[str, str]
+
+    def values(
+        self, fields: Mapping[str, NDArray[np.float64]], times: Sequence[str]
+    ) -> NDArray[np.float64]:
+        """Return the data ``(n, n_runs)`` from ``{name: (n_cells, n_times, n_runs)}``."""
+        return field_response_values(self.operators, self.keys, fields, times)
+
+    @cached_property
+    def errors(self) -> dict[str, MapErrors]:
+        """Return each map's observed indices and errors, by ``datatype@time``."""
+        found = {}
+        for label, rows in self._rows().items():
+            sigma2 = np.ascontiguousarray(self.variances[rows], dtype="<f8")
+            indices = np.array([self._index(i) for i in rows], dtype="<i8")
+            found[label] = MapErrors(
+                indices=hashlib.sha256(indices.tobytes()).hexdigest()[:24],
+                variances=hashlib.sha256(sigma2.tobytes()).hexdigest()[:24],
+                smallest=float(np.sqrt(sigma2.min())),
+                largest=float(np.sqrt(sigma2.max())),
+            )
+        return found
+
+    def gated(
+        self, predicted: NDArray[np.float64], reference: NDArray[np.float64]
+    ) -> dict[str, ResponseGate]:
+        """Return ``GateResult.responses`` from the data's values ``(n, n_runs)`` on both sides."""
+        errors = self.errors
+        found = {}
+        for label, rows in self._rows().items():
+            with np.errstate(invalid="ignore", over="ignore"):
+                rms = float(np.sqrt(np.mean(np.square(predicted[rows] - reference[rows]))))
+            found[label] = ResponseGate(
+                operator=self.signatures[label],
+                indices=errors[label].indices,
+                variances=errors[label].variances,
+                rms=rms if np.isfinite(rms) else None,
+            )
+        return found
+
+    def _rows(self) -> dict[str, list[int]]:
+        """Return each map's rows in ``keys``, in the order of its value indices."""
+        rows: dict[str, list[int]] = {}
+        for row, key in enumerate(self.keys):
+            rows.setdefault(f"{key.datatype}@{key.time}", []).append(row)
+        return {k: sorted(r, key=self._index) for k, r in rows.items()}
+
+    def _index(self, row: int) -> int:
+        """Return the value index of a key; a map's keys all have one."""
+        index = self.keys[row].index
+        if index is None:
+            raise ValueError(f"{self.keys[row]} is no value of a map: it has no index")
+        return int(index)
+
+
+def relative_datatypes(
+    derived: DerivedData | None, keys: Sequence[DataKey], variances: NDArray[np.float64] | None
+) -> frozenset[str]:
+    """Return the datatypes the gate judges relatively beside field responses (none usually)."""
+    if derived is None or variances is not None:
+        return frozenset()
+    return frozenset(k.datatype for k in keys)
+
+
+def with_derived(
+    derived: DerivedData | None,
+    fields: Mapping[str, tuple[NDArray[np.float64], NDArray[np.float64]]] | None,
+    times: Sequence[str],
+    predicted: NDArray[np.float64],
+    reference: NDArray[np.float64],
+    keys: tuple[DataKey, ...],
+    variances: NDArray[np.float64] | None,
+) -> tuple[
+    NDArray[np.float64], NDArray[np.float64], tuple[DataKey, ...], NDArray[np.float64] | None
+]:
+    """Return what the gate compares, the derived data's rows after the model's own."""
+    if derived is None:
+        return predicted, reference, keys, variances
+    if fields is None:
+        raise WorkflowError("field responses are gated from state fields")
+    ours = derived.values({n: pair[0] for n, pair in fields.items()}, times)
+    theirs = derived.values({n: pair[1] for n, pair in fields.items()}, times)
+    # A model gated by relative errors: its own rows' variances are not read (``relative``).
+    own = np.ones(len(keys)) if variances is None else variances
+    return (
+        np.ascontiguousarray(np.concatenate([predicted, ours])),
+        np.ascontiguousarray(np.concatenate([reference, theirs])),
+        (*keys, *derived.keys),
+        np.concatenate([own, derived.variances]),
+    )
+
+
+@once_per_operation()
 def fit_and_gate(
     model: SurrogateModel,
     training: SnapshotSet,
@@ -404,6 +534,7 @@ def fit_and_gate(
     extent: DomainExtent = "box",
     failed: Sequence[int] = (),
     objective: Callable[[NDArray[np.float64]], NDArray[np.float64]] | None = None,
+    derived: DerivedData | None = None,
     clock: Callable[[], float] = time.perf_counter,
 ) -> FitOutcome:
     """Fit ``model`` on ``training``, bound its domain, and gate it on ``held_out``.
@@ -451,6 +582,7 @@ def fit_and_gate(
         tolerances=tolerances, variances=variances, kinds=kinds, fields=fields,
         failed=failed, objective=objective,
         scales=reference_scales(training.keys, training.outputs),
+        derived=derived, field_times=training.field_times,
     )  # fmt: skip
     logger.info(
         "surrogate gated",
@@ -540,6 +672,8 @@ def _gate_runs(
     failed: Sequence[int],
     objective: Callable[[NDArray[np.float64]], NDArray[np.float64]] | None,
     scales: Mapping[str, float] | None = None,
+    derived: DerivedData | None = None,
+    field_times: Sequence[str] = (),
 ) -> GateResult:
     """Gate predictions ``(n_keys, n)`` of runs against their simulator values ``reference``.
 
@@ -554,19 +688,35 @@ def _gate_runs(
             column_objectives(objective, reference),
         )
     rows = gated_rows(model, keys)
-    return gate(
-        predicted if rows is None else np.ascontiguousarray(predicted[rows]),
-        reference if rows is None else np.ascontiguousarray(reference[rows]),
-        keys if rows is None else tuple(keys[r] for r in rows),
+    if rows is not None:
+        predicted = np.ascontiguousarray(predicted[rows])
+        reference = np.ascontiguousarray(reference[rows])
+        keys = tuple(keys[r] for r in rows)
+        variances = None if variances is None else variances[rows]
+    relative = relative_datatypes(derived, keys, variances)
+    predicted, reference, keys, variances = with_derived(
+        derived, fields, field_times, predicted, reference, keys, variances
+    )
+    found = gate(
+        predicted,
+        reference,
+        keys,
         run_ids,
         tolerances=tolerances,
-        variances=variances if variances is None or rows is None else variances[rows],
+        variances=variances,
         kinds=kinds,
         fields=fields,
         failed=failed,
         objectives=objectives,
         reference_scales=scales,
+        reported=() if derived is None else derived.reported,
+        relative=relative,
+        per_time=() if derived is None else derived.operators,
     )
+    if derived is None:
+        return found
+    n = len(derived.keys)
+    return found.model_copy(update={"responses": derived.gated(predicted[-n:], reference[-n:])})
 
 
 # =========================================================== validation by folds (rev. 6)
@@ -631,6 +781,7 @@ class FoldPrediction:
     residuals: NDArray[np.float64]
 
 
+@once_per_operation()
 def fit_folds_and_gate(
     factory: Callable[[], SurrogateModel],
     snapshots: SnapshotSet,
@@ -648,6 +799,7 @@ def fit_folds_and_gate(
     saved: Callable[[int], FoldPrediction | None] | None = None,
     save: Callable[[int, FoldPrediction], None] | None = None,
     stopped: Callable[[], bool] | None = None,
+    derived: DerivedData | None = None,
     clock: Callable[[], float] = time.perf_counter,
 ) -> FitOutcome | None:
     """Gate a plugin's fitting procedure by K-fold cross-validation; fit the shipped model.
@@ -749,6 +901,7 @@ def fit_folds_and_gate(
             # A rank correlation over fewer than 3 runs says nothing (undefined, or +-1).
             objective=objective if len(held) >= MIN_FOLD_RANK_RUNS else None,
             scales=reference_scales(snapshots.keys, snapshots.outputs[:, trained_in]),
+            derived=derived, field_times=snapshots.field_times,
         )  # fmt: skip
         per_fold.append(FoldGate(fold=k, runs=sorted(runs.run_ids), gate=fold_gate))
     predicted = np.ascontiguousarray(predicted)
@@ -757,7 +910,7 @@ def fit_folds_and_gate(
         model, predicted, snapshots.outputs, snapshots.keys, snapshots.run_ids,
         tolerances=tolerances, variances=variances, kinds=kinds,
         fields=pooled_fields or None, failed=failed, objective=objective,
-        scales=all_scales,
+        scales=all_scales, derived=derived, field_times=snapshots.field_times,
     )  # fmt: skip
     validation = FoldValidation(
         folds=len(split), fold_seed=fold_seed, per_fold=per_fold, note=FOLDS_NOTE

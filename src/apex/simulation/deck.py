@@ -1059,7 +1059,8 @@ def schedule_summary(template_path: Path, case_dir: Path | None = None) -> dict[
 
     Reads ``START``, ``DATES`` (report dates, in order), ``WELSPECS`` (each well's preferred
     phase) and the well controls ``WCONHIST``/``WCONPROD`` (producers, with their largest
-    oil, water and liquid rates) and ``WCONINJE``/``WCONINJH`` (injectors, their type and
+    oil, water and liquid rates, and ``WCONPROD``'s reservoir-volume rate) and
+    ``WCONINJE``/``WCONINJH`` (injectors, their type and
     largest rate), from the template and the files it includes (``${case_dir}`` as in
     :func:`deck_layout`). Nothing is rendered.
 
@@ -1068,8 +1069,10 @@ def schedule_summary(template_path: Path, case_dir: Path | None = None) -> dict[
     dict
         ``start``: the ``START`` date or ``None``; ``dates``: the ``DATES`` in order;
         ``producers``/``injectors``: well to ``{"phase", "max_oil_rate", "max_water_rate",
-        "max_liquid_rate"}`` or ``{"type", "max_rate"}``; ``shut``: wells last set ``SHUT`` or
-        never producing or injecting;
+        "max_liquid_rate", "max_reservoir_rate"}`` (surface rates; ``max_reservoir_rate``:
+        ``WCONPROD``'s ``RESV`` item, in reservoir volumes) or ``{"type", "max_rate"}``;
+        ``shut``: wells last set ``SHUT`` or never producing or injecting (a producer with
+        only a ``RESV`` target produces);
         ``tstep``: whether ``TSTEP`` is used (its steps are not dates);
         ``unreadable``: wells whose control records hold template expressions (``${...}``,
         Mako lines), so their rates cannot be read; ``unread``: the included files not read
@@ -1119,17 +1122,24 @@ def schedule_summary(template_path: Path, case_dir: Path | None = None) -> dict[
                     status[name] = open_
                     if any("$" in f or "%" in f for f in fields[1:6]):
                         unreadable.add(name)
-                    # WCONHIST: name status mode ORAT WRAT GRAT; WCONPROD: ... ORAT WRAT GRAT LRAT
+                    # WCONHIST: name status mode ORAT WRAT GRAT (then VFP ALQ THP BHP);
+                    # WCONPROD: name status mode ORAT WRAT GRAT LRAT RESV BHP
                     oil, water = (number(fields[3]) if len(fields) > 3 else 0.0,
                                   number(fields[4]) if len(fields) > 4 else 0.0)  # fmt: skip
                     best = producers.setdefault(name, {"max_oil_rate": 0.0, "max_water_rate": 0.0,
-                                                       "max_liquid_rate": 0.0})  # fmt: skip
+                                                       "max_liquid_rate": 0.0,
+                                                       "max_reservoir_rate": 0.0})  # fmt: skip
                     best["max_oil_rate"] = max(best["max_oil_rate"], oil)
                     best["max_water_rate"] = max(best["max_water_rate"], water)
                     # WCONPROD's LRAT: a producer on a liquid-rate target (as the deck writer's
                     # synthetic cases) produces with no oil or water rate given.
                     liquid = number(fields[6]) if keyword == "WCONPROD" and len(fields) > 6 else 0.0
                     best["max_liquid_rate"] = max(best["max_liquid_rate"], oil + water, liquid)
+                    # WCONPROD's RESV (item 8): a producer on a reservoir-volume target produces
+                    # with no surface rate given. Kept apart, in reservoir volumes: WCONHIST has
+                    # no such item (its RESV mode reads the observed surface rates above).
+                    resv = number(fields[7]) if keyword == "WCONPROD" and len(fields) > 7 else 0.0
+                    best["max_reservoir_rate"] = max(best["max_reservoir_rate"], resv)
                     if keyword == "WCONPROD" and len(fields) > 2 and fields[2].upper() == "BHP":
                         on_pressure.add(name)  # produces at its pressure, with no rate given
             elif keyword in ("WCONINJE", "WCONINJH"):
@@ -1153,7 +1163,10 @@ def schedule_summary(template_path: Path, case_dir: Path | None = None) -> dict[
         info_any["phase"] = phases.get(name, "OIL")
     # Shut: last set SHUT, or never producing or injecting (e.g. a completion shut in
     # COMPDAT, which the history's OPEN rows do not override).
-    idle = {n for n, i in producers.items() if i["max_liquid_rate"] <= 0.0 and n not in on_pressure}
+    idle = {
+        n for n, i in producers.items()
+        if i["max_liquid_rate"] <= 0.0 and i["max_reservoir_rate"] <= 0.0 and n not in on_pressure
+    }  # fmt: skip
     idle |= {n for n, i in injectors.items() if float(cast(float, i["max_rate"])) <= 0.0}
     shut = sorted({n for n, s in status.items() if s == "SHUT"} | idle)
     return {
@@ -1344,7 +1357,8 @@ def _ordered_records(
         mako = any(_MAKO_LINE.match(line) for line in lines[first:])
         # A template expression alone on its line may render to whole keywords (DATES,
         # RPTRST) that the text does not show; within a record it is noted by its keyword.
-        if any(line.split("--", 1)[0].strip().startswith("${") for line in lines[first:]):
+        # With other items on its line, it is one of a record's.
+        if any(_expression_alone(line.split("--", 1)[0]) for line in lines[first:]):
             note(f"a line of {path.name} is a template expression (it may render keywords)")
         # A Mako include, or an expression line outside a Mako block, may render any
         # keyword; inside a block (a loop over a state's values) it renders records.
@@ -1736,11 +1750,31 @@ def _init_spelled(template_path: Path, case_dir: Path | None) -> bool:
     return False
 
 
+_RECORD_ITEM = re.compile(r"'[^']*'|(\d+\*)?([-+]?(\d+\.?\d*|\.\d+)([eEdD][-+]?\d+)?)?")
+
+
+def _expression_alone(line: str) -> bool:
+    """Return whether a line begins with an expression that may render more than an item.
+
+    It does not if a record's items, numbers or quoted names, are on the line too. Mako's line
+    continuation is neither, nor is what the pattern cannot take apart. This assumes that a
+    template renders no keyword on one line with a record's items: an expression that does, or
+    that renders a keyword and a line break before them, is taken for an item.
+    """
+    if not line.strip().startswith("${"):
+        return False
+    rest = re.sub(r"\$\{(?:[^{}]|\{[^{}]*\})*\}", " ", line).strip().removesuffix("\\").split()
+    items = [item for item in rest if item != "/"]  # a slash may close a block of records
+    return not items or not all(_RECORD_ITEM.fullmatch(item) for item in items)
+
+
 def _free_expressions(lines: Sequence[str]) -> bool:
     """Return whether a line may render keywords the text does not show.
 
     That is a template expression (``${...}``) outside every Mako control block, or a
-    Mako include (``<%include``, ``<%namespace``).
+    Mako include (``<%include``, ``<%namespace``). Outside the blocks it is stricter than
+    :func:`_expression_alone` on purpose: items beside the expression do not clear it,
+    for here a keyword missed would let a check pass that cannot be made.
     """
     depth = 0
     for line in lines:

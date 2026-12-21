@@ -25,7 +25,6 @@ Differences: ``shut_wells`` chooses between Luo (2026)'s zero residual for a shu
 """
 
 import datetime as dt
-import fnmatch
 import itertools
 import logging
 import math
@@ -43,11 +42,10 @@ from apex.algorithms.model_error.aggregate import (
     aggregate_features,
     time_features,
 )
-from apex.algorithms.model_error.bounded import (
-    OTHER,
-    classify_producer,
-    injector_bhp,
-    producer_outputs,
+from apex.algorithms.model_error.control_aware import (
+    MAX_BOUND_SCALE,
+    ControlAwareTransform,
+    check_options,
 )
 from apex.algorithms.model_error.lstm import Cell, WellNetwork, latent_residuals, well_residuals
 from apex.core.case_state import CaseStateReaderFactory, CornerGeometryReader, WellsReader
@@ -56,19 +54,17 @@ from apex.core.options import InputFile, Text, TextList
 from apex.core.plugins import model_error_models
 from apex.core.simulation import BlockStates, StepStates, WellVectorStates
 from apex.domain.observations import DataKey, ObservationSet
-from apex.domain.wells import STATIC, WellSchedule
-from apex.simulation.deck import case_folder, history_settings
+from apex.domain.wells import STATIC, ProducerControls, WellSchedule
 from apex.simulation.model_error import (
     INPUT_PREFIX,
     RESIDUAL_PREFIX,
     CaseFiles,
-    ProducerControls,
     ReaderDatedStates,
     feature_names,
-    producer_controls,
     well_features,
     well_schedules,
 )
+from apex.workflows.control_aware import DeckControlAware
 
 __all__ = ["PGLSTMModel"]
 
@@ -77,14 +73,6 @@ logger = logging.getLogger(__name__)
 ShutWells = Literal["zero", "ignore"]
 #: How the networks' outputs correct the simulated data.
 Correction = Literal["additive", "control_aware"]
-#: The data types ``correction = "control_aware"`` corrects, per kind of well.
-CONTROL_AWARE_DATA = {"producer": ("WOPR", "WBHP", "WWCT"), "injector": ("WBHP",)}
-#: The deck simulators whose history controls ``"control_aware"`` reads from the deck.
-CONTROL_AWARE_SIMULATORS = ("opm_flow", "eclipse")
-#: The largest ``bound_scale_*``: a shift's factor ``e^{c z}`` stays within ``e^{+-20}``.
-MAX_BOUND_SCALE = 20.0
-#: The pressure unit of each unit system's summary (checked against each case's INIT).
-PRESSURE_UNITS = {"metric": "bar", "field": "psia"}
 #: The networks' inputs.
 Inputs = Literal[
     "physics",
@@ -414,8 +402,7 @@ class PGLSTMModel:
                 f"pg_lstm: bound_scale_wbhp_injector must be in (0, {MAX_BOUND_SCALE:g}], got "
                 f"{self.bound_scale_wbhp_injector}"
             )
-        self.controls: dict[str, ProducerControls] | None = None
-        self.unit_system = "metric"  # the deck's, set with the controls
+        self._deck_control: DeckControlAware | None = None
         self._check_correction()
         for name, wanted in (("causal_mask", self.causal_mask), ("save_inputs", self.save_inputs)):
             if wanted and not self.report_dates:
@@ -425,7 +412,12 @@ class PGLSTMModel:
                 )
 
     def _check_correction(self) -> None:
-        """Refuse ``correction`` values and combinations it does not support (revision 12)."""
+        """Refuse ``correction`` values and combinations it does not support (revision 12).
+
+        With ``"control_aware"``, build the shared transform and its deck side:
+        :class:`~apex.algorithms.model_error.control_aware.ControlAwareTransform`
+        fed by :class:`~apex.workflows.control_aware.DeckControlAware`.
+        """
         if self.correction not in ("additive", "control_aware"):
             raise ValueError(
                 f"correction must be 'additive' or 'control_aware', got {self.correction!r}"
@@ -437,35 +429,41 @@ class PGLSTMModel:
                 "pg_lstm: correction = 'control_aware' reads the history controls from the "
                 "deck's schedule: give schedule_file"
             )
-        for name, kind, outputs in self.well_specs:
-            extra = [o for o in outputs if o not in CONTROL_AWARE_DATA[kind]]
-            if extra:
-                raise ValueError(
-                    f"pg_lstm: correction = 'control_aware' corrects a {kind}'s "
-                    f"{', '.join(CONTROL_AWARE_DATA[kind])} only, not {name}'s {extra}"
-                )
-            if kind == "producer" and "WWCT" in outputs and "WOPR" not in outputs:
-                # The oil rate follows the corrected water cut (the liquid rate is the
-                # target): an uncorrected WOPR would break that identity.
-                raise ValueError(
-                    f"pg_lstm: correction = 'control_aware' corrects {name}'s WOPR with its "
-                    "WWCT: give producer_data both, or neither"
-                )
-        for datatype, scale in self.bound_scales.items():
-            # c <= MAX_BOUND_SCALE keeps e^{c z} far from overflow (e^20 ~ 5e8).
-            if not (math.isfinite(scale) and 0 < scale <= MAX_BOUND_SCALE):
-                raise ValueError(
-                    f"pg_lstm: bound_scale_{datatype.lower()} must be in (0, "
-                    f"{MAX_BOUND_SCALE:g}], got {scale}"
-                )
-        for name, tolerance in (
-            ("floor_tolerance", self.floor_tolerance),
-            ("target_tolerance", self.target_tolerance),
-        ):
-            if not (0 < tolerance < 1):
-                raise ValueError(f"pg_lstm: {name} must be in (0, 1), got {tolerance}")
-        if not (math.isfinite(self.reach_sigmas) and self.reach_sigmas >= 0):
-            raise ValueError(f"pg_lstm: reach_sigmas must be >= 0, got {self.reach_sigmas}")
+        check_options(
+            "pg_lstm",
+            self.well_specs,
+            self.bound_scales,
+            self.floor_tolerance,
+            self.target_tolerance,
+            self.reach_sigmas,
+        )
+        transform = ControlAwareTransform(
+            "pg_lstm",
+            self.wells,
+            self.bound_scales,
+            self.bound_scale_wbhp_injector,
+            self.floor_tolerance,
+            self.target_tolerance,
+            self.reach_sigmas,
+            self.report_dates,
+        )
+        self._deck_control = DeckControlAware(transform, self.report_steps, self._schedule_files)
+
+    @property
+    def controls(self) -> dict[str, ProducerControls] | None:
+        """Each producer's history controls, once read (``"control_aware"``), else ``None``."""
+        if self._deck_control is None:
+            return None
+        return self._deck_control.transform.controls
+
+    @property
+    def unit_system(self) -> str:
+        """The deck's unit system (``"metric"`` until the controls are read)."""
+        return "metric" if self._deck_control is None else self._deck_control.unit_system
+
+    def _deck(self) -> DeckControlAware:
+        assert self._deck_control is not None  # control_aware
+        return self._deck_control
 
     @property
     def requires_frozen_parameters(self) -> bool:
@@ -497,56 +495,7 @@ class PGLSTMModel:
         """
         if not self.control_aware:
             return
-        if name not in CONTROL_AWARE_SIMULATORS:
-            raise ValueError(
-                f"correction = 'control_aware' reads a deck's history controls; the {name!r} "
-                f"simulator is not one of {', '.join(CONTROL_AWARE_SIMULATORS)}"
-            )
-        template = options.get("deck_template_file")
-        if not isinstance(template, str):
-            raise ValueError(
-                "correction = 'control_aware' reads the deck's unit system and WHISTCTL from "
-                "its deck_template_file"
-            )
-        settings = history_settings(Path(template), case_folder(options))
-        if settings.unit_system is None or settings.templated:
-            raise ValueError(
-                "correction = 'control_aware': the deck's unit system or WHISTCTL is "
-                "templated or defaulted (inside a Mako block, an expression or 1*), so it "
-                "cannot be read"
-            )
-        producers = [n for n, kind, _ in self.well_specs if kind == "producer"]
-        for well in settings.controlled_wells:
-            matched = [p for p in producers if p == well or fnmatch.fnmatchcase(p, well)]
-            if matched or well.startswith("*") or "$" in well:
-                raise ValueError(
-                    f"correction = 'control_aware': the deck has a WCONPROD or WELTARG record "
-                    f"for {well!r} ({', '.join(matched) or 'a well list or templated'}), "
-                    "which could change a history producer's target or BHP limit; only "
-                    "WCONHIST history controls "
-                    "with the default limit are read"
-                )
-        if settings.unread:
-            # Brugge's deck includes its files by templated paths: what is there is read
-            # through schedule_file (and initial_schedule_file) only.
-            logger.warning(
-                "pg_lstm control_aware: %d part(s) of the deck's text were not read (e.g. %s); "
-                "a WCONPROD, WELTARG or WHISTCTL there is not seen, only schedule_file's",
-                len(settings.unread),
-                settings.unread[0],
-            )
-        if settings.after_history:
-            raise ValueError(
-                "correction = 'control_aware': the deck sets WHISTCTL after a WCONHIST "
-                "record, whose control mode before it is its own; set WHISTCTL before the "
-                "history"
-            )
-        if len(set(settings.history_control)) > 1:
-            raise ValueError(
-                "correction = 'control_aware': the deck sets WHISTCTL to different modes "
-                f"{list(settings.history_control)}; one mode is supported"
-            )
-        self.use_history_settings(settings.unit_system, settings.history_control)
+        self._deck().check_simulator(name, options)
 
     def use_history_settings(self, unit_system: str, history_control: Sequence[str]) -> None:
         """Read each producer's liquid-rate target and BHP floor from the schedule.
@@ -563,18 +512,7 @@ class PGLSTMModel:
         ValueError
             As :func:`~apex.simulation.model_error.producer_controls`.
         """
-        producers = [name for name, kind, _ in self.well_specs if kind == "producer"]
-        self.unit_system = unit_system
-        self.controls = {
-            c.name: c
-            for c in producer_controls(
-                self._schedule_files,
-                self.report_steps,
-                producers,
-                unit_system=unit_system,
-                history_control=history_control,
-            )
-        }
+        self._deck().use_history_settings(unit_system, history_control)
 
     @property
     def needs_well_layout(self) -> bool:
@@ -768,12 +706,7 @@ class PGLSTMModel:
         """
         vectors = [("WBHP", well.name) for well in self.wells]
         if self.control_aware:
-            vectors += [
-                (keyword, well.name)
-                for keyword in ("WOPR", "WWCT")
-                for well in self.wells
-                if well.kind == "producer"
-            ]
+            vectors += self._deck().summary_vectors
         return vectors
 
     @property
@@ -828,7 +761,7 @@ class PGLSTMModel:
                         "residual scale 0.9999 max(d_obs) is not positive; leave it out"
                     )
         if self.control_aware:
-            self._check_reachable(observations)
+            self._deck().transform.check_reachable(observations)
         # Revision 13: the scales and the reachability check read every observation, held-out
         # (cv, test) data included. With the additive correction u scales every residual, so
         # a held-out observation larger than the history's changes the forecasts and the
@@ -840,67 +773,6 @@ class PGLSTMModel:
             " and the reachability check" if self.control_aware else "",
         )
         self.scales = scales
-
-    def _check_reachable(self, observations: ObservationSet) -> None:
-        """Refuse an observation no control-aware correction can reach (revision 12).
-
-        The corrected water cut lies in ``[0, 1]``; a producer's oil rate in ``[0, T]`` with
-        ``T`` its liquid target at the datum's report time (with ``report_dates``; else the
-        well's largest target), its BHP at or above its floor; an injector's BHP at or
-        above 0. Observed data carry noise, so an observation outside its bounds by at most
-        ``reach_sigmas`` of its standard deviations is only counted in a warning (on the
-        Brugge benchmark's noisy data 25 of 1400 lie outside, the farthest by 2.8).
-
-        Raises
-        ------
-        ValueError
-            If the history controls were not read (:meth:`check_simulator`), or naming the
-            first observation outside its bounds.
-        """
-        if self.controls is None:
-            raise ValueError(
-                "correction = 'control_aware' needs the deck's history controls before the "
-                "observations (check_simulator or use_history_settings)"
-            )
-        position = {date: t for t, date in enumerate(self.report_dates)}
-        kinds = {w.name: w.kind for w in self.wells}
-        outside = 0
-        for key, value, variance in zip(
-            observations.keys, observations.values, observations.variances, strict=True
-        ):
-            output, _, well = key.datatype.partition(":")
-            if key.index is not None or well not in kinds:
-                continue
-            if kinds[well] == "injector":
-                low, high = (0.0, math.inf) if output == "WBHP" else (-math.inf, math.inf)
-            elif output == "WWCT":
-                low, high = 0.0, 1.0
-            elif output == "WOPR":
-                targets = self.controls[well].liquid_target
-                t = position.get(key.time[:10])
-                low, high = 0.0, float(targets[t] if t is not None else targets.max())
-            elif output == "WBHP":
-                low, high = float(self.controls[well].bhp_floor.min()), math.inf
-            else:
-                continue
-            beyond = max(low - float(value), float(value) - high, 0.0)
-            if beyond == 0.0:
-                continue
-            if beyond > self.reach_sigmas * math.sqrt(float(variance)):
-                raise ValueError(
-                    f"correction = 'control_aware': the observation {key.datatype} at "
-                    f"{key.time} is {float(value):g}, outside [{low:g}, {high:g}] by more "
-                    f"than reach_sigmas = {self.reach_sigmas:g} of its standard deviations: "
-                    "no corrected value can reach it"
-                )
-            outside += 1
-        if outside:
-            logger.warning(
-                "pg_lstm control_aware: %d observation(s) lie outside their bounds within "
-                "%g standard deviations (noise); no corrected value reaches them exactly",
-                outside,
-                self.reach_sigmas,
-            )
 
     def residual_keys(self, keys: Sequence[DataKey]) -> list[DataKey]:
         """Return the residual key ``MEC:<type>`` of each key a well's output covers.
@@ -1069,7 +941,8 @@ class PGLSTMModel:
         return self._bound_scale(well, output)
 
     def _bound_scale(self, well: WellSchedule, output: str) -> float:
-        """Return the bound ``c`` of a well's output (an injector's WBHP its own, revision 13)."""
+        if self._deck_control is not None:
+            return self._deck_control.transform.bound_scale(well, output)
         if (
             output == "WBHP"
             and well.kind == "injector"
@@ -1212,73 +1085,8 @@ class PGLSTMModel:
         ConfigError
             If the case's pressure unit is not the deck's unit system's.
         """
-        if not isinstance(states, WellVectorStates):
-            raise SimulationError(
-                f"pg_lstm: correction = 'control_aware' reads a deck run's summary; "
-                f"{states.label} has no summary vectors"
-            )
-        assert self.controls is not None  # read when built (check_simulator)
-        unit = getattr(getattr(states, "files", None), "unit", None)
-        if isinstance(states, CaseFiles) and callable(unit):
-            found, expected = unit("PRESSURE"), PRESSURE_UNITS[self.unit_system]
-            if found is not None and found != expected:
-                raise ConfigError(
-                    f"pg_lstm: {states.label} reports pressures in {found}, but the deck's "
-                    f"{self.unit_system} units (the BHP floor) are in {expected}"
-                )
-        steps = self.report_steps
-        result: dict[str, NDArray[np.float64]] = {}
-        neither = 0
-        for well in self.wells:
-
-            def simulated(keyword: str, name: str = well.name) -> NDArray[np.float64]:
-                return np.array([states.well_vector(keyword, name, s) for s in steps])
-
-            def shift(output: str, name: str = well.name) -> NDArray[np.float64]:
-                found = shifts.get(f"{output}:{name}")
-                return np.zeros(len(steps)) if found is None else found
-
-            if well.kind == "injector":
-                g = simulated("WBHP")
-                result[f"WBHP:{well.name}"] = injector_bhp(g, shift("WBHP")) - g
-                continue
-            control = self.controls[well.name]
-            g_opr, g_wct, g_bhp = simulated("WOPR"), simulated("WWCT"), simulated("WBHP")
-            state = classify_producer(
-                g_opr,
-                g_wct,
-                g_bhp,
-                control.liquid_target,
-                control.bhp_floor,
-                np.asarray(well.open, dtype=bool),
-                floor_tolerance=self.floor_tolerance,
-                target_tolerance=self.target_tolerance,
-            )
-            neither += int(np.count_nonzero(state == OTHER))
-            y = producer_outputs(
-                state,
-                g_opr,
-                g_wct,
-                g_bhp,
-                control.liquid_target,
-                control.bhp_floor,
-                shift("WOPR"),
-                shift("WWCT"),
-                shift("WBHP"),
-            )
-            simulated_values = (g_opr, g_wct, g_bhp)
-            for output, y_k, g_k in zip(("WOPR", "WWCT", "WBHP"), y, simulated_values, strict=True):
-                if output in well.outputs:
-                    result[f"{output}:{well.name}"] = y_k - g_k
-        if neither:
-            # One line per member and forecast, not per well.
-            logger.info(
-                "pg_lstm control_aware: %s has %d producer row(s) neither at the BHP floor nor "
-                "on the liquid target; their rates are left as simulated",
-                states.label,
-                neither,
-            )
-        return result
+        deck = self._deck()
+        return deck.transform.residuals(deck.simulated(states), shifts, states.label)
 
     def residuals(
         self, case: Path, theta: NDArray[np.float64], keys: Sequence[DataKey]

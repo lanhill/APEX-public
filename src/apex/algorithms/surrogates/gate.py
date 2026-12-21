@@ -54,7 +54,7 @@ only if something was gated and everything gated passed.
 """
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -255,6 +255,9 @@ def gate(
     fields: Mapping[str, tuple[NDArray[np.float64], NDArray[np.float64]]] | None = None,
     failed: Sequence[int] = (),
     reference_scales: Mapping[str, float] | None = None,
+    reported: Collection[str] = (),
+    relative: Collection[str] = (),
+    per_time: Collection[str] = (),
 ) -> GateResult:
     """Gate a surrogate on held-out full runs.
 
@@ -287,6 +290,14 @@ def gate(
     reference_scales
         ``{vector: largest magnitude}`` over the model's training runs (:func:`reference_scales`),
         used only for a vector whose gated series are all zero (module docstring).
+    reported
+        The fields measured but not required to pass (``DatatypeGate.required``).
+    relative
+        With ``variances``: the datatypes gated by relative errors all the same (a model gated
+        so, checked on field responses that have errors); their variances are not read.
+    per_time
+        The datatypes whose every time must pass on its own (``[[field_responses]]``: a history
+        match may use one time of a map). Their error is the largest of their times' RMS.
 
     Raises
     ------
@@ -312,14 +323,25 @@ def gate(
     for row, key in enumerate(keys):
         groups.setdefault(key.datatype, []).append(row)
     entries: list[DatatypeGate] = []
+    by_sigma = {d: r for d, r in groups.items() if variances is not None and d not in relative}
+    groups = {d: r for d, r in groups.items() if d not in by_sigma}
     if variances is not None:
         sigma2 = np.asarray(variances, dtype=np.float64).reshape(-1)
+        read = np.array([k.datatype in by_sigma for k in keys], dtype=bool)
+        sigma2 = np.where(read, sigma2, 1.0) if sigma2.shape == read.shape else sigma2
         if sigma2.shape != (len(keys),) or not np.all(np.isfinite(sigma2) & (sigma2 > 0)):
             raise ValueError(f"variances must be ({len(keys)},), finite and > 0")
         normalized = (s - y) / np.sqrt(sigma2)[:, None]
-        for datatype, rows in groups.items():
+        for datatype, rows in by_sigma.items():
             with np.errstate(invalid="ignore", over="ignore"):
-                error = float(np.sqrt(np.mean(np.square(normalized[rows]))))
+                times = [keys[r].time for r in rows] if datatype in per_time else [""] * len(rows)
+                # np.max, not max: a time that is not finite must not hide behind another.
+                error = float(np.max([
+                    np.sqrt(np.mean(np.square(
+                        normalized[[r for r, at in zip(rows, times, strict=True) if at == t]]
+                    )))
+                    for t in dict.fromkeys(times)
+                ]))  # fmt: skip
                 largest = float(np.max(np.abs(normalized[rows]))) if normalized[rows].size else 0.0
             error = error if np.isfinite(error) else np.inf
             entries.append(
@@ -333,8 +355,10 @@ def gate(
                     passed=bool(error <= tolerances.sigma_ratio),
                 )
             )
-    else:
-        first_time = min((k.time for k in keys), key=time_position, default=None)
+    if groups:
+        first_time = min(
+            (k.time for k in keys if k.datatype in groups), key=time_position, default=None
+        )
         found: dict[str, tuple[QuantityKind, list[_Part], list[str]]] = {}
         for datatype, rows in groups.items():
             kind = kinds.get(datatype) or quantity_kind(datatype)
@@ -391,7 +415,8 @@ def gate(
         if not np.all(np.isfinite(fy)):
             raise ValueError(f"the simulator's field {name!r} must be finite")
         kind = kinds.get(name) or quantity_kind(name)
-        entries.append(_field_gate(name, kind, fs, fy, tolerances.relative[kind]))
+        entry = _field_gate(name, kind, fs, fy, tolerances.relative[kind])
+        entries.append(entry.model_copy(update={"required": False}) if name in reported else entry)
     rank = None
     if objectives is not None:
         a = np.atleast_2d(np.asarray(objectives[0], dtype=np.float64))
@@ -408,8 +433,9 @@ def gate(
             runs=n_runs,
             passed=rho is not None and rho >= tolerances.min_rank_correlation,
         )
-    gated = bool(entries) or rank is not None
-    passed = gated and all(e.passed for e in entries) and (rank is None or rank.passed)
+    required = [e for e in entries if e.required]
+    gated = bool(required) or rank is not None
+    passed = gated and all(e.passed for e in required) and (rank is None or rank.passed)
     return GateResult(
         held_out=[int(i) for i in held_out],
         failed=[int(i) for i in failed],

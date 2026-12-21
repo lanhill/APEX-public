@@ -176,7 +176,7 @@ def remote_config(
     """
     options = {k: v for k, v in run.method.options.items() if k != "levels"}
     return run.model_copy(update={
-        "simulator": simulator, "geophysics": None,
+        "simulator": simulator, "geophysics": None, "field_responses": [],
         "model_error": run.model_error if model_error else None,
         "data_transforms": [],
         "method": run.method.model_copy(update={"options": options}),

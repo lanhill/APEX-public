@@ -19,6 +19,7 @@ uv run apex surrogate build CONFIG
 |---|---|---|
 | `--resume` | | Continue the build in this directory. |
 | `--max-runs` | | Run at most this many full runs now (resume continues). |
+| `--runs-only` | false | Make the design's runs, write snapshots.npz and stop: fit and gate nothing. |
 | `--progress` (on) / `--no-progress` (off) | true | Show progress on standard error (bars, or timestamped lines). |
 
 ## `apex surrogate check`

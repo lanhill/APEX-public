@@ -6,7 +6,8 @@ approx analysis of ES, ES-MDA, LM-EnRML and GN-EnRML:
 - ``name = "autoadaloc"`` (``auto_ada_loc.py``) with ``projection = "rank-r"`` (the
   default) is ``adaptive_projected``: ``threshold`` and ``cutoff`` (also ``nstd``, or the
   value of the ``autoadaloc`` key) carry over, ``type`` becomes ``taper`` (``sigm`` is
-  ``sigmoid``). ``projection = "ensemble"`` cannot run in PET and is refused. PET's noise
+  ``sigmoid``), and ``noise_rows = "all"`` counts constant rows in the noise level, as PET
+  does. ``projection = "ensemble"`` cannot run in PET and is refused. PET's noise
   levels are per ``parameters`` block; APEX's are per state variable, which the importer's
   state variables are (the ``field`` and ``parameters`` keys are therefore not needed).
 - ``name = "distance_loc"`` (``distance_localization.py``) is ``distance_entries``. PET's
@@ -138,6 +139,8 @@ def _autoadaloc(table: Mapping[str, object], notes: list[str]) -> dict[str, Any]
         "threshold": str(table.get("threshold", "adaptive")).lower(),
         "cutoff": _cutoff(table),
         "taper": TAPER_TYPES[taper],
+        # PET's noise level counts every row of a block; `actnum` only sets the block's size.
+        "noise_rows": "all",
     }
     if "parameters" in table or "actnum" in table:
         notes.append(

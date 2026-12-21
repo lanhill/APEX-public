@@ -16,16 +16,13 @@ import pytest
 from numpy.typing import NDArray
 
 from apex.algorithms.model_error.aggregate import aggregate_features, time_features
+from apex.algorithms.model_error.control_aware import MAX_BOUND_SCALE
 from apex.core.errors import ConfigError
 from apex.domain.observations import DataKey, ObservationSet
 from apex.domain.wells import WellSchedule, feature_names
 from apex.services.composition import _check_frozen_parameters
 from apex.simulation.model_error import ONE_ATMOSPHERE, well_features
-from apex.workflows.model_error import (
-    MAX_BOUND_SCALE,
-    PGLSTMModel,
-    aggregate_input_statistics,
-)
+from apex.workflows.model_error import PGLSTMModel, aggregate_input_statistics
 
 # Report steps 1..4; P1 (two blocks): target 100, shut at step 2, then 80; P2 (one block)
 # always open; I1 one block. WHISTCTL LRAT overrides the records' ORAT mode, as on Brugge.

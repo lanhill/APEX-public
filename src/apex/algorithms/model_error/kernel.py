@@ -24,10 +24,12 @@ their rows never move in an ensemble update (zero anomalies).
 **The initialization** (:func:`initialize_group`), from the iteration-0 ensemble's inputs
 ``X`` ``(n_d, m_in, N)`` and residuals:
 
-- axes constant over every datum and member are dropped (they carry no information);
+- axes constant over every datum and member, up to rounding (a spread of at most
+  :data:`CONSTANT_RTOL` of their largest size), are dropped (they carry no information, and
+  ``beta0`` would blow the rounding up);
 - each kept axis is standardized by the mean and standard deviation (ddof 0) of the
-  ensemble-mean inputs over the data (paper 2's sigma; an axis without spread there is left
-  unscaled);
+  ensemble-mean inputs over the data (paper 2's sigma; an axis without spread there, up to
+  rounding, by its standard deviation over the data and members, ddof 1);
 - the base (non-data) coordinates of the centres are a Latin hypercube over the pooled
   standardized range widened by 10 % (``lo - 0.1|lo|``, ``hi + 0.1|hi|``, paper 1's
   widening), or evenly spaced on it (1 base axis), or given; the data coordinates (the
@@ -89,6 +91,10 @@ InitLayout = Literal["interleaved", "consistent"]
 Placement = Literal["lhs", "linspace"]
 CentreRule = Literal["knn", "above_and_smallest"]
 Initial = Literal["anchor", "prior"]
+
+#: An input axis whose spread is at most this share of its largest size is constant: means of
+#: equal values over weights that differ leave a few units of rounding.
+CONSTANT_RTOL = 1e-12
 
 #: The floor of the random Tikhonov alpha (``anchor = "random"``).
 ALPHA_FLOOR = 1e-3
@@ -371,7 +377,11 @@ class GroupInputs:
     targets
         Each datum's residual over its output scale, ``(d_obs - g) / u``, ``(n_d, N)``.
     eligible
-        The data an anchor may be (assimilated, kept by the shut-well rule), ``(n_d,)``.
+        The data an anchor may be (assimilated, kept by the shut-well rule), ``(n_d,)``;
+        or per member ``(n_d, N)``, where a datum's target is defined for some members only
+        (the control-aware start): member ``j`` then anchors on a datum
+        eligible for its source, and a member with none for an output starts at ``c0 = 0``
+        for it (its anchor ``(-1, -1)``).
     layout
         The group's parameter layout (``m_alloc >= m_in``).
     n_data_coordinates
@@ -501,9 +511,13 @@ def initialize_group(
         )
     if data.targets.shape != (n_d, n_members) or data.outputs.shape != (n_d,):
         raise ValueError("targets must be (n_d, N) and outputs (n_d,)")
+    eligible = np.asarray(data.eligible, dtype=bool)
+    if eligible.shape not in ((n_d,), (n_d, n_members)):
+        raise ValueError("eligible must be (n_d,) or (n_d, N)")
     pooled = np.moveaxis(x, 2, 1).reshape(n_d * n_members, m_in)
     spread = pooled.max(axis=0) - pooled.min(axis=0)
-    axes = np.flatnonzero(spread > 0).astype(np.int64)
+    size = np.abs(pooled).max(axis=0)
+    axes = np.flatnonzero(spread > CONSTANT_RTOL * size).astype(np.int64)
     if axes.size == 0:
         raise ValueError("every input axis is constant over the iteration-0 data")
     base_axes = axes[axes < m_in - q]
@@ -512,7 +526,11 @@ def initialize_group(
     if options.standardize:
         mean = ens_mean.mean(axis=0)
         sd = ens_mean.std(axis=0)
-        scale = np.where(sd > 0, sd, 1.0)
+        # An input that differs between members but not over the data (a static property) has an
+        # ensemble mean constant up to rounding: it is scaled by its spread over the members,
+        # so that its units do not weigh in what the axes share (one scale per centre).
+        over_members = pooled[:, axes].std(axis=0, ddof=1)
+        scale = np.where(sd > CONSTANT_RTOL * size[axes], sd, over_members)
     else:
         mean, scale = np.zeros(m), np.ones(m)
     z_pooled = (pooled[:, axes] - mean) / scale
@@ -585,7 +603,13 @@ def initialize_group(
         weights = np.array(layout.weights(np.asarray(data.prior, dtype=np.float64)))
     else:
         for k in range(n_outputs):
-            candidates = np.flatnonzero((data.outputs == k) & data.eligible)
+            if eligible.ndim == 2:
+                if not _anchor_per_member(
+                    k, data, eligible, options, rng, member_beta, z_all, centres, weights, anchors
+                ):
+                    unanchored.append(k)
+                continue
+            candidates = np.flatnonzero((data.outputs == k) & eligible)
             if candidates.size == 0:
                 # No datum to anchor on (held out, or a well shut at every assimilated
                 # time): c0 = 0, so the output's residual is 0, and its weights' anomalies
@@ -630,6 +654,53 @@ def initialize_group(
         anchors=anchors,
         unanchored=tuple(unanchored),
     )
+
+
+def _anchor_per_member(
+    k: int,
+    data: GroupInputs,
+    eligible: NDArray[np.bool_],
+    options: InitOptions,
+    rng: np.random.Generator,
+    member_beta: list[NDArray[np.float64]],
+    z_all: NDArray[np.float64],
+    centres: NDArray[np.float64],
+    weights: NDArray[np.float64],
+    anchors: NDArray[np.int64],
+) -> bool:
+    """Fit output ``k``'s ``c0`` with per-member eligibility ``(n_d, N)``, in place.
+
+    As the per-datum path (one anchor per member, ``anchor_weights``), but the anchor of
+    member ``j`` is drawn among the data eligible for its source (``"member"``: its own;
+    ``"random"``: any eligible (datum, member) pair). A member with no eligible datum keeps
+    ``c0 = 0`` for ``k`` and the anchor ``(-1, -1)``. Returns whether any member anchored.
+    """
+    rows = data.outputs == k
+    pairs = np.argwhere(rows[:, None] & eligible)  # (datum, source), C order
+    if pairs.size == 0:
+        anchors[k, :] = -1  # no member anchored: the documented (-1, -1), not the zeros
+        return False
+    for j in range(eligible.shape[1]):
+        if options.anchor == "random":
+            datum, source = (int(v) for v in pairs[int(rng.integers(len(pairs)))])
+        else:
+            candidates = np.flatnonzero(rows & eligible[:, j])
+            if candidates.size == 0:
+                anchors[k, j] = (-1, -1)
+                continue
+            datum, source = int(candidates[rng.integers(candidates.size)]), j
+        anchors[k, j] = (datum, source)
+        beta = member_beta[j]
+        if options.init_layout == "interleaved" and beta.ndim == 2:
+            beta = interleaved(beta)
+        kernel = kernel_matrix(z_all[datum : datum + 1, :, source], centres[k], beta)[0]
+        ktk = float(kernel @ kernel)
+        if options.anchor == "random":
+            alpha = max(ktk * float(np.exp(rng.standard_normal())), ALPHA_FLOOR)
+        else:
+            alpha = options.anchor_b
+        weights[k, :, j] = anchor_weights(kernel, float(data.targets[datum, source]), alpha)
+    return True
 
 
 def null_initialization(layout: ParameterLayout, n_members: int) -> GroupInitialization:

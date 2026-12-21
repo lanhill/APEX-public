@@ -7,6 +7,8 @@ their owner only, and are deleted after confirming. The planner writes a guest's
 their folder and refuses plugins the guest may not use.
 """
 
+import json
+import re
 from pathlib import Path
 
 import pytest
@@ -568,3 +570,119 @@ def test_plan_study_says_what_it_matched_between_optimizers(svc: Service) -> Non
     assert "'matched'" in result["next"]
     same = [u for u in result.get("unmatched", []) if u.startswith("same setting")]
     assert not [u for u in same if "alpha" in u or ".ne " in u]
+
+
+def test_a_revised_plan_keeps_the_metrics_and_states_what_changed(svc: Service) -> None:
+    """A reported issue (#315): asked for 20 replicates instead of 5, the assistant planned
+    again without the metrics, which fell back to the defaults and dropped iterations:all;
+    it called the new draft the same design. A new plan of the case keeps the previous
+    draft's metrics unless given, and reports what changed."""
+    from apex.agents.chat import ChatAssistant
+    from apex.storage.chat_store import ChatStore
+
+    _setup(svc)
+    store = ChatStore(svc.root)
+    assistant = ChatAssistant(svc.service, store, None)
+    chat = store.create("plan")
+    plan = {t.name: t for t in assistant.planning_tools(chat.id, None)}["plan_study"]
+    methods = {"en": {"name": "enopt", "options": {"ne": 2, "maxiter": 1}},
+               "smc": {"name": "smcopt", "options": {"ne": 2, "maxiter": 1}}}  # fmt: skip
+    four = ["objective:final", "objective:best", "evaluations:all", "iterations:all"]
+    first = plan.handler(plan.arguments(
+        case="alpha/opt.toml", goal="EnOpt against SmcOpt", budget=4000, name="five",
+        methods=methods, metrics=four, replicates=1,
+    ))  # fmt: skip
+    assert first["metrics"] == four
+    assert "previous_draft" not in first  # the chat's first plan of the case
+
+    second = plan.handler(plan.arguments(
+        case="alpha/opt.toml", goal="EnOpt against SmcOpt", budget=4000, name="twenty",
+        methods=methods, replicates=2,
+    ))  # fmt: skip
+    assert second["metrics"] == four  # kept, not the defaults without iterations:all
+    assert second["kept_from_previous"] == ["metrics"]
+    assert second["previous_draft"] == first["draft"]
+    assert second["changed_from_previous"] == {"replicates": {"before": 1, "after": 2}}
+    assert "state every change" in second["next"]
+    assert "iterations:all" in (svc.tmp / second["draft"]).read_text()
+
+    third = plan.handler(plan.arguments(
+        case="alpha/opt.toml", goal="EnOpt against SmcOpt", budget=4000, name="three",
+        methods=methods, replicates=2, metrics=four[:3],
+    ))  # fmt: skip
+    assert "kept_from_previous" not in third  # given, so not kept
+    assert third["changed_from_previous"] == {
+        "metrics": {"dropped": ["iterations:all"], "added": []}
+    }
+    same = plan.handler(plan.arguments(
+        case="alpha/opt.toml", goal="EnOpt against SmcOpt", budget=4000, name="again",
+        methods=methods, replicates=2,
+    ))  # fmt: skip
+    assert "changed_from_previous" not in same
+    assert "keeps the previous draft's" in same["next"]
+
+
+def test_a_revision_by_hand_is_what_the_next_plan_keeps_and_defaults_are_not_kept(
+    svc: Service,
+) -> None:
+    """#315's review: metrics added by revise_draft are kept by the next plan (not the
+    plan's older ones), and a goal-only plan's default metrics are not carried, so a
+    goal-only plan again stays the rules' (not a given design)."""
+    from apex.agents.chat import ChatAssistant
+    from apex.storage.chat_store import ChatStore
+
+    _setup(svc)
+    store = ChatStore(svc.root)
+    assistant = ChatAssistant(svc.service, store, None)
+    chat = store.create("plan")
+    tools = {t.name: t for t in assistant.planning_tools(chat.id, None)}
+    plan, revise = tools["plan_study"], tools["revise_draft"]
+    rules = plan.handler(plan.arguments(case="alpha/opt.toml", goal="compare", budget=4000))
+    again = plan.handler(plan.arguments(case="alpha/opt.toml", goal="compare", budget=4000))
+    assert "kept_from_previous" not in again  # the rules' defaults are nobody's choice
+    assert again["metrics"] == rules["metrics"]
+    assert again["previous_draft"] == rules["draft"]
+
+    methods = {"en": {"name": "enopt", "options": {"ne": 2, "maxiter": 1}}}
+    first = plan.handler(plan.arguments(
+        case="alpha/opt.toml", goal="EnOpt's spread", budget=4000, name="spread",
+        methods=methods, replicates=2,
+    ))  # fmt: skip
+    assert "iterations:all" not in first["metrics"]
+    text = (svc.tmp / first["draft"]).read_text()
+    four = [*first["metrics"], "iterations:all"]
+    revised = re.sub(r"(?ms)^metrics = \[.*?\]", "metrics = " + json.dumps(four), text, count=1)
+    assert revised != text, text
+    revise.handler(revise.arguments(draft=first["draft"], text=revised))
+    second = plan.handler(plan.arguments(
+        case="alpha/opt.toml", goal="EnOpt's spread", budget=4000, name="spread3",
+        methods=methods, replicates=3,
+    ))  # fmt: skip
+    assert second["metrics"] == four
+    assert second["kept_from_previous"] == ["metrics"]
+    # The arms are not read back from a revision by hand: only what it states is compared.
+    assert second["changed_from_previous"] == {"replicates": {"before": 2, "after": 3}}
+
+
+def test_a_revision_that_keeps_the_default_metrics_does_not_make_them_given(
+    svc: Service,
+) -> None:
+    """#315's second review: every study draft writes its metrics, so a revision by hand
+    of a goal-only plan (its replicates only) must not turn the defaults into a choice."""
+    from apex.agents.chat import ChatAssistant
+    from apex.storage.chat_store import ChatStore
+
+    _setup(svc)
+    store = ChatStore(svc.root)
+    assistant = ChatAssistant(svc.service, store, None)
+    chat = store.create("plan")
+    tools = {t.name: t for t in assistant.planning_tools(chat.id, None)}
+    plan, revise = tools["plan_study"], tools["revise_draft"]
+    rules = plan.handler(plan.arguments(case="alpha/opt.toml", goal="compare", budget=4000))
+    text = (svc.tmp / rules["draft"]).read_text()
+    revised = re.sub(r"(?m)^replicates = \d+$", "replicates = 1", text, count=1)
+    assert revised != text, text
+    revise.handler(revise.arguments(draft=rules["draft"], text=revised))
+    again = plan.handler(plan.arguments(case="alpha/opt.toml", goal="compare", budget=4000))
+    assert "kept_from_previous" not in again
+    assert again["previous_draft"] == rules["draft"]

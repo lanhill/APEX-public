@@ -5,7 +5,7 @@ generated: reference
 
 # Surrogate designs: reference
 
-Every one of these 5 items, with its options, as APEX's code defines them. Written from the code; the user guide teaches their use.
+Every one of these 6 items, with its options, as APEX's code defines them. Written from the code; the user guide teaches their use.
 
 ## `file`
 
@@ -52,6 +52,18 @@ Select it in a surrogate build's configuration (`apex surrogate build`) with:
 ```toml
 [design]
 plan = "run"
+```
+
+
+## `snapshots`
+
+Runs chosen by id from a build's `snapshots.npz` (`snapshots_file`): no runs.
+
+Select it in a surrogate build's configuration (`apex surrogate build`) with:
+
+```toml
+[design]
+plan = "snapshots"
 ```
 
 

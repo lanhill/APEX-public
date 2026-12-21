@@ -43,16 +43,19 @@ from typing import Any
 import numpy as np
 from numpy.typing import NDArray
 
-from apex.core.simulation import DatedStates, MemberInput
+from apex.core.errors import ConfigError, SimulationError
+from apex.core.simulation import DatedStates, FieldOperator, MemberInput
 from apex.core.surrogates import (
     BlockStateSurrogate,
     CoarseCorrectedSurrogate,
     EarlyStartSurrogate,
+    FieldSurrogate,
     SurrogateInputs,
     SurrogateModel,
 )
 from apex.domain.observations import DataKey
-from apex.domain.surrogate import TrainingDomain
+from apex.domain.surrogate import TrainingDomain, field_time_position
+from apex.simulation.state_fields import field_response_values
 
 #: Loads a fitted model and its validated domain (in a worker), refusing another identity.
 SurrogateLoader = Callable[[], tuple[SurrogateModel, TrainingDomain]]
@@ -89,6 +92,9 @@ class SurrogateSimulator:
         Core's domain check (raises ``SurrogateDomainError`` outside it).
     threads
         ``cpu`` tokens each prediction holds.
+    responses
+        The operators of field data computed from the model's predicted state fields, by
+        datatype; their keys are answered beside the model's own.
     """
 
     #: A surrogate writes no files.
@@ -103,9 +109,12 @@ class SurrogateSimulator:
         loader: SurrogateLoader,
         guard: DomainGuard,
         threads: int = 1,
+        responses: Mapping[str, FieldOperator] | None = None,
     ) -> None:
         if threads < 1:
             raise ValueError(f"threads must be at least 1, got {threads}")
+        #: ``[[field_responses]]``' operators, applied to the model's fields.
+        self.responses = dict(responses or {})
         self.identity = identity
         self.loader = loader
         self.guard = guard
@@ -126,7 +135,7 @@ class SurrogateSimulator:
         """
         copy = SurrogateSimulator(
             self._model, self._domain, identity=self.identity, loader=self.loader,
-            guard=self.guard, threads=self.threads,
+            guard=self.guard, threads=self.threads, responses=self.responses,
         )  # fmt: skip
         copy.coarse = dict(self.coarse)
         copy.early = {
@@ -143,7 +152,7 @@ class SurrogateSimulator:
         """
         copy = SurrogateSimulator(
             self._model, self._domain, identity=self.identity, loader=self.loader,
-            guard=self.guard, threads=self.threads,
+            guard=self.guard, threads=self.threads, responses=self.responses,
         )  # fmt: skip
         copy.coarse = {
             int(m): np.ascontiguousarray(np.asarray(v, dtype=np.float64).reshape(-1))
@@ -166,6 +175,7 @@ class SurrogateSimulator:
             "threads": self.threads,
             "coarse": self.coarse,
             "early": self.early,
+            "responses": self.responses,
         }
 
     def __setstate__(self, state: Mapping[str, Any]) -> None:
@@ -176,6 +186,7 @@ class SurrogateSimulator:
         self.threads = int(state["threads"])
         self.coarse = dict(state.get("coarse", {}))
         self.early = dict(state.get("early", {}))
+        self.responses = dict(state.get("responses", {}))
         self._model = None
         self._domain = None
 
@@ -229,6 +240,52 @@ class SurrogateSimulator:
         ValueError
             If a coarse-corrected model was given no coarse forecast of the member.
         """
+        if not self.responses:
+            return self._predict(member, keys)
+        own = set(self.own_keys(keys))
+        derived = np.array([k not in own for k in keys], dtype=bool)
+        values = np.empty(len(keys))
+        # With no key of the model's own (a map alone), its domain is still checked here.
+        values[~derived] = self._predict(
+            member, [k for k, d in zip(keys, derived, strict=True) if not d]
+        )
+        if derived.any():
+            values[derived] = self._derive(
+                member, [k for k, d in zip(keys, derived, strict=True) if d]
+            )
+        return values
+
+    def own_keys(self, keys: Sequence[DataKey]) -> tuple[DataKey, ...]:
+        """Return those of ``keys`` the model answers itself, not a field response's."""
+        return tuple(k for k in keys if k.index is None or k.datatype not in self.responses)
+
+    def _derive(self, member: MemberInput, keys: Sequence[DataKey]) -> NDArray[np.float64]:
+        """Return the field responses at ``keys`` from the model's fields."""
+        model, domain = self.fitted()
+        if not isinstance(model, FieldSurrogate):  # refused before the run
+            raise ConfigError(
+                "the surrogate predicts no state fields to compute the [[field_responses]] from"
+            )
+        inputs = {
+            name: np.ascontiguousarray(np.asarray(value, dtype=np.float64).reshape(-1, 1))
+            for name, value in member.state.items()
+        }
+        names = sorted({f for k in keys for f in self.responses[k.datatype].fields})
+        asked = {field_time_position(k.time) for k in keys}
+        times = [t for t in domain.field_times if field_time_position(t) in asked]
+        found = model.predict_fields(inputs, names, times)
+        fields = {name: np.asarray(found[name], dtype=np.float64) for name in names}
+        values = field_response_values(self.responses, keys, fields, times)[:, 0]
+        if not np.isfinite(values).all():  # this member fails, as a run's would
+            bad = sorted({keys[int(i)].datatype for i in np.flatnonzero(~np.isfinite(values))})
+            raise SimulationError(
+                f"member {member.member_id}: the surrogate gives {', '.join(bad)} a value that "
+                "is not finite"
+            )
+        return values
+
+    def _predict(self, member: MemberInput, keys: Sequence[DataKey]) -> NDArray[np.float64]:
+        """Predict the model's own ``keys`` for one member, its domain checked."""
         model, domain = self.fitted()
         inputs = {
             name: np.ascontiguousarray(np.asarray(value, dtype=np.float64).reshape(-1, 1))
@@ -246,6 +303,8 @@ class SurrogateSimulator:
             return np.ascontiguousarray(predicted.reshape(-1))
         if not isinstance(model, CoarseCorrectedSurrogate):
             self.guard(domain, model, inputs, (member.member_id,), keys, None)
+            if not keys:
+                return np.empty(0)
             predicted = np.asarray(model.predict(inputs, keys), dtype=np.float64)
             return np.ascontiguousarray(predicted.reshape(-1))
         if member.member_id not in self.coarse:

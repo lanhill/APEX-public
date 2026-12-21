@@ -5,6 +5,7 @@ streams; ``APEX_UPDATE`` must give exactly its posterior, so that an update in E
 APEX update.
 """
 
+import dataclasses
 import math
 from pathlib import Path
 
@@ -150,6 +151,23 @@ def test_erts_schedule_is_checked_as_apexs(tmp_path: Path) -> None:
 def test_what_apex_update_cannot_do_is_refused(tmp_path: Path, text: str, message: str) -> None:
     with pytest.raises(ConfigError, match=message):
         read_update_config(_apex_toml(tmp_path, text))
+
+
+def test_too_few_realizations_are_refused_at_the_first_update(tmp_path: Path) -> None:
+    """As validation refuses them for APEX's own runs: 3/sqrt(N) keeps nothing with 9. An
+    ensemble of 12 of which three failed goes on, with the universal threshold."""
+    text = APPROX + 'localization = { name = "adaptive_per_update", options = {} }\n'
+    config = read_update_config(_apex_toml(tmp_path, text))
+    whole = _input()
+    few = dataclasses.replace(
+        whole,
+        parameters={k: v[:, :9] for k, v in whole.parameters.items()},
+        predicted=whole.predicted[:, :9],
+    )
+    with pytest.raises(ConfigError, match="keeps nothing with 9 members"):
+        apex_update(few, config, seed=7)
+    posterior, _ = apex_update(dataclasses.replace(few, members=12), config, seed=7)
+    assert posterior["PERMX"].shape == (12, 9)
 
 
 def test_files_named_in_apex_toml_are_relative_to_it(tmp_path: Path) -> None:

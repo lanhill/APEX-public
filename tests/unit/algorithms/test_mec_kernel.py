@@ -1,8 +1,12 @@
 """The Gaussian-RBF kernel residual model's arrays: kernel, layout, initialization.
 
 Every expectation is built from the papers' published definitions (Luo 2019, Eqs 21-24 and
-40-47; Luo et al. 2021's b = 0.01 anchor), not from any implementation.
+40-47; Luo et al. 2021's b = 0.01 anchor), not from any implementation. The last tests guard
+APEX's own rule for inputs that are constant up to rounding.
 """
+
+from dataclasses import replace
+from typing import Literal
 
 import numpy as np
 import pytest
@@ -284,3 +288,91 @@ def test_analytic_linear_in_c_es_matches_the_gaussian_posterior() -> None:
     assert np.all(np.abs(posterior.mean(axis=1) - mean) < 3 * standard_error)
     found = np.linalg.norm(np.cov(posterior))
     assert found == pytest.approx(np.linalg.norm(covariance), rel=0.10)
+
+
+def test_an_axis_constant_up_to_rounding_is_dropped() -> None:
+    """A regression: a weighted mean of a constant saturation varied by 4e-16 between members,
+    was kept, and got initial scales near 1e17."""
+    data = _group()
+    inputs = np.array(data.inputs)
+    inputs[:, 1] = 0.25 + np.spacing(0.25) * (np.arange(inputs.shape[2]) % 2)
+    assert np.ptp(inputs[:, 1]) > 0
+    init = initialize_group(
+        replace(data, inputs=inputs), InitOptions(n_centres=12), np.random.default_rng(4)
+    )
+    np.testing.assert_array_equal(init.axes, [0, 2, 3])
+    assert np.abs(init.eta).max() < 1e6
+
+
+def _with_static_axis(unit: float, mean: float = 0.2) -> GroupInputs:
+    """Return the data with an axis that differs between members only, in units of 1 / unit."""
+    data = _group()
+    inputs = np.array(data.inputs)
+    inputs[:, 1] = mean + 0.03 * np.random.default_rng(0).standard_normal(inputs.shape[2])
+    # Each datum's mean rounded differently, as a mean of other terms would be.
+    inputs[:, 1] += np.spacing(0.2) * (np.arange(inputs.shape[0]) % 3)[:, None]
+    inputs[:, 1] *= unit
+    assert inputs.mean(axis=2)[:, 1].std() > 0
+    return replace(data, inputs=inputs)
+
+
+@pytest.mark.parametrize("centred", [False, True])
+def test_an_axis_that_varies_between_members_only_is_scaled_by_them(centred: bool) -> None:
+    """A regression: a static property's ensemble mean is constant over the data up to rounding,
+    and the axis was divided by that rounding. ``centred``: around zero, where the mean is
+    small beside the values and no measure of the rounding."""
+    data = _with_static_axis(1.0)
+    if centred:
+        inputs = np.array(data.inputs)
+        inputs[:, 1] -= inputs[:, 1].mean()
+        data = replace(data, inputs=inputs)
+    init = initialize_group(data, InitOptions(n_centres=12), np.random.default_rng(4))
+    assert init.axes[1] == 1
+    np.testing.assert_allclose(init.scale[1], data.inputs[:, 1].std(ddof=1), rtol=1e-12)
+    np.testing.assert_allclose(init.sigma[1], 1.0, rtol=1e-12)
+
+
+@pytest.mark.parametrize("scales", ["per_axis", "per_centre"])
+@pytest.mark.parametrize("init_layout", ["consistent", "interleaved"])
+@pytest.mark.parametrize("unit", [1e-13, 1e6])
+def test_the_units_of_a_static_axis_do_not_change_the_start(
+    scales: Literal["per_axis", "per_centre"],
+    init_layout: Literal["consistent", "interleaved"],
+    unit: float,
+) -> None:
+    options = InitOptions(n_centres=12, scales=scales, init_layout=init_layout)
+    made = []
+    for factor in (1.0, unit):
+        data = _with_static_axis(factor)
+        data = replace(data, layout=replace(data.layout, scales=scales))
+        made.append(initialize_group(data, options, np.random.default_rng(4)))
+    first, other = made
+    np.testing.assert_allclose(other.eta, first.eta, rtol=1e-6, atol=1e-9)
+    np.testing.assert_allclose(other.centres, first.centres, rtol=1e-6, atol=1e-9)
+
+
+@pytest.mark.parametrize("anchor", ["member", "random"])
+def test_per_member_eligibility_anchors_each_member_on_its_own_eligible_data(anchor: str) -> None:
+    """Eligibility per (datum, member). Member j anchors on a datum
+    eligible for it (``"member"``: its own; ``"random"``: any eligible pair); a member with
+    none keeps c0 = 0 and the anchor (-1, -1); an output with no eligible pair at all is
+    unanchored, every member's anchor (-1, -1)."""
+    data = _group(10, n_outputs=2)
+    eligible = np.zeros((40, 10), dtype=bool)
+    rows = np.flatnonzero(data.outputs == 0)
+    eligible[rows[::3], :8] = True  # output 0: members 8 and 9 have no eligible datum
+    data = GroupInputs(**{**data.__dict__, "eligible": eligible})  # output 1: none at all
+    options = InitOptions(n_centres=12, anchor=anchor)  # type: ignore[arg-type]
+    init = initialize_group(data, options, np.random.default_rng(6))
+    weights = data.layout.weights(init.eta)
+    assert init.unanchored == (1,)
+    np.testing.assert_array_equal(init.anchors[1], -1)
+    assert np.all(weights[1] == 0)
+    for j in range(10):
+        datum, source = init.anchors[0, j]
+        if anchor == "member" and j >= 8:
+            assert datum == -1
+            assert np.all(weights[0, :, j] == 0)
+            continue
+        assert eligible[datum, source]
+        assert anchor == "random" or source == j

@@ -52,6 +52,9 @@ SCHEDULES = {
     "lm_enrml": "schedule = { initial = 1.0, data_mismatch_tolerance = 1e-12 }",
     "gn_enrml": "schedule = { data_mismatch_tolerance = 1e-12 }",
 }
+#: The estimated threshold, below the default 3/sqrt(30) = 0.55 here: the local analyses keep
+#: the data that count, so that they reach the global fixed point.
+LOCALIZATION = '\nlocalization = { name = "adaptive", options = { threshold = "universal" } }'
 #: Pairs refused when the method is built, with the reason's words.
 REFUSED = {
     ("gn_enrml", "rlmmac"): "leaves RLM-MAC unregularised",
@@ -77,7 +80,7 @@ CaseFactory = Callable[..., Case]
 
 
 def _case(linear_case: CaseFactory, method: str, strategy: str, extra: str = "") -> Case:
-    localization = '\nlocalization = { name = "adaptive" }' if strategy.startswith("local") else ""
+    localization = LOCALIZATION if strategy.startswith("local") else ""
     text = (
         f'name = "{method}"\nstrategy = {STRATEGIES[strategy]}\n{SCHEDULES[method]}\n'
         f"max_iterations = 80{localization}"
@@ -170,7 +173,7 @@ def test_lm_enrml_with_rlm_mac_needs_a_damping_floor(
     with pytest.raises(ConfigError, match="needs a positive damping minimum"):
         composition.start(case.config)
     approx = case.config.read_text().replace(f'name = "{strategy}"', 'name = "approx"')
-    case.config.write_text(approx.replace('\nlocalization = { name = "adaptive" }', ""))
+    case.config.write_text(approx.replace(LOCALIZATION, ""))
     composition.start(case.config)  # with approx, 0 is regularised by 1 + lambda
 
 

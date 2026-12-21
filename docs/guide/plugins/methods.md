@@ -46,27 +46,38 @@ By the end of this lesson you will be able to:
 ## Prerequisites
 
 - A complete APEX run configuration file in TOML. The data, model and other sections are described on other pages. This page covers only `[method]`.
-- APEX installed as described in the README. `apex` is not on your PATH, so every command here is typed from the APEX folder as `uv run apex ...`.
+- APEX installed as described in the README. Type every command from the APEX folder as `uv run apex ...`.
 
 ## Some words used on this page
 
 - **Analysis step**: one update of the ensemble. `es` makes one step. `esmda` makes one step per inflation factor. An iterative method (`gies`, `gn_enrml`, `lm_enrml`) makes one step per iteration, up to `max_iterations`.
-- **Update strategy**: the formula that turns the data mismatch into an update of the ensemble. You set it in `[method.strategy]`, by name (`strategy = "rlmmac"`) or with options. The strategy is optional in the configuration. The strategies are plugins of the `update_strategies` registry, and `uv run apex plugins` lists each with its options.
+- **Update strategy**: the formula that turns the data mismatch into an update of the ensemble. You set it in `[method.strategy]`, by name (`strategy = "rlmmac"`) or with options. It is optional. The strategies are plugins of the `update_strategies` registry; `uv run apex plugins` lists each with its options, and the update strategies page describes them.
 - **Localization**: a way to limit each datum's influence to the parameters that are plausibly related to it. You set it in `[method.localization]`. If you leave it out, no localization is used, except by the local-analysis strategies (`local_analysis`, `local_rlmmac`, `adaptive_rows`), which select data by prior correlation.
+- **Taper**: the weight, between 0 and 1, that a localization gives a datum for a parameter. It falls towards 0 as the two are judged less related. In `chop`, the length scale it estimates controls how quickly the taper falls off.
 - **Damping**: shrinking the steps of an iterative method when the fit gets worse. You choose a damping scheme in `[method.damping]`: `rlmmac` (the default for `gies`) or `lm` (the default for `lm_enrml`). Damping schemes apply to `gies` and `lm_enrml`.
-- **Energy**: an option of several strategies (`rlmmac`, `subspace`, `hybrid`, `local_analysis`, `local_rlmmac`, `adaptive_rows`). It is the fraction, in `(0, 1]`, of the sum of the singular values that the update keeps. A singular value measures how strongly one direction in the data anomalies counts; a higher `energy` keeps more of the directions, a lower one discards the weakest.
+- **Energy**: an option of several strategies (`rlmmac`, `subspace`, `hybrid`, `local_analysis`, `local_rlmmac`, `adaptive_rows`). It is the fraction, in `(0, 1]`, of the sum of the singular values that the update keeps. A higher `energy` keeps more directions of the data anomalies; a lower one discards the weakest.
 - **Checkpoint**: the state a run saves as it goes. `apex resume` continues from the last one, and `apex stop` takes effect at the next one.
 
 ## Steps
 
 1. Run `uv run apex plugins` to list every plugin with its options. Add `--json` for the full descriptions as JSON.
-2. Pick a method from the table below.
+2. Pick a method with the guide below.
 3. In the `[method]` section of your configuration, set `name` to the plugin you chose.
 4. Put the plugin's own options in `[method.options]`, and only those. Option schemas reject unknown options.
 5. Set the settings that belong to `[method]` itself directly under `[method]`: `strategy`, `localization`, `damping`, `schedule` and `max_iterations` (default 10, at least 1). Iterative methods use `max_iterations` and `schedule`. See "Damping and schedule" below.
 6. Start the run with `uv run apex run config.toml`. Add `--max-steps N` to stop after N analysis steps; you can continue later with `apex resume`.
 
 To see everything a configuration file accepts, run `uv run apex schema`. Its argument is one of `history_match` (the default), `prediction`, `study`, `optimization`, `optimization_study` or `service`.
+
+### Which method to choose
+
+- **One update with all the data**: `es`. The simplest and cheapest, with no options. A good first run to check that your configuration works.
+- **A fixed number of updates**: `esmda`. You decide the steps by listing inflation factors in `inflation`. Each step is gentler than a single update with all the data.
+- **Iterating with damping until the mismatch stops improving**: `gies`, `lm_enrml` or `gn_enrml`. `gies` and `lm_enrml` reduce a step's size when a trial makes the fit worse (see "Damping and schedule"); `gn_enrml` scales its Gauss-Newton steps by a step length. These stop on convergence or at `max_iterations`.
+- **Localization length scales estimated for you**: `chop`, which wraps `gies` by default.
+- **An ensemble split over models of different accuracy and cost**: `multilevel_esmda`.
+
+If you are unsure, start with `es` or `esmda` and move to an iterative method when you need one.
 
 ### The seven methods
 
@@ -101,6 +112,8 @@ The `es` plugin has no options.
 
 TOML has no null value. To get the default (null) for `max_trials_per_iteration`, leave the key out. Likewise, leaving out `max_inner_iterations` gives 10.
 
+`max_inner_iterations` is the number of rejected trials in a row after which the run stops. `max_trials_per_iteration` lets `gies` retry a rejected trial within the same iteration, with increased damping, up to that many trials; an accepted trial ends the iteration. Left unset, every trial counts as an iteration.
+
 #### The `inflation` list
 
 `inflation` (for `esmda` and `multilevel_esmda`) holds the factors `alpha_i`, one per analysis step, and you set it yourself. The length of the list is the number of steps. For `multilevel_esmda` the sum of 1/`alpha_i` must equal 1. A simple way to satisfy that is to take n equal factors of value n. Check by adding the reciprocals:
@@ -120,7 +133,7 @@ The `es` method is the single-step case at `alpha = 1`.
 #### The `strategy` of each method
 
 - `rlmmac` works with `gies`, `lm_enrml` and `chop`. APEX rejects it for `es`, `esmda`, `gn_enrml` and `multilevel_esmda`. For `gn_enrml` the error suggests `approx`, `full`, `subspace`, `subspace2` or `margis`; for `es` and `esmda` it suggests `approx`.
-- `chop` needs the `rlmmac` strategy. `subspace`, `subspace2` and `margis` are rejected for it.
+- `chop` needs the `rlmmac` strategy. `subspace`, `subspace2`, `margis` and `local_rlmmac` are rejected for it.
 - `local_rlmmac` works with `gies` and `lm_enrml`.
 - `hybrid` works with `multilevel_esmda` only, and it is that method's only strategy: leave out `[method.strategy]`, or name `hybrid`.
 - The strategies `local_analysis` and `adaptive_rows` run with `es`, `esmda`, `lm_enrml` and `gn_enrml`; `adaptive_rows` has no RLM-MAC variant, so `gies` uses `local_rlmmac` for local analysis.
@@ -128,12 +141,31 @@ The `es` method is the single-step case at `alpha = 1`.
 
 The options of the `rlmmac` strategy are `energy` (default 0.95) and `scale_data_anomalies` (default true). Leave `scale_data_anomalies` at true: false reproduces another tool's runs, logs a warning, and the update then does not follow the theory. The `hybrid` strategy has one option, `energy` (default 0.98), kept per level.
 
+The `adaptive_rows` strategy has the options `energy` (0.98), `threshold` (unset: `3 / sqrt(N)`, which needs at least 10 members to start), `max_batch_mb` (256.0) and `block_sizes` (set from the state layout).
+
 #### Damping and schedule
 
-Both go directly under `[method]`. `damping` picks a damping scheme and its options. `schedule` is a table of options for the method's default scheme, used when you give no `damping`: the `rlmmac` scheme for `gies`, the `lm` scheme for `lm_enrml`. The scheme options below are real ones; defaults are in parentheses.
+Both go directly under `[method]`. `damping` picks a damping scheme and its options. `schedule` is a table of options for the method's default scheme, used when you give no `damping`: the `rlmmac` scheme for `gies`, the `lm` scheme for `lm_enrml`. The defaults are fine for a first run. Defaults are in parentheses.
 
-- `rlmmac` scheme: `initial` (1), `factor` (2, greater than 1), `minimum` (unset), `reduction` (0.9), `data_mismatch_tolerance` (0.01), `converge_on_rejection` (false), `max_stalled_rejections` (3), `confirm_convergence` (false).
-- `lm` scheme: `initial` (100, or `"auto"`), `factor` (5), `minimum` (0.01), `maximum` (1e10), `data_mismatch_tolerance` (0.01), `converge_on_rejection` (false), `max_stalled_rejections` (3), `confirm_convergence` (true).
+The `rlmmac` scheme:
+
+- `initial` (1): the damping of the first analysis; positive.
+- `factor` (2): multiply the damping by this after a rejected trial; greater than 1.
+- `minimum` (unset, no floor): the damping is not reduced once it is at or below this.
+- `reduction` (0.9): multiply the damping by this after an accepted trial, in `(0, 1]`; unset divides by `factor` instead.
+- `data_mismatch_tolerance` (0.01): the run has converged when an improving trial changes the mean data mismatch by a relative amount below this.
+- `converge_on_rejection` (false): also stop on a worse trial within the tolerance; otherwise it is rejected and the damping raised.
+- `max_stalled_rejections` (3): stop after this many consecutive rejected trials within the tolerance.
+- `confirm_convergence` (false): when false, the first small improvement stops the run. Set true for a run that seems to stop too early.
+
+The `lm` scheme, whose damping is called `lambda`:
+
+- `initial` (100, or `"auto"`): the `lambda` of the first analysis; `"auto"` means half the prior's mean data mismatch per datum.
+- `factor` (5): divide `lambda` by this after an accepted trial whose data mismatch spread also fell, multiply by it after a rejected one.
+- `minimum` (0.01): `lambda` is not reduced once it is at or below this.
+- `maximum` (1e10): stop once a trial's `lambda` reaches this.
+- `data_mismatch_tolerance`, `converge_on_rejection` and `max_stalled_rejections`: as for `rlmmac` (0.01, false, 3).
+- `confirm_convergence` (true): a small improvement stops the run only when `lambda` is at its `minimum` or the previous accepted trial was small too.
 
 For example, `lm_enrml` with the `lm` scheme, starting at an automatic damping:
 
@@ -221,33 +253,33 @@ uv run apex run config.toml --max-steps 1
 
 Progress goes to standard error: bars on a terminal, timestamped lines otherwise. Add `--no-progress` to hide it (`--progress` is the default).
 
-A run lives in its own run directory. The `[run]` section of your configuration sets it (the `name` or `output_dir`). Because of `--max-steps`, this run has stopped with one step left. To check that the first step finished, print the data mismatch history of the run so far:
+A run lives in its own run directory, set by the `[run]` section of your configuration (its `name` or `output_dir`). In the commands below we assume that directory is `runs/esmda_demo`; use your own path. Because of `--max-steps`, this run has stopped with one step left. To check that the first step finished, print the data mismatch history of the run so far:
 
 ```bash
-uv run apex report RUN_DIR
+uv run apex report runs/esmda_demo
 ```
 
-Replace `RUN_DIR` with your run directory. Then continue from the last checkpoint:
+You should see the mismatch recorded for one analysis step only. If the report lists the first step, the run did what you asked. Then continue from the last checkpoint:
 
 ```bash
-uv run apex resume RUN_DIR
+uv run apex resume runs/esmda_demo
 ```
 
 `apex resume` accepts the same `--max-steps` and `--progress`/`--no-progress` flags. To ask a run that is still going to stop at its next checkpoint, open a second terminal in the APEX folder (the first one is busy with `apex run`) and type:
 
 ```bash
-uv run apex stop RUN_DIR
+uv run apex stop runs/esmda_demo
 ```
 
-The run stops at its next checkpoint; `apex resume RUN_DIR` continues it later, and `apex report` can already print what it has so far.
+The run stops at its next checkpoint; `apex resume` continues it later, and `apex report` can already print what it has so far.
 
 When a run has finished or stopped, print its data mismatch history and performance metrics, and optionally write figures (PNG and PDF):
 
 ```bash
-uv run apex report RUN_DIR --plots
+uv run apex report runs/esmda_demo --plots
 ```
 
-Figures go to `RUN_DIR/report` unless you pass `--output`. `--font-size` sets the font size in points (default 12).
+Figures go to `runs/esmda_demo/report` unless you pass `--output`. `--font-size` sets the font size in points (default 12).
 
 ### Example: CHOP
 
@@ -279,8 +311,8 @@ components = [{ name = "length_scale", mode = "data" }]
 
 ## What to read next
 
-- The page on update strategies, for every strategy and its options.
-- The other pages in the plugins guide, for the rest of your run configuration.
+- [Update strategies](update_strategies.md), for every strategy and its options.
+- The other pages in the plugins guide, for the rest of your run configuration, such as the `[prior]` section. Other registries exist too: for example `prior` and `run` are plugins of the `surrogate_designs` registry, not methods.
 - `uv run apex plugins --json`, for the full description of each method, including the keys a `multilevel_esmda` level accepts.
 - `uv run apex schema`, for what the `[method]` section of the configuration accepts.
 - `uv run apex predict` with a prediction configuration, to forecast the ensembles of a finished run beyond history; `apex report` also accepts a prediction's directory.

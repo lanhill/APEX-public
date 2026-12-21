@@ -32,10 +32,11 @@ same file through :class:`CellGraphRecorder`, which wraps the simulator for that
 """
 
 import datetime as dt
+import hashlib
 import logging
 import os
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from pathlib import Path
 
 import numpy as np
@@ -43,8 +44,9 @@ from numpy.typing import NDArray
 
 from apex.core.case_state import CaseStateReader, CaseStateReaderFactory, ConnectivityReader
 from apex.core.errors import ConfigError, SimulationError
-from apex.core.simulation import Simulator
+from apex.core.simulation import FieldOperator, Simulator
 from apex.domain.case_state import (
+    CaseMesh,
     StateAt,
     StateTime,
     describe_state_time,
@@ -53,12 +55,19 @@ from apex.domain.case_state import (
 )
 from apex.domain.cell_graph import cell_graph_arrays
 from apex.domain.observations import DataKey
+from apex.domain.surrogate import field_time_position
 from apex.simulation.geophysics import GeophysicsSimulator
 
 __all__ = [
     "CellGraphRecorder",
     "StateFieldModel",
+    "StateResponseModel",
+    "begin_activity",
     "field_keys",
+    "field_response_values",
+    "read_activity",
+    "read_states",
+    "record_activity",
     "record_cell_graph",
     "split_fields",
 ]
@@ -88,6 +97,227 @@ def split_fields(
     }
 
 
+def read_states(
+    reader: CaseStateReader,
+    mesh: CaseMesh,
+    names: Sequence[str],
+    times: Mapping[str, StateAt],
+    region: str | None = None,
+    *,
+    wanted: Collection[tuple[str, str]] | None = None,
+) -> dict[tuple[str, str], NDArray[np.float64]]:
+    """Return the fields ``names`` of a case's states at ``times``, by (time, name).
+
+    Each is ``(nx * ny * nz,)`` on a structured grid, its inactive cells 0, or over an
+    unstructured mesh's cells (module docstring). ``mesh`` is the reader's.
+    ``wanted`` limits the pairs returned.
+
+    Raises
+    ------
+    ConfigError
+        If a state lacks an array, or has another number of values than the mesh (every
+        member's would).
+    SimulationError
+        If the run ended before a time, or its files are broken (this member).
+    """
+    active: NDArray[np.bool_] | None = None
+    if mesh.dims is not None:
+        size = int(np.prod(mesh.dims))
+        active = np.ones(size, dtype=bool) if mesh.active is None else mesh.active
+    n_cells = mesh.cells if active is None else int(active.sum())
+    written = reader.times(region) if region is not None else reader.times()
+    full: dict[tuple[str, str], NDArray[np.float64]] = {}
+    for time, when in times.items():
+        at = _state_at(reader, written, when)
+        arrays = (
+            reader.state(at, names, region, skip_missing=True)
+            if region is not None
+            else reader.state(at, names, skip_missing=True)
+        )
+        for name in names:
+            if wanted is not None and (time, name) not in wanted:
+                continue
+            if name not in arrays:
+                raise ConfigError(
+                    f"state fields: the state at {time} has no {name}: the simulator must "
+                    "write it (for a deck, its RPTRST: e.g. RPTRST BASIC=2 with the "
+                    "field's mnemonic)"
+                )
+            found = np.asarray(arrays[name], dtype=np.float64).reshape(-1)
+            if found.size != n_cells:
+                raise ConfigError(
+                    f"state fields: {name} at {time} has {found.size} values, the mesh "
+                    f"{n_cells} active cells (dual porosity, local grids or another "
+                    "grid's states are not read)"
+                )
+            if active is None:
+                values = found
+            else:
+                values = np.zeros(active.size)
+                values[active] = found
+            full[time, name] = values
+    return full
+
+
+def field_response_values(
+    operators: Mapping[str, FieldOperator],
+    keys: Sequence[DataKey],
+    fields: Mapping[str, NDArray[np.float64]],
+    times: Sequence[str],
+) -> NDArray[np.float64]:
+    """Return ``[[field_responses]]`` data ``(len(keys), n)`` from fields by time.
+
+    ``fields`` are ``{name: (n_cells, n_times, n)}`` at ``times``, a surrogate's prediction or
+    a snapshot set's: what :class:`StateResponseModel` computes from a run's states.
+
+    Raises
+    ------
+    ConfigError
+        If a time is not one of ``times``, an index not the operator's, or an operator reads a
+        cell the fields lack.
+    """
+    n = next(iter(fields.values())).shape[2]
+    found: dict[tuple[str, str], NDArray[np.float64]] = {}
+    at = {field_time_position(t): j for j, t in enumerate(times)}
+    for datatype, time in dict.fromkeys((k.datatype, k.time) for k in keys):
+        operator = operators[datatype]
+        column = at.get(field_time_position(time))
+        if column is None:
+            raise ConfigError(
+                f"field responses: {datatype} is observed at {time}, where the surrogate has no "
+                f"fields (it has {', '.join(times)})"
+            )
+        size = min(fields[name].shape[0] for name in operator.fields)
+        if operator.cells.max() >= size:
+            raise ConfigError(
+                f"field responses: {datatype} reads cell {operator.cells.max()}, the "
+                f"surrogate's fields have {size} (counted from 0)"
+            )
+        read = {name: fields[name][:, column, :] for name in operator.fields}
+        found[datatype, time] = operator.apply(read)
+    values = np.empty((len(keys), n))
+    for row, key in enumerate(keys):
+        index = int(key.index or 0)
+        if not 0 <= index < operators[key.datatype].size:
+            raise ConfigError(f"field responses: {key.datatype} has no value {index}")
+        values[row] = found[key.datatype, key.time][index]
+    return values
+
+
+def _check_cells(
+    mesh: CaseMesh, operators: Mapping[str, FieldOperator], datatypes: Iterable[str]
+) -> None:
+    """Refuse an operator's cells that are not active cells of the mesh: they would read 0.
+
+    The grid is every member's, but its active cells may not be (``MINPV``, a porosity of
+    0): an inactive cell is this member's failure.
+    """
+    size = mesh.cells if mesh.dims is None else int(np.prod(mesh.dims))
+    for datatype in datatypes:
+        cells = operators[datatype].cells
+        if cells.max() >= size:
+            raise ConfigError(
+                f"field responses: {datatype} reads cell {cells.max()}, the run's mesh has "
+                f"{size} (counted from 0)"
+            )
+        if mesh.dims is None or mesh.active is None:
+            continue
+        if off := int((~np.asarray(mesh.active).reshape(-1)[cells]).sum()):
+            raise SimulationError(
+                f"field responses: {datatype} reads {off} inactive cell(s) of this run, which "
+                "hold no value (if every member fails so, leave them out of its groups)"
+            )
+
+
+class StateResponseModel:
+    """Observed fields computed from a run's states: ``[[field_responses]]``.
+
+    A :class:`~apex.core.simulation.CaseFieldModel`, so
+    :class:`~apex.simulation.geophysics.GeophysicsSimulator` wraps a deck simulator with it.
+
+    Parameters
+    ----------
+    operators
+        Each observed datatype's operator.
+    times
+        The times they are observed at: all dates (ISO) or all seconds since the run's start.
+    reader
+        The simulator's case-state reader; ``None`` reads the Eclipse-format files.
+
+    Raises
+    ------
+    ConfigError
+        If there is no operator, or a time is neither a date nor seconds, or they are mixed.
+    """
+
+    def __init__(
+        self,
+        operators: Mapping[str, FieldOperator],
+        times: Sequence[str],
+        reader: CaseStateReaderFactory | None = None,
+    ) -> None:
+        if not operators:
+            raise ConfigError("field responses: name at least one")
+        self.operators = dict(operators)
+        self.reader = reader
+        try:
+            parsed = parse_state_times(tuple(times))
+        except ValueError as error:
+            raise ConfigError(
+                f"field responses: observed times must be ISO dates or seconds ({error})"
+            ) from None
+        self._times: dict[str, StateAt] = dict(zip(times, parsed, strict=True))
+
+    def owns(self, key: DataKey) -> bool:
+        """Return whether ``key`` is a value of one of the observed fields."""
+        return key.index is not None and key.datatype in self.operators
+
+    def forecast(self, case: Path, keys: Sequence[DataKey]) -> NDArray[np.float64]:
+        """Return the observed fields' values at ``keys`` from the case's states.
+
+        Raises
+        ------
+        ConfigError
+            If a time or index is none of the observed ones, an operator reads a cell the mesh
+            lacks, or a state lacks a field (every member's would).
+        SimulationError
+            If the run ended before a time, its files are broken, an operator reads a cell
+            inactive in it, or a value is not finite (this member).
+        """
+        reader = self.reader(case) if self.reader is not None else _eclipse_files(case)
+        wanted: dict[str, set[str]] = {}
+        for key in keys:
+            operator = self.operators[key.datatype]
+            if key.time not in self._times or not 0 <= int(key.index or 0) < operator.size:
+                raise ConfigError(
+                    f"field responses: {key.datatype} has no value {key.index} at {key.time} "
+                    f"(values 0 to {operator.size - 1}, times {', '.join(self._times)})"
+                )
+            wanted.setdefault(key.datatype, set()).add(key.time)
+        mesh = reader.mesh()
+        _check_cells(mesh, self.operators, wanted)
+        pairs = {(t, f) for d, at in wanted.items() for t in at for f in self.operators[d].fields}
+        times = {t: self._times[t] for t in self._times if any(t == p[0] for p in pairs)}
+        states = read_states(reader, mesh, sorted({f for _, f in pairs}), times, wanted=pairs)
+        values = {}
+        for datatype, at in wanted.items():
+            operator = self.operators[datatype]
+            for time in at:
+                found = operator.apply({f: states[time, f][:, None] for f in operator.fields})
+                if not np.isfinite(found).all():
+                    raise SimulationError(
+                        f"{reader.case.name}: {datatype} at {time} has a value that is not finite"
+                    )
+                values[datatype, time] = found[:, 0]
+        return np.array([values[k.datatype, k.time][int(k.index or 0)] for k in keys])
+
+
+def _eclipse_files(case: Path) -> CaseStateReader:
+    from apex.simulation.eclipse_files import EclipseFiles
+
+    return EclipseFiles(case)
+
+
 class StateFieldModel:
     """States' arrays at given dates as field keys (module docstring).
 
@@ -111,6 +341,13 @@ class StateFieldModel:
     connectivity_file
         Where the first run read writes its mesh and cell graph (module docstring), when its
         reader gives them; ``None``: not written.
+    operators
+        The ``[[field_responses]]`` operators that will read the fields: a run in which one of
+        their cells is inactive (a 0 in the fields) fails, as in a history match.
+    activity_dir
+        Where the runs' active cells are recorded, a file per distinct set of them
+        (:func:`read_activity`), so that operators chosen later can be checked against runs
+        made before; ``None``: not recorded.
 
     Raises
     ------
@@ -128,6 +365,8 @@ class StateFieldModel:
         structured: bool = False,
         region: str | None = None,
         connectivity_file: Path | None = None,
+        operators: Mapping[str, FieldOperator] | None = None,
+        activity_dir: Path | None = None,
     ) -> None:
         if not names:
             raise ConfigError("state fields: name at least one restart array")
@@ -138,6 +377,8 @@ class StateFieldModel:
         self.structured = structured
         self.region = region
         self.connectivity_file = None if connectivity_file is None else Path(connectivity_file)
+        self.operators = dict(operators or {})
+        self.activity_dir = None if activity_dir is None else Path(activity_dir)
         try:
             parsed = parse_state_times(self.times)
         except ValueError as error:
@@ -151,11 +392,7 @@ class StateFieldModel:
         return key.datatype in self.names and key.index is not None and key.time in self._times
 
     def _open(self, case: Path) -> CaseStateReader:
-        if self.reader is not None:
-            return self.reader(case)
-        from apex.simulation.eclipse_files import EclipseFiles
-
-        return EclipseFiles(case)
+        return self.reader(case) if self.reader is not None else _eclipse_files(case)
 
     def forecast(self, case: Path, keys: Sequence[DataKey]) -> NDArray[np.float64]:
         """Return the fields' values at ``keys`` from the case's states, ``(len(keys),)``.
@@ -179,55 +416,93 @@ class StateFieldModel:
                     "surrogate needs a structured grid (decision 5: never mapped onto "
                     "one)"
                 )
-            size, active = mesh.cells, None
+            size = mesh.cells
             if size != self.cells:
                 raise ConfigError(
                     f"state fields: the run's mesh has {size} cells, the build {self.cells}"
                 )
         else:
             size = int(np.prod(mesh.dims))
-            active = np.ones(size, dtype=bool) if mesh.active is None else mesh.active
             if size != self.cells:
                 raise ConfigError(
                     f"state fields: the run's grid has {size} cells, the build {self.cells}"
                 )
-        n_cells = mesh.cells if active is None else int(active.sum())
+        _check_cells(mesh, self.operators, self.operators)
+        if self.activity_dir is not None:
+            record_activity(mesh, size, self.activity_dir)
         self._record_connectivity(reader)
-        written = reader.times(region) if region is not None else reader.times()
-        full: dict[tuple[str, str], NDArray[np.float64]] = {}
-        for time in sorted({k.time for k in keys}):
-            at = _state_at(reader, written, self._times[time])
-            arrays = (
-                reader.state(at, self.names, region, skip_missing=True)
-                if region is not None
-                else reader.state(at, self.names, skip_missing=True)
-            )
-            for name in {k.datatype for k in keys if k.time == time}:
-                if name not in arrays:
-                    raise ConfigError(
-                        f"state fields: the state at {time} has no {name}: the simulator must "
-                        "write it (for a deck, its RPTRST: e.g. RPTRST BASIC=2 with the "
-                        "field's mnemonic)"
-                    )
-                found = np.asarray(arrays[name], dtype=np.float64).reshape(-1)
-                if found.size != n_cells:
-                    raise ConfigError(
-                        f"state fields: {name} at {time} has {found.size} values, the mesh "
-                        f"{n_cells} active cells (dual porosity, local grids or another "
-                        "grid's states are not read)"
-                    )
-                if active is None:
-                    values = found
-                else:
-                    values = np.zeros(self.cells)
-                    values[active] = found
-                full[(time, name)] = values
-        return np.array([full[(k.time, k.datatype)][int(k.index or 0)] for k in keys])
+        times = sorted({k.time for k in keys})
+        fields = read_states(reader, mesh, self.names, {t: self._times[t] for t in times}, region,
+                             wanted={(k.time, k.datatype) for k in keys})  # fmt: skip
+        return np.array([fields[k.time, k.datatype][int(k.index or 0)] for k in keys])
 
     def _record_connectivity(self, reader: CaseStateReader) -> None:
         """Write the run's mesh and cell graph to ``connectivity_file`` once (module docstring)."""
         if self.connectivity_file is not None:
             record_cell_graph(reader, self.connectivity_file, self.region)
+
+
+#: Marks a record of active cells that was kept from the first run on (:func:`begin_activity`).
+ACTIVITY_COMPLETE = "from_the_first_run"
+
+
+def record_activity(mesh: CaseMesh, size: int, folder: Path) -> None:
+    """Record a run's active cells in ``folder``: one file per distinct set of them.
+
+    Named by its content, so members that share one, read in parallel, write one file.
+    """
+    active = (
+        np.ones(size, dtype=bool)
+        if mesh.dims is None or mesh.active is None
+        else np.asarray(mesh.active, dtype=bool).reshape(-1)
+    )
+    packed = np.packbits(active)
+    target = folder / f"{size}_{hashlib.sha256(packed.tobytes()).hexdigest()[:24]}.npy"
+    if target.exists():
+        return
+    folder.mkdir(parents=True, exist_ok=True)
+    handle, name = tempfile.mkstemp(prefix=".active-", suffix=".npy", dir=folder)
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            np.save(stream, packed, allow_pickle=False)
+        os.replace(name, target)
+    except BaseException:
+        Path(name).unlink(missing_ok=True)
+        raise
+
+
+def begin_activity(folder: Path) -> None:
+    """State that ``folder`` records every run to come: call it before the first one.
+
+    A build that an earlier version began has runs it did not record, and their inactive
+    cells would go unnoticed: without this mark :func:`read_activity` gives nothing.
+    """
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / ACTIVITY_COMPLETE).touch()
+
+
+def read_activity(folder: Path) -> NDArray[np.bool_] | None:
+    """Return the cells active in every run; ``None``: not recorded, or not for every run.
+
+    Raises
+    ------
+    ConfigError
+        If a record cannot be read, or two are of other grids.
+    """
+    if not (folder / ACTIVITY_COMPLETE).is_file():
+        return None
+    common: NDArray[np.bool_] | None = None
+    for path in sorted(folder.glob("[0-9]*_*.npy")):
+        try:
+            size = int(path.name.split("_", 1)[0])
+            packed = np.load(path, allow_pickle=False)
+            active = np.unpackbits(packed, count=size).astype(bool)
+        except (OSError, ValueError, TypeError) as error:
+            raise ConfigError(f"cannot read the runs' active cells {path}: {error}") from error
+        if common is not None and common.size != active.size:
+            raise ConfigError(f"{folder} holds the active cells of runs on two grids")
+        common = active if common is None else common & active
+    return common
 
 
 def record_cell_graph(reader: CaseStateReader, target: Path, region: str | None = None) -> None:
@@ -305,21 +580,20 @@ class CellGraphRecorder(GeophysicsSimulator):
     def read(self, case: Path, keys: Sequence[DataKey]) -> NDArray[np.float64]:
         """Return the wrapped simulator's values, recording the cell graph the first time.
 
-        The member never fails for the graph: a case the reader cannot open is logged and
-        records none (the next member's may).
+        The member never fails for the graph: a case the reader cannot open, or whatever goes
+        wrong in reading or writing it, is logged and records none (the next member's may).
         """
         values = super().read(case, keys)
-        if not self.target.exists():
-            try:
-                reader = self.reader(case)
-            except (ConfigError, SimulationError, ValueError, OSError) as error:
-                logger.warning(
-                    "state fields: %s cannot be read for its cell graph (%s); none is recorded",
-                    case.name,
-                    error,
-                )
-                return values
-            record_cell_graph(reader, self.target)
+        try:
+            if not self.target.exists():
+                record_cell_graph(self.reader(case), self.target)
+        except Exception as error:  # noqa: BLE001 (a finished simulation is never lost for it)
+            logger.warning(
+                "state fields: %s cannot be read for its cell graph (%s: %s); none is recorded",
+                case.name,
+                type(error).__name__,
+                error,
+            )
         return values
 
 

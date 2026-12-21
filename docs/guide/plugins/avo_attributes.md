@@ -94,7 +94,13 @@ There is nothing to tune: you choose the behaviour by choosing the plugin. Six o
    uv run apex plugins --json
    ```
 
-4. Prepare the configuration. Save a copy of a run configuration that already works under its own name, such as `config_max.toml`. In the copy, find the line where the configuration names its AVO attribute: it holds one of the seven plugin names. Replace only that name with the plugin you picked and keep everything else exactly as it is. Add no options, because these plugins have none. Write the name exactly as it appears in the table above. If you cannot find such a line in your configuration, do not invent one: ask whoever prepared the configuration which line selects the attribute. Before comparing two runs, check that the attribute is the only difference between the two files.
+4. Prepare the configuration. Save a copy of a run configuration that already works under its own name, such as `config_max.toml`. Then change only the AVO attribute.
+
+   **How to recognise the attribute line.** Open the copy and look for a line whose value is exactly one of the seven plugin names (`max`, `mean`, `min`, `rms`, `sum_negative`, `time_shift` or `trace`), for example the value `"rms"` in quotes. The key on the left of that line is whatever your configuration uses. Leave the key and the section it sits in untouched, and replace only the value with the plugin you picked, written exactly as in the table above. Add no options, because these plugins have none.
+
+   **If the configuration has no such line.** The attribute is then not chosen explicitly, and the run uses the default, `rms`. This is not an error. To get another plugin you must add an attribute line, written in the same form as the attribute line of any configuration that names one. Copy the key, its section and the quoting from that configuration, and put your plugin name as the value. Do not guess a key name.
+
+   Before comparing two runs, check that the attribute is the only difference between the two files.
 
 5. Start the run:
 
@@ -271,11 +277,11 @@ Choose it when your question is about *when* the reservoir's base appears, rathe
 - **Trying to set the window on the plugin.** The window comes from your run's configuration, not from the plugin.
 - **Taking the hand-example windows as real.** They are only illustrations.
 - **Expecting `max` or `min` to tell you where a peak is.** They return the amplitude only, not the position of the peak or trough in the window.
-- **Guessing how the attribute is written.** Start from a working configuration and replace only the plugin name on the line that selects the attribute. Do not invent a new line or option.
+- **Guessing how the attribute is written.** Start from a working configuration and replace only the plugin name in the value of the attribute line. If the configuration has none, it runs with `rms`; to choose another plugin, copy the form of an attribute line from a configuration that has one rather than inventing a key.
 - **Changing more than the attribute when comparing.** Compare the two files to confirm nothing else differs.
 - **Using `mean` to judge strength.** Positive and negative samples cancel in the mean. Use `rms` for overall energy.
 - **Confusing `min` with `sum_negative`.** `min` is one value, the deepest trough. `sum_negative` adds up every negative sample.
-- **Forgetting that `rms` is the default.** If you want a peak or trough, choose `max` or `min` explicitly.
+- **Forgetting that `rms` is the default.** A configuration that names no attribute runs with `rms`. If you want a peak or trough, choose `max` or `min` explicitly.
 - **Reading `trace` as a single number.** It returns samples: unchanged inside the window, zero outside it.
 - **Mixing up `time_shift` with an amplitude attribute.** It returns a two-way time, so do not average it with, or plot it on the same scale as, amplitudes.
 - **Comparing mismatch values across attributes.** Compare the shape of the histories, and never compare `trace` or `time_shift` runs with amplitude runs.

@@ -33,7 +33,7 @@ imported only when a step runs.
 
 import logging
 import warnings
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, ClassVar
@@ -42,6 +42,12 @@ import numpy as np
 from numpy.typing import NDArray
 
 from apex.algorithms.data_assimilation.data_error import DataErrorCovariance
+from apex.algorithms.data_assimilation.localization import (
+    block_of_rows,
+    too_few,
+    universal_levels,
+    warn_few_members,
+)
 from apex.core.errors import ConfigError
 from apex.core.options import InputFile
 
@@ -132,6 +138,7 @@ class _ErtSmoother:
             truncation=self.truncation,
             observation_perturbations=np.array(perturbed_observations, dtype=np.float64),
         )
+        self._prepare(state, predicted, rng)
         increment = np.zeros_like(state, dtype=np.float64)
         # Rows with no spread have no correlation and no update (and would only give NaN
         # warnings in the adaptive correlations).
@@ -146,6 +153,14 @@ class _ErtSmoother:
 
     def _check(self, state: NDArray[np.float64], predicted: NDArray[np.float64]) -> None:
         """Check what the strategy needs of the shapes (nothing by default)."""
+
+    def _prepare(
+        self,
+        state: NDArray[np.float64],
+        predicted: NDArray[np.float64],
+        rng: np.random.Generator | None,
+    ) -> None:
+        """Set up what the update's batches share (nothing by default)."""
 
     def _assimilate(
         self,
@@ -186,17 +201,24 @@ class ErtAdaptive(_ErtSmoother):
     truncation
         Fraction of the singular values kept in the inversion, in ``(0, 1]``.
     threshold
-        Correlation threshold; default ERT's ``3 / sqrt(N)``, which keeps nothing below ten
-        members (refused there).
+        Correlation threshold; default ERT's ``3 / sqrt(N)``, which keeps nothing below 10
+        members: a run needs as many to start, and if failed members leave fewer, APEX's
+        universal threshold is used instead (ERT would not update then).
     n_jobs
         Worker processes of the library's per-row-pattern inversions (default 1: the
         analysis stays within the run's own core).
     max_batch_mb
         Memory budget of one batch of state rows.
+    block_sizes
+        Sizes of the state variables (set from the state layout), for the universal
+        threshold; one block without them.
     """
 
     #: The family page that teaches choosing a strategy (``plugin_doc_page``).
     doc_page: ClassVar[str] = "update_strategies.md"
+
+    #: ``block_sizes`` are the state variables' only: a configuration may not give them.
+    sizes_from_layout: ClassVar[bool] = True
 
     #: Localized by the strategy itself (see ``LocalAnalysisUpdate.localizes``; #261).
     localizes: ClassVar[bool] = True
@@ -209,6 +231,7 @@ class ErtAdaptive(_ErtSmoother):
         threshold: float | None = None,
         n_jobs: int = 1,
         max_batch_mb: float = DEFAULT_BATCH_MB,
+        block_sizes: Sequence[int] | None = None,
     ) -> None:
         super().__init__(truncation, max_batch_mb)
         if threshold is not None and not 0 <= threshold < 1:
@@ -217,6 +240,28 @@ class ErtAdaptive(_ErtSmoother):
             raise ValueError("n_jobs must be positive, or negative for all cores less some")
         self.threshold = threshold
         self.n_jobs = n_jobs
+        self.block_sizes = None if block_sizes is None else tuple(int(b) for b in block_sizes)
+        self._levels: NDArray[np.float64] | None = None
+        self._warned: int | None = None
+
+    def _prepare(
+        self,
+        state: NDArray[np.float64],
+        predicted: NDArray[np.float64],
+        rng: np.random.Generator | None,
+    ) -> None:
+        """Estimate the universal threshold when failed members leave fewer than 10."""
+        self._levels = None
+        n = state.shape[-1]
+        if self.threshold is not None or not too_few(n):
+            return
+        if rng is None:
+            raise ValueError("the universal threshold needs a random generator for its shuffle")
+        if self._warned != n:
+            self._warned = n
+            warn_few_members("ert_adaptive", n)
+        sizes = self.block_sizes or (state.shape[0],)
+        self._levels = universal_levels(state, predicted, sizes, rng)
 
     def check_members(self, n: int) -> None:
         """Refuse an ensemble of ``n`` members ERT's default threshold keeps no data with.
@@ -246,7 +291,11 @@ class ErtAdaptive(_ErtSmoother):
         rows: NDArray[np.int64],
         n_members: int,
     ) -> NDArray[np.float64]:
-        threshold = self._threshold(n_members)
+        threshold: float | NDArray[np.float64]
+        if self._levels is None:
+            threshold = self._threshold(n_members)
+        else:
+            threshold = self._levels[block_of_rows(self.block_sizes, rows)]
         kept = [0]
 
         def keep(correlation: NDArray[np.float64], members: Any) -> NDArray[np.bool_]:  # noqa: ANN401
@@ -265,7 +314,7 @@ class ErtAdaptive(_ErtSmoother):
             logger.warning(
                 "ert_adaptive kept no state-datum pairs: these rows are not updated",
                 extra={"event": "adaptive_kept_nothing", "rows": int(rows.size),
-                       "threshold": float(threshold)},
+                       "threshold": float(np.min(threshold))},
             )  # fmt: skip
         return np.asarray(posterior, dtype=np.float64)
 

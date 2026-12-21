@@ -364,6 +364,37 @@ def test_a_model_naming_a_retired_option_refits(
     assert "old_setting" not in stored.manifest.options
 
 
+def test_a_refit_records_the_commit_of_the_code_that_fitted_it(
+    tmp_path: Path, built: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A refit's manifest names the commit of the code running the run, not the original's."""
+    biased = _biased(built)
+    stored = read_surrogate(biased)
+    manifest = stored.manifest
+    write_surrogate(
+        biased, plugin=manifest.plugin,
+        model=cases.Affine.from_arrays(manifest.model, stored.arrays),
+        domain=manifest.training_domain(), provenance=manifest.provenance,
+        options=manifest.options, gate=manifest.gate, snapshots=manifest.snapshots,
+        fit=manifest.fit, apex_commit="the original's commit",
+    )  # fmt: skip
+    surrogates.fitted_model.cache_clear()
+    monkeypatch.setattr(
+        surrogates, "code_version",
+        lambda: {"apex": "0", "commit": "the refit's commit", "uncommitted": None},
+    )  # fmt: skip
+    config = cases.write_case(
+        tmp_path,
+        name="hm",
+        surrogate=_section(biased, check_every=1, check_members=6, on_check_failure="refit"),
+    )
+    composition.start(config)
+    folder = _run(tmp_path, "hm") / "surrogates" / "refit_1"
+    refit = read_surrogate(folder / "model" / "surrogate.json")
+    assert refit.manifest.apex_commit == "the refit's commit"
+    assert read_surrogate(biased).manifest.apex_commit == "the original's commit"
+
+
 def test_refits_are_bounded(tmp_path: Path, built: Path) -> None:
     """After ``max_refits`` a failing check stops the run (§5)."""
     biased = _biased(built)
@@ -405,6 +436,37 @@ def test_resume_is_bit_identical_across_checks_and_a_refit(tmp_path: Path, built
     state_a, state_b = RunDirectory(a).read_state(), RunDirectory(b).read_state()
     assert state_a["random_streams"] == state_b["random_streams"]
     assert state_a["surrogate"] == state_b["surrogate"]
+
+
+def test_a_refit_written_by_older_code_is_loaded_on_resume_by_newer_code(
+    tmp_path: Path, built: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A resume loads the refits the run wrote, by their recorded identity, whatever its commit."""
+
+    def commit(name: str) -> None:
+        monkeypatch.setattr(
+            surrogates, "code_version",
+            lambda: {"apex": "0", "commit": name, "uncommitted": None},
+        )  # fmt: skip
+
+    biased = _biased(built)
+    section = _section(biased, check_every=1, check_members=6, on_check_failure="refit")
+    config = cases.write_case(tmp_path, name="hm", method=cases.GIES, surrogate=section)
+    commit("the older commit")
+    composition.start(config, max_steps=2)
+    run = _run(tmp_path, "hm")
+    manifest = run / "surrogates" / "refit_1" / "model" / "surrogate.json"
+    written = manifest.read_bytes()
+    assert read_surrogate(manifest).manifest.apex_commit == "the older commit"
+    active = RunDirectory(run).read_state()["surrogate"]["active"]
+    commit("the newer commit")
+    composition.resume(run)
+    assert json.loads((run / "summary.json").read_text())["complete"]
+    assert manifest.read_bytes() == written  # loaded as written, never fitted again
+    assert len(_named(run, "surrogate_refit")) == 1
+    after = RunDirectory(run).read_state()["surrogate"]
+    assert after["refits"][0]["identity"] == active
+    assert after["active"] == active  # the resumed steps forecast with refit_1
 
 
 def test_resume_refuses_a_changed_model(tmp_path: Path, built: Path) -> None:

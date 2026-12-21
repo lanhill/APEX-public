@@ -27,6 +27,7 @@ tolerances and what a refit needs. Workers load the model by reference
 
 import dataclasses
 import datetime as dt
+import filecmp
 import functools
 import hashlib
 import inspect
@@ -35,8 +36,9 @@ import logging
 import math
 import os
 import re
+import shutil
 import tomllib
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, TypedDict
@@ -84,6 +86,7 @@ from apex.core.progress import ProgressReporter
 from apex.core.simulation import (
     CaseFileSimulator,
     Executor,
+    FieldOperator,
     ModelErrorModel,
     SeriesRequest,
     Simulator,
@@ -101,6 +104,7 @@ from apex.core.surrogates import (
     capabilities_of,
     refusal,
 )
+from apex.core.warn_once import once_per_operation
 from apex.domain.case_state import (
     DEFAULT_BYTES_PER_VALUE,
     parse_state_times,
@@ -113,6 +117,7 @@ from apex.domain.prediction import PredictionSurrogateSection
 from apex.domain.state import StateLayout, StateVariable
 from apex.domain.surrogate import (
     FOLDS_NOTE,
+    STORED_PLANS,
     BuildCost,
     CoarseSection,
     DesignSection,
@@ -130,11 +135,19 @@ from apex.domain.surrogate import (
     SurrogateManifest,
     SurrogateSeries,
     TrainingDomain,
+    field_time_position,
     key_document,
     time_position,
 )
 from apex.services import composition
 from apex.services import optimization as optimization_services
+from apex.services.chosen_runs import (
+    SNAPSHOTS_PLAN,
+    ChosenSnapshots,
+    check_chosen,
+    choose,
+    read_chosen,
+)
 from apex.services.identity import code_version, tree_hash
 from apex.services.plugins import check_options, option_roles
 from apex.simulation.deck import deck_layout, restart_schedule
@@ -142,9 +155,12 @@ from apex.simulation.geophysics import GeophysicsSimulator
 from apex.simulation.model_error import ModelErrorSimulator
 from apex.simulation.sensitivity import SensitivityRun
 from apex.simulation.state_fields import (
+    ACTIVITY_COMPLETE,
     CellGraphRecorder,
     StateFieldModel,
+    begin_activity,
     field_keys,
+    read_activity,
     split_fields,
 )
 from apex.simulation.surrogate import SurrogateSimulator
@@ -155,6 +171,7 @@ from apex.storage.run_directory import SURROGATE, RunDirectory
 from apex.storage.run_results import RunResults
 from apex.storage.run_store import RunStore, StoredRun
 from apex.storage.surrogate_directory import (
+    ACTIVE_CELLS,
     BUILD_FINGERPRINT,
     CHECK,
     CHECK_FINGERPRINT,
@@ -167,6 +184,7 @@ from apex.storage.surrogate_directory import (
     StoredDesign,
     SurrogateDirectory,
     load_snapshots,
+    snapshots_digest,
 )
 from apex.storage.surrogate_files import (
     cost_path,
@@ -179,6 +197,7 @@ from apex.workflows.parameterization import PropertyMap, parameterized
 from apex.workflows.prediction import PredictionSurrogate
 from apex.workflows.simulated_objective import SimulatedObjective
 from apex.workflows.surrogate import (
+    DerivedData,
     FitOutcome,
     FoldPrediction,
     MembersOutcome,
@@ -189,7 +208,9 @@ from apex.workflows.surrogate import (
     fit_folds_and_gate,
     fold_split,
     gated_rows,
+    relative_datatypes,
     run_members,
+    with_derived,
 )
 from apex.workflows.surrogate_forecasts import ActiveModel, SurrogateForecasting
 from apex.workflows.surrogate_optimization import (
@@ -383,6 +404,8 @@ def resolve_surrogate_config(
             "ensemble_file": design.ensemble_file and resolve(design.ensemble_file),
             "run_dir": None if design.run_dir is None else resolve(design.run_dir),
             "store_dir": None if design.store_dir is None else resolve(design.store_dir),
+            "snapshots_file": design.snapshots_file and resolve(design.snapshots_file),
+            "runs_file": design.runs_file and resolve(design.runs_file),
             # A plan's options naming files are resolved as every plugin's.
             "options": {
                 key: os.path.abspath(base / str(value)) if _is_path_option(key, value) else value
@@ -583,6 +606,8 @@ class SurrogateCase:
     #: Responses every run also returns for the plugin's fit only (``[case] fit_only``; ADR
     #: 0073 revision 8): after the keys and the fields in ``run_keys``, never gated.
     fit_only_keys: tuple[DataKey, ...] = ()
+    #: The case's ``[[field_responses]]`` data, gated from the fields.
+    derived: DerivedData | None = None
 
     @property
     def optimization(self) -> bool:
@@ -789,6 +814,7 @@ def surrogate_case(
     field_region: str | None = None,
     connectivity_file: Path | None = None,
     record: Callable[[Simulator, Executor], Simulator] | None = None,
+    derived: DerivedData | None = None,
 ) -> SurrogateCase:
     """Compose the stack a build (or a check) runs, from the case's configuration.
 
@@ -805,7 +831,8 @@ def surrogate_case(
     structured grid (:func:`field_reader`); ``field_region`` the region of a multi-region
     case they are read from; ``connectivity_file`` where the first run writes its mesh and
     cell graph for a plugin with ``uses_connectivity``, with or
-    without fields (:func:`_cell_graph_stack`), ``None``: not written.
+    without fields (:func:`_cell_graph_stack`), ``None``: not written. ``derived`` is the
+    field-response data computed from ``fields`` (:func:`derived_data`), not among ``keys``.
 
     Raises
     ------
@@ -827,7 +854,7 @@ def surrogate_case(
     # a case's model error is left out of a build, which simulates the
     # deck alone (g); a run may add the model error back on the surrogate.
     left_out = case.model_error is not None
-    case = _deck_alone(case)
+    case = _without_field_responses(_deck_alone(case), keys)
     _refuse(case)
     if execution is not None:
         case = case.model_copy(update={"execution": execution})
@@ -848,14 +875,23 @@ def surrogate_case(
                     'mode = "files"'
                 )
             inner = record(inner, executor)
+        if fields and getattr(executor, "remote", False):
+            raise ConfigError(
+                "[case] fields with an executor that runs members whole on other hosts: the "
+                "hosts' stack does not read the state fields; use the executor's other mode "
+                '(mode = "files")'
+            )
         if fields:
-            # The region and the connectivity file only when named: a build without them
-            # calls as before.
+            # The region, the connectivity file and the operators only when there are any. The
+            # active cells always: a later map may need them.
             named = _FieldStackOptions()
             if field_region is not None:
                 named["region"] = field_region
             if connectivity_file is not None:
                 named["connectivity_file"] = connectivity_file
+            if derived is not None:
+                named["operators"] = derived.operators
+            named["activity_dir"] = Path(output_dir) / ACTIVE_CELLS
             inner, cells, per_value = _field_stack(
                 case, inner, fields, field_times, field_cells, field_plugin, **named,
             )  # fmt: skip
@@ -892,6 +928,7 @@ def surrogate_case(
         field_cells=cells,
         field_bytes_per_value=per_value,
         run_sections=_RUN_SECTIONS,
+        derived=derived,
     )
 
 
@@ -976,6 +1013,195 @@ class _FieldStackOptions(TypedDict, total=False):
 
     region: str
     connectivity_file: Path
+    operators: Mapping[str, FieldOperator]
+    activity_dir: Path
+
+
+@dataclass(frozen=True)
+class ObservedOutputs:
+    """A build's outputs with ``[[field_responses]]`` taken apart (:func:`derived_data`).
+
+    Attributes
+    ----------
+    keys, variances
+        The outputs the surrogate answers itself.
+    fields, field_times
+        The state fields every run saves: the configuration's and those the responses read.
+    derived
+        The responses' data, or ``None``.
+    """
+
+    keys: tuple[DataKey, ...]
+    variances: NDArray[np.float64] | None
+    fields: tuple[str, ...]
+    field_times: tuple[str, ...]
+    derived: DerivedData | None
+
+
+def derived_data(
+    case: HistoryMatchConfig | OptimizationConfig,
+    keys: Sequence[DataKey],
+    variances: NDArray[np.float64] | None,
+    fields: Sequence[str] = (),
+    field_times: Sequence[str] = (),
+) -> ObservedOutputs:
+    """Take a case's ``[[field_responses]]`` data out of its outputs.
+
+    The surrogate learns the state fields they are computed from, so one model serves other
+    maps of the same fields and times. ``fields`` and ``field_times`` are the configuration's;
+    those the responses need are added.
+
+    Raises
+    ------
+    ConfigError
+        If an operator is refused, the data are to be gated without observation errors, or
+        a map has the name of single values.
+    """
+    listed = tuple(str(f).upper() for f in fields)
+    plain = ObservedOutputs(tuple(keys), variances, listed, tuple(field_times), None)
+    if not isinstance(case, HistoryMatchConfig):
+        return plain
+    answered = {section.datatype for section in case.field_responses}
+    mine = [i for i, k in enumerate(keys) if k.index is not None and k.datatype in answered]
+    if not mine:
+        return plain
+    if variances is None:
+        raise ConfigError("[[field_responses]] data are gated by their observation errors")
+    if shared := sorted(answered & {k.datatype for k in keys if k.index is None}):
+        # The gate judges by datatype: one entry for both, where each could fail the other.
+        raise ConfigError(
+            f"[[field_responses]] answer {', '.join(shared)}, which the observations' file holds "
+            "single values of too: a surrogate's gate cannot tell them apart, so rename one"
+        )
+    model = composition.build_field_responses(case)
+    if model is None:
+        raise ConfigError("[[field_responses]] have no operator to compute them")
+    operators = model.operators
+    composition.check_field_responses(
+        keys, {name: o.size for name, o in operators.items()}, "[[field_responses]]"
+    )
+    needed = sorted({f for o in operators.values() for f in o.fields})
+    times = {field_time_position(t): t for t in field_times}
+    for i in mine:
+        times.setdefault(field_time_position(keys[i].time), keys[i].time)
+    if len({axis for axis, _ in times}) > 1:
+        raise ConfigError(
+            "[case] field_times and the [[field_responses]] times must all be dates or all seconds"
+        )
+    rest = [i for i in range(len(keys)) if i not in set(mine)]
+    return ObservedOutputs(
+        keys=tuple(keys[i] for i in rest),
+        variances=np.ascontiguousarray(variances[rest]),
+        fields=(*listed, *(f for f in needed if f not in listed)),
+        field_times=tuple(times[p] for p in sorted(times)),
+        derived=DerivedData(
+            operators=operators,
+            keys=tuple(keys[i] for i in mine),
+            variances=np.ascontiguousarray(variances[mine]),
+            reported=frozenset(needed) - frozenset(listed),
+            signatures=_signatures(case, [keys[i] for i in mine]),
+        ),
+    )
+
+
+def _signatures(case: HistoryMatchConfig, keys: Sequence[DataKey]) -> dict[str, str]:
+    """Return what ``GateResult.responses`` records: each map and its operator, by content.
+
+    Not the observation errors, which ``ResponseGate`` records beside it. What is hashed is
+    named here, so that a setting added to the section later leaves the stored gates valid.
+    """
+    by_datatype = {
+        section.datatype: _digest(_with_contents({
+            "operator": section.operator,
+            "field": section.field.upper(),
+            "options": json.loads(section.model_dump_json())["options"],
+        }))
+        for section in case.field_responses
+    }  # fmt: skip
+    return {f"{k.datatype}@{k.time}": by_datatype[k.datatype] for k in keys}
+
+
+def _response_document(case: object, outputs: object) -> object:
+    """Return what a gate of a case's ``[[field_responses]]`` depends on (``None``: none).
+
+    The operators with their files by content, the observed keys and their variances.
+    """
+    if not isinstance(case, HistoryMatchConfig) or not case.field_responses:
+        return None
+    keys, variances = case_keys(case, outputs)
+    derived = derived_data(case, keys, variances).derived
+    return (
+        None
+        if derived is None
+        else {
+            "signatures": derived.signatures,
+            "keys": [[k.time, k.datatype, k.index] for k in derived.keys],
+            "variances": derived.variances.tolist(),
+        }
+    )
+
+
+def _refuse_inactive(folder: Path, derived: DerivedData | None, *, quiet: bool = False) -> None:
+    """Refuse groups with a cell that one of the stored runs has inactive.
+
+    Runs made now fail by themselves; runs made before, or by another build, were not
+    asked for these groups. ``folder`` holds the runs' record (:func:`read_activity`);
+    ``quiet``: say nothing when there is none.
+
+    Raises
+    ------
+    ConfigError
+        If a group reads such a cell: its 0 would pass for a value, on both sides.
+    """
+    if derived is None:
+        return
+    active = read_activity(folder / ACTIVE_CELLS)
+    if active is None:
+        if quiet:
+            return
+        why = (
+            "no run recorded them: all failed, or the simulator returns its fields itself"
+            if (folder / ACTIVE_CELLS / ACTIVITY_COMPLETE).is_file()
+            else "some runs were made by an earlier version"
+        )
+        logger.warning(
+            f"field responses: the runs' active cells are not known ({why}): a group that reads "
+            "an inactive cell is not noticed; leave inactive cells out of the groups",
+            extra={"event": "surrogate_activity_unknown", "datatypes": sorted(derived.operators)},
+        )
+        return
+    for datatype, operator in derived.operators.items():
+        if operator.cells.max() >= active.size:
+            continue  # refused where the data are computed, with the sizes
+        if off := int((~active[operator.cells]).sum()):
+            raise ConfigError(
+                f"field responses: {datatype} reads {off} cell(s) that are inactive in at least "
+                f"one of the runs recorded in {folder / ACTIVE_CELLS} (a bank's include those "
+                "not chosen), where they hold no value: leave them out of its groups. Where only "
+                "some runs have them inactive, a build that makes its own runs (another "
+                "output_dir) loses those runs only"
+            )
+
+
+def _without_field_responses(
+    case: HistoryMatchConfig, keys: Sequence[DataKey]
+) -> HistoryMatchConfig:
+    """Return ``case`` without ``[[field_responses]]``, which no key of the runs is.
+
+    Raises
+    ------
+    ConfigError
+        If one is: the snapshots would hold the operator's values, and nothing in their
+        identity the groups they were computed with (:func:`derived_data` takes them out).
+    """
+    answered = {section.datatype for section in case.field_responses}
+    if asked := sorted({k.datatype for k in keys if k.index is not None} & answered):
+        raise ConfigError(
+            f"a surrogate learns the state fields, not the [[field_responses]] data "
+            f"({', '.join(asked)}) computed from them; use 'apex surrogate build' with "
+            "[case] outputs = 'observations', or list the scalar outputs"
+        )
+    return case.model_copy(update={"field_responses": []}) if answered else case
 
 
 def _field_stack(
@@ -988,6 +1214,8 @@ def _field_stack(
     *,
     region: str | None = None,
     connectivity_file: Path | None = None,
+    operators: Mapping[str, FieldOperator] | None = None,
+    activity_dir: Path | None = None,
 ) -> tuple[Simulator, int, float | None]:
     """Return the stack that also answers the state fields' keys, and the fields' size.
 
@@ -1047,6 +1275,7 @@ def _field_stack(
         model = StateFieldModel(
             fields, times, output.cells, reader, structured=structured, region=region,
             connectivity_file=_connectivity_target(reader, connectivity_file),
+            operators=operators, activity_dir=activity_dir,
         )  # fmt: skip
         per_value = output.bytes_per_value or DEFAULT_BYTES_PER_VALUE
         return GeophysicsSimulator(simulator, model), output.cells, per_value
@@ -1096,6 +1325,7 @@ def _field_stack(
         model = StateFieldModel(
             fields, times, total, reader, structured=structured,
             connectivity_file=_connectivity_target(reader, connectivity_file),
+            operators=operators, activity_dir=activity_dir,
         )  # fmt: skip
         # A restart holds the active cells only; ACTNUM, where the template states it plainly.
         # At least one cell: the estimate's bytes per value must stay positive.
@@ -1266,6 +1496,51 @@ def _hand_connectivity(model: object, directory: SurrogateDirectory) -> None:
     use(*found)
 
 
+def _copy_activity(config: SurrogateConfig, directory: SurrogateDirectory) -> None:
+    """Copy the runs' active cells from beside the snapshot file (:func:`_refuse_inactive`)."""
+    assert config.design.snapshots_file is not None
+    made = config.design.snapshots_file.parent / ACTIVE_CELLS
+    target = directory.path / ACTIVE_CELLS
+    if made.is_dir() and made.resolve() != target.resolve():
+        if (made / ACTIVITY_COMPLETE).is_file():
+            begin_activity(target)
+        else:
+            (target / ACTIVITY_COMPLETE).unlink(missing_ok=True)
+        for path in made.glob("[0-9]*_*.npy"):  # named by their content
+            if not (target / path.name).is_file():
+                target.mkdir(exist_ok=True)
+                temporary = target / f".{path.name}.tmp"
+                shutil.copyfile(path, temporary)
+                temporary.replace(target / path.name)
+
+
+def _copy_connectivity(config: SurrogateConfig, directory: SurrogateDirectory) -> None:
+    """Copy the runs' mesh and cell graph from beside the snapshot file, for a plugin of it."""
+    assert config.design.snapshots_file is not None
+    if not _wants_connectivity(config.surrogate.model, config.surrogate.options):
+        return
+    made = config.design.snapshots_file.parent / FIELDS_CONNECTIVITY
+    target = directory.path / FIELDS_CONNECTIVITY
+    # A path there that is not a file is refused, never taken as gone (the fingerprint's
+    # _cell_graph_part refuses it too, but this must not depend on running after it).
+    if made.exists() and not made.is_file():
+        raise ConfigError(f"cannot read the cell graph {made}: it is not a file")
+    if not made.exists() and target.is_file():
+        logger.info("no cell graph beside %s any more: the build's own copy is used",
+                    config.design.snapshots_file)  # fmt: skip
+    elif not made.exists():
+        logger.warning(
+            "no cell graph (%s) beside %s: the surrogate keeps to its own geometry. Runs made "
+            "with --runs-only, or by a build of a plugin that takes it, record one when their "
+            "simulator's case-state reader gives it", FIELDS_CONNECTIVITY,
+            config.design.snapshots_file,
+        )  # fmt: skip
+    elif not target.is_file() or not filecmp.cmp(made, target, shallow=False):
+        temporary = target.with_name(f".{target.name}.tmp")
+        shutil.copyfile(made, temporary)
+        temporary.replace(target)
+
+
 def _takes_region(writer: StateWriter) -> bool:
     """Whether a writer's ``state_output`` takes ``region`` (single-region ones may not)."""
     try:
@@ -1340,6 +1615,11 @@ def coarse_stack(
         raise ConfigError(
             "a coarse stack with [geophysics]: its grid and masks are the fine deck's; a "
             "coarse stack forecasts the wells' data only"
+        )
+    if case.field_responses:
+        raise ConfigError(
+            "a coarse stack with [[field_responses]]: their groups name the fine grid's cells; "
+            "a coarse stack forecasts the wells' data only"
         )
     _refuse_coarse_levels({**case.simulator.options, **coarse.options}, case.simulator.options)
     if "case_dir" in case.simulator.options and "case_dir" not in coarse.options:
@@ -1683,27 +1963,28 @@ def _store_runs(
     return usable, deck, stack_id
 
 
-def store_digests(store_dir: Path, case: SurrogateCase) -> list[str]:
-    """Return the input digests of the runs plan ``store`` reads, in their column order."""
-    usable, _, _ = _store_runs(store_dir, case)
-    return [run.meta.input_digest for run, _ in usable]
-
-
-def store_runs_digest(store_dir: Path, case: SurrogateCase) -> str:
+def store_runs_digest(
+    store_dir: Path, case: SurrogateCase, named: Collection[str] | None = None
+) -> str:
     """Return a digest of the runs plan ``store`` reads (the build's fingerprint takes it).
 
-    Only those: runs of other stacks or cases, or stopped early, leave it unchanged.
+    Only those: runs of other stacks or cases, or stopped early, leave it unchanged, and so
+    do runs outside ``named``, the ones the design names by role (``None``: it takes all).
     """
     usable, _, stack_id = _store_runs(store_dir, case)
-    return _digest([stack_id, [run.meta.input_digest for run, _ in usable]])
+    digests = [run.meta.input_digest for run, _ in usable]
+    return _digest([stack_id, [d for d in digests if named is None or d in named]])
 
 
-def _store_columns(
+def store_table(
     store_dir: Path, case: SurrogateCase
-) -> tuple[dict[str, NDArray[np.float64]], NDArray[np.float64], NDArray[np.bool_]]:
-    """Return a run store's runs of the case, as :func:`_run_columns`.
+) -> tuple[
+    list[str], dict[str, NDArray[np.float64]], NDArray[np.float64], NDArray[np.bool_]
+]:  # fmt: skip
+    """Return a run store's runs of the case: their digests, then as :func:`_run_columns`.
 
-    Inputs ``{var: (size, n)}`` (the simulator's inputs, which are the state), outputs
+    The digests are the columns', from one reading: a store may grow between two. Inputs
+    ``{var: (size, n)}`` (the simulator's inputs, which are the state), outputs
     ``(n_keys, n)`` read from the stored files at the keys, and ``(n,)`` which runs gave
     every key finitely (a stored run that cannot be read counts as failed).
 
@@ -1730,6 +2011,7 @@ def _store_columns(
         values.append(read)
     pooled = np.ascontiguousarray(np.stack(values, axis=1))
     return (
+        [run.meta.input_digest for run, _ in usable],
         {k: np.ascontiguousarray(np.stack(v, axis=1)) for k, v in columns.items()},
         pooled,
         np.all(np.isfinite(pooled), axis=0),
@@ -1742,7 +2024,7 @@ def _free_columns(
     """Return the stored forecasts a free plan reuses: a run's (``run``) or a store's."""
     if section.plan == "store":
         assert section.store_dir is not None
-        return _store_columns(section.store_dir, case)
+        return store_table(section.store_dir, case)[1:]
     assert section.run_dir is not None
     return _run_columns(section.run_dir, section.iterations, case)
 
@@ -1793,6 +2075,24 @@ def _prior_draw(
     return draw
 
 
+#: Added to a refusal of fields that the case's field responses ask for.
+_RESPONSES_TOO = " (which the case's [[field_responses]] are computed from)"
+
+
+def _has_responses(config: SurrogateConfig) -> bool:
+    """Whether a build's outputs hold ``[[field_responses]]`` data, which need state fields.
+
+    A case that cannot be read is refused where it is composed.
+    """
+    if config.case.outputs != "observations":
+        return False
+    try:
+        case = _case_config(config.case.config_file)
+    except (ConfigError, PluginError, TypeError, ValueError):
+        return False
+    return isinstance(case, HistoryMatchConfig) and bool(case.field_responses)
+
+
 def design_plan(config: SurrogateConfig) -> BuiltinDesign | AdaptiveDesign:
     """Return ``[design] plan`` from the registry ``surrogate_designs``, with its options.
 
@@ -1830,12 +2130,14 @@ def design_plan(config: SurrogateConfig) -> BuiltinDesign | AdaptiveDesign:
             f"[coarse] doubles the runs, but the surrogate {config.surrogate.model!r} does not "
             "correct a coarse simulation: remove [coarse] or use a coarse-corrected plugin"
         )
-    if config.case.fields:
+    saves_fields = bool(config.case.fields) or _has_responses(config)
+    if saves_fields:
         # The state fields are saved for a field surrogate, and gated.
         if factory is not None and not callable(getattr(factory, "predict_fields", None)):
             raise ConfigError(
-                f"[case] fields: the surrogate {config.surrogate.model!r} predicts no fields "
-                "(predict_fields); use a field surrogate (one with predict_fields) or remove fields"
+                f"[case] fields{_RESPONSES_TOO if _has_responses(config) else ''}: the surrogate "
+                f"{config.surrogate.model!r} predicts no fields (predict_fields); use a field "
+                "surrogate (one with predict_fields) or remove fields"
             )
         if config.coarse is not None:
             raise ConfigError("[case] fields with a [coarse] stack are not supported yet")
@@ -1853,7 +2155,7 @@ def design_plan(config: SurrogateConfig) -> BuiltinDesign | AdaptiveDesign:
         if config.coarse is not None and name in FREE_PLANS:
             raise ConfigError(f"plan {name!r} has no coarse runs: [coarse] needs a drawn design")
         return plan
-    if config.coarse is not None or config.case.fields:
+    if config.coarse is not None or saves_fields:
         raise ConfigError(
             f"the adaptive plan {name!r} with a [coarse] stack or [case] fields is not "
             "supported yet: its fits between batches would need them too"
@@ -1902,7 +2204,10 @@ class CalibrationCount:
         Whether the plugin could be asked (``False``: not installed; a complete build is
         then taken as made).
     free
-        Whether they are taken from stored forecasts (plan ``run``): no simulator runs.
+        Whether they are taken from stored forecasts (plans ``run``, ``store``): no simulator
+        runs.
+    named
+        Whether ``[design]`` names them one by one (an update's).
     """
 
     runs: int
@@ -1911,6 +2216,7 @@ class CalibrationCount:
     wanted: bool
     known: bool = True
     free: bool = False
+    named: bool = False
 
     def notice(self) -> str | None:
         """Return the line the plan and the build's log state (``None`` without the runs)."""
@@ -1920,8 +2226,13 @@ class CalibrationCount:
             return (
                 "no calibration runs: the surrogate's spread is calibrated on its validation "
                 "runs, which also chose its training's stopping (a Laplace spread is then about "
-                f"20 % too narrow on new runs); set [design] calibration = {CALIBRATION_RUNS_SMALL}"
-                f" (small cases) or {CALIBRATION_RUNS_LARGE} (large ones) to add runs for it"
+                "20 % too narrow on new runs); "
+                + (
+                    "name calibration runs to change it"
+                    if self.named
+                    else f"set [design] calibration = {CALIBRATION_RUNS_SMALL} (small cases) or "
+                    f"{CALIBRATION_RUNS_LARGE} (large ones) to add runs for it"
+                )
                 + (f" ({self.rule})" if self.rule else "")
             )
         what = (
@@ -1929,6 +2240,8 @@ class CalibrationCount:
             if self.free
             else f"{self.runs} extra calibration runs"
         )
+        if self.named:
+            return f"{what} for the surrogate's spread ({self.rule})"
         return (
             f"{what} for the surrogate's spread ({self.rule}); set [design] calibration = K to "
             "change, 0 to calibrate on the validation runs instead"
@@ -2066,14 +2379,20 @@ def _with_gradients(config: SurrogateConfig, case: SurrogateCase) -> SurrogateCa
     )
 
 
-def _spare_columns(config: SurrogateConfig, case: SurrogateCase) -> int | None:
+def _spare_columns(
+    config: SurrogateConfig, case: SurrogateCase, columns: int | None = None
+) -> int | None:
     """Return the columns a finite ensemble leaves after the other runs (``None``: drawn).
 
     Plans ``file`` (its ensemble's columns) and ``run`` (its members with finite forecasts),
-    after the held-out, training and coarse-only runs; never below zero.
+    after the held-out, training and coarse-only runs; never below zero. ``columns``: the
+    number of a free plan's members, where the caller has read them (a store is slow to
+    read, and may have grown); other plans do not read it.
     """
     section = config.design
-    if section.plan == "file" and section.ensemble_file is not None:
+    if columns is not None and section.plan in FREE_PLANS:
+        pass
+    elif section.plan == "file" and section.ensemble_file is not None:
         layout = (
             StateLayout([v for v in case.layout.variables if v.name not in case.realizations])
             if case.optimization
@@ -2112,14 +2431,17 @@ def _case_cells(case: SurrogateCase) -> tuple[int, str]:
     return int(largest), "the largest state variable,"
 
 
-def calibration_count(config: SurrogateConfig, case: SurrogateCase) -> CalibrationCount:
+def calibration_count(
+    config: SurrogateConfig, case: SurrogateCase, columns: int | None = None
+) -> CalibrationCount:
     """Return the build's calibration runs: ``[design] calibration``, else automatic.
 
     Automatic (unset) with a plugin that uses them: :data:`CALIBRATION_RUNS_SMALL` for a case
     of up to :data:`SMALL_CASE_CELLS` cells (:func:`_case_cells`), else
     :data:`CALIBRATION_RUNS_LARGE`; none for an adaptive plan (its runs are chosen by the
     surrogate; not supported yet). Without such a plugin, none. Deterministic from the
-    configuration and the case, so a resume draws the same.
+    configuration and the case, so a resume draws the same. ``columns``: as
+    :func:`_spare_columns`.
 
     Raises
     ------
@@ -2130,6 +2452,20 @@ def calibration_count(config: SurrogateConfig, case: SurrogateCase) -> Calibrati
     given = config.design.calibration
     told = _wants_calibration(config)
     wanted = bool(told)
+    if config.design.held_out_digests is not None:
+        named = len(config.design.calibration_digests)
+        return CalibrationCount(named, "those [design] calibration_digests names", False, wanted,
+                                told is not None, True, named=True)  # fmt: skip
+    if config.design.plan == SNAPSHOTS_PLAN:
+        named = len(read_chosen(config.design).calibration)
+        if named and told is False:
+            raise ConfigError(
+                f"[design] runs_file names {named} calibration runs: the surrogate "
+                f"{config.surrogate.model!r} does not calibrate a spread on runs of their own "
+                "with these options (uses_calibration_runs), so they would not be used"
+            )
+        return CalibrationCount(named, "those [design] runs_file names", False, wanted,
+                                told is not None, True, named=True)  # fmt: skip
     adaptive = config.design.plan not in BUILTIN_PLANS
     if given is not None:
         if given > 0 and told is False:
@@ -2144,7 +2480,7 @@ def calibration_count(config: SurrogateConfig, case: SurrogateCase) -> Calibrati
                 f"{config.design.plan!r} is not supported yet: give calibration = 0 (the "
                 "spread is then calibrated on the validation runs) or a core plan"
             )
-        spare = _spare_columns(config, case) if given > 0 else None
+        spare = _spare_columns(config, case, columns) if given > 0 else None
         if spare is not None and given > spare:
             raise ConfigError(
                 f"[design] calibration = {given}: the design's ensemble leaves {spare} "
@@ -2166,13 +2502,45 @@ def calibration_count(config: SurrogateConfig, case: SurrogateCase) -> Calibrati
         f"{source} {cells:,} cells {'<=' if small else '>'} {SMALL_CASE_CELLS:,}: "
         f"{runs} runs ({'small' if small else 'large'} case)"
     )
-    spare = _spare_columns(config, case)
+    spare = _spare_columns(config, case, columns)
     if spare is not None and spare < runs:
         # A finite ensemble (plans file, run): the automatic count takes what it leaves, so
         # a design that fitted before still does.
         rule += f", capped at the {spare} column(s) the design's ensemble leaves"
         runs = spare
     return CalibrationCount(runs, rule, True, True, True, config.design.plan in FREE_PLANS)
+
+
+def _fixed_roles(
+    section: DesignSection, digests: Sequence[str], ranked: Sequence[int]
+) -> list[int]:
+    """Return plan ``store``'s columns in the order held-out, training, calibration.
+
+    Each role's runs are those ``[design]`` names by digest (``apex surrogate update``), the
+    training ones in their ranked order. A run no role names is not used: one another process
+    stored after the roles were set does not disturb the build.
+
+    Raises
+    ------
+    ValueError
+        If a named run is not among the store's usable ones.
+    """
+    assert section.held_out_digests is not None
+    assert section.training_digests is not None
+    column = {digests[j]: j for j in ranked}
+    named = (*section.held_out_digests, *section.training_digests, *section.calibration_digests)
+    missing = [d for d in named if d not in column]
+    if missing:
+        raise ValueError(
+            f"the store has no usable run of {len(missing)} of the {len(named)} digests "
+            f"[design] names, e.g. {missing[0]}"
+        )
+    trained = set(section.training_digests)
+    return [
+        *(column[d] for d in section.held_out_digests),
+        *(j for j in ranked if digests[j] in trained),
+        *(column[d] for d in section.calibration_digests),
+    ]
 
 
 def draw_design(
@@ -2219,22 +2587,27 @@ def draw_design(
             ensemble = _ensemble_file(section.ensemble_file, layout)
             design = ensemble_design("file", ensemble, n_held, rng, n_train, n_only, n_cal)
         else:
-            ensemble, outputs, finite = _free_columns(section, case)
+            digests: list[str] = []
+            if section.plan == "store":
+                assert section.store_dir is not None
+                digests, ensemble, outputs, finite = store_table(section.store_dir, case)
+            else:
+                ensemble, outputs, finite = _free_columns(section, case)
             # The design chooses among the members whose forecasts are finite; ids are the
             # pooled columns, so the others are recorded as failed by theirs.
             usable = np.flatnonzero(finite)
             if section.plan == "store":
                 # By a keyed hash of each run's input digest, not a permutation
-                # of positions: a run keeps its role as the store grows, and new runs join the
-                # held-out ones in proportion.
-                assert section.store_dir is not None
-                digests = store_digests(section.store_dir, case)
+                # of positions, which the order of the store's runs would change. A store that
+                # grew is ranked anew: only named digests (an update's) keep every run's role.
                 ranked = sorted(
                     (int(j) for j in usable),
                     key=lambda j: hashlib.sha256(
                         f"{config.surrogate.seed}:{digests[j]}".encode()
                     ).hexdigest(),
                 )
+                if section.held_out_digests is not None:
+                    ranked = _fixed_roles(section, digests, ranked)
                 if len(ranked) < n_held + n_train + n_cal:
                     raise ValueError(
                         f"the ensemble has {len(ranked)} columns, fewer than the {n_held} "
@@ -2434,7 +2807,17 @@ def fingerprint_parts(
         design.pop("options", None)
     if design.get("store_dir") is not None:
         # A store by the case's runs it holds, not its path: once they grew, another build.
-        design["store_dir"] = store_runs_digest(Path(design["store_dir"]), case)
+        named = (
+            None
+            if design.get("held_out_digests") is None
+            else {*design["held_out_digests"], *design["training_digests"],
+                  *design.get("calibration_digests", ())}
+        )  # fmt: skip
+        design["store_dir"] = store_runs_digest(Path(design["store_dir"]), case, named)
+    if config.design.snapshots_file is not None:
+        # The file by its content and the runs by their ids, never by path.
+        design["snapshots_file"] = snapshots_digest(config.design.snapshots_file)
+        design["runs_file"] = json.loads(read_chosen(config.design).model_dump_json())
     if not legacy:
         if design.get("ensemble_file") is not None:
             design["ensemble_file"] = _file_contents(design["ensemble_file"])
@@ -2551,6 +2934,8 @@ def _open_build(
         fingerprint=fingerprint,
         parts=parts,
     )
+    if case.fields and config.design.plan != SNAPSHOTS_PLAN and not directory.journal():
+        begin_activity(directory.path / ACTIVE_CELLS)  # a bank's record is copied instead
     if resumed:
         stored = json.loads((directory.path / "config.json").read_text())
         design = json.loads(config.design.model_dump_json())
@@ -2583,6 +2968,8 @@ def _grown_training(
         (``prior``, ``lhs``: drawn, not columns; adaptive plans), or with coarse-only runs
         (their runs are on the coarse stack only, and would become training runs).
     """
+    if config.design.plan == SNAPSHOTS_PLAN:
+        return None  # its runs are named, so a longer list is another build
     state = directory.read_state()
     saved_parts = state.get("fingerprint_parts") or {}
     differ = {k for k in set(saved_parts) | set(parts) if saved_parts.get(k) != parts.get(k)}
@@ -2678,7 +3065,49 @@ def _fit_fingerprint(config: SurrogateConfig) -> str:
         document["validation"] = {
             "folds": config.design.n_folds, "fold_seed": _fold_seed(config)
         }  # fmt: skip
+    if _has_responses(config):
+        # The gate's derived data, by the groups' content: other groups are
+        # another gate on the same runs.
+        document["field_responses"] = _response_document(
+            _case_config(config.case.config_file), config.case.outputs
+        )
+    document |= _cell_graph_part(config)
     return _digest(document)
+
+
+def _cell_graph_part(config: SurrogateConfig) -> dict[str, object]:
+    """Return the digest of the cell graph a build of chosen runs fits on, or nothing.
+
+    The graph beside the snapshot file or, once that is gone, the build's own copy: changed,
+    the model and its folds are fitted again. It counts for a plugin that takes it and for a
+    build that holds a copy, so a complete build is found without its plugin. Nothing for the
+    other plans, whose fingerprints keep their bytes.
+
+    Raises
+    ------
+    ConfigError
+        If the graph beside the file is there but cannot be read, even where the build holds a
+        copy: it may be another graph, and the copy would then hide it.
+    """
+    if config.design.snapshots_file is None:
+        return {}
+    beside = config.design.snapshots_file.parent / FIELDS_CONNECTIVITY
+    output = config.surrogate.output_dir
+    own = None if output is None else output / FIELDS_CONNECTIVITY
+    copied = own is not None and own.is_file()
+    if not copied and not _wants_connectivity(config.surrogate.model, config.surrogate.options):
+        return {}
+    for graph in (beside, own):
+        if graph is None:
+            continue
+        try:
+            with graph.open("rb") as stream:
+                return {"cell_graph": hashlib.file_digest(stream, "sha256").hexdigest()}
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            raise ConfigError(f"cannot read the cell graph {graph}: {error}") from error
+    return {}
 
 
 def _fold_seed(config: SurrogateConfig) -> int:
@@ -2688,17 +3117,22 @@ def _fold_seed(config: SurrogateConfig) -> int:
 
 
 def _fold_key(
-    config: SurrogateConfig, snapshots: SnapshotSet, fold: int, runs: Sequence[int]
+    config: SurrogateConfig,
+    snapshots: SnapshotSet,
+    fold: int,
+    runs: Sequence[int],
+    cell_graph: Mapping[str, object],
 ) -> str:
     """Return what a fold's saved predictions were made of, as a digest.
 
-    The plugin and its options (files by content), the snapshots, the fold's runs and its
-    generator's seed: a fold saved under another key is fitted again.
+    The plugin and its options (files by content), the snapshots, the fold's runs, its
+    generator's seed and the cell graph of chosen runs (:func:`_cell_graph_part`): a fold
+    saved under another key is fitted again.
     """
     return _digest({
         "model": config.surrogate.model, "options": _with_contents(config.surrogate.options),
         "snapshots": snapshots.digest(), "fold": fold, "runs": [int(r) for r in runs],
-        "seed": config.surrogate.seed,
+        "seed": config.surrogate.seed, **cell_graph,
     })  # fmt: skip
 
 
@@ -2753,6 +3187,13 @@ def plan_build(config: SurrogateConfig) -> SurrogateBuildPlan:
         # The extra runs' cost (or the calibration without them), stated wherever the plan is
         # read: apex validate, REST, the web UI, the assistant's tools and the planner.
         warnings.append(notice)
+    if case.derived is not None and case.derived.reported:
+        warnings.append(
+            f"the runs save {', '.join(sorted(case.derived.reported))} at "
+            f"{', '.join(case.field_times)} for the [[field_responses]] "
+            f"({', '.join(sorted(case.derived.operators))}), which are gated; the field itself "
+            "is measured, not required to pass (list it in [case] fields to require it)"
+        )
     if config.design.validation == "folds":
         # Stated wherever the plan is read: the verdict will be on the procedure.
         warnings.append(
@@ -2774,17 +3215,18 @@ def plan_build(config: SurrogateConfig) -> SurrogateBuildPlan:
                 f"fewer than the {wanted} the design asks for"
                 + (f" (with {counted.runs} calibration runs)" if counted.runs else "")
             )
+    if config.design.plan == SNAPSHOTS_PLAN:
+        check_chosen(config.design, case)  # every id, key and field the build would refuse
     runs = (
         0
-        if config.design.plan in FREE_PLANS
+        if config.design.plan in STORED_PLANS
         else config.design.training + config.design.held_out + counted.runs
     )
     fine_runs = runs
-    if config.coarse is not None:
+    if config.coarse is not None and config.design.plan not in STORED_PLANS:
         # Every run also on the coarse stack, the calibration runs excepted
         # (their spread is the fine model's), and the members run on it only.
-        runs = 2 * runs - (0 if config.design.plan in FREE_PLANS else counted.runs)
-        runs += config.design.coarse_only
+        runs = 2 * runs - counted.runs + config.design.coarse_only
     # No new fine runs (plan 'run'; refused with fields today): no state files to state.
     per_run = (
         None
@@ -2804,8 +3246,8 @@ def plan_build(config: SurrogateConfig) -> SurrogateBuildPlan:
         coarse_only=config.design.coarse_only,
         calibration=counted.runs,
         calibration_rule=counted.rule,
-        keys=len(case.keys),
-        datatypes=sorted({k.datatype for k in case.keys}),
+        keys=len(_gated_keys(case)),
+        datatypes=sorted({k.datatype for k in _gated_keys(case)}),
         measure="relative" if case.variances is None else "sigma_ratio",
         simulator=case.provenance.simulator,
         executor=case.config.execution.name,
@@ -2820,10 +3262,16 @@ def plan_build(config: SurrogateConfig) -> SurrogateBuildPlan:
 
 
 def build(
-    path: Path, *, progress: ProgressReporter | None = None, max_runs: int | None = None
+    path: Path,
+    *,
+    progress: ProgressReporter | None = None,
+    max_runs: int | None = None,
+    runs_only: bool = False,
 ) -> BuildResult:
     """Start or resume the build ``path`` describes (``apex surrogate build CONFIG``)."""
-    return build_config(load_surrogate_config(path), progress=progress, max_runs=max_runs)
+    return build_config(
+        load_surrogate_config(path), progress=progress, max_runs=max_runs, runs_only=runs_only
+    )
 
 
 def resume_build(
@@ -2832,6 +3280,7 @@ def resume_build(
     progress: ProgressReporter | None = None,
     max_runs: int | None = None,
     stopped: Callable[[], bool] | None = None,
+    runs_only: bool = False,
 ) -> BuildResult:
     """Continue the build in the directory ``path`` from its saved configuration.
 
@@ -2844,9 +3293,12 @@ def resume_build(
     if not SurrogateDirectory.holds_build(path):
         raise ConfigError(f"{path} holds no surrogate build")
     config = SurrogateConfig.model_validate_json((directory.path / "config.json").read_text())
-    return build_config(config, progress=progress, max_runs=max_runs, stopped=stopped)
+    return build_config(
+        config, progress=progress, max_runs=max_runs, stopped=stopped, runs_only=runs_only
+    )
 
 
+@once_per_operation()
 def build_config(
     config: SurrogateConfig,
     *,
@@ -2854,6 +3306,7 @@ def build_config(
     max_runs: int | None = None,
     stopped: Callable[[], bool] | None = None,
     own_logging: bool = True,
+    runs_only: bool = False,
 ) -> BuildResult:
     """Start or resume a build from a resolved configuration (one process per directory).
 
@@ -2863,11 +3316,17 @@ def build_config(
     ``stopped`` (a job's stop decision 4) is checked between waves of
     member runs; once true the build ends as stopped, its finished members kept.
 
+    ``runs_only`` (``--runs-only``) makes the design's runs, writes
+    ``snapshots.npz`` and stops: nothing is fitted or gated, and the folder is marked so
+    (``summary.json``'s ``runs_only``). The same build without it fits on those runs. A
+    complete build is returned as it is.
+
     Raises
     ------
     ConfigError
         If the configuration, its case or its plugin is invalid, or the directory holds a
-        build of other runs.
+        build of other runs; ``runs_only`` with a plan that simulates nothing, or one whose
+        runs the surrogate's fits choose.
     WorkflowError
         If too many runs fail.
     """
@@ -2879,6 +3338,7 @@ def build_config(
             max_runs,
             _with_stop_file(config.surrogate.output_dir, stopped),
             own_logging=own_logging,
+            runs_only=runs_only,
         )
 
 
@@ -2943,25 +3403,36 @@ def _build_case(
         NDArray[np.float64] | None,
     ]
     | None = None,
+    *,
+    cell_graph: bool = False,
 ) -> SurrogateCase:
-    """Compose a build's stack; ``loaded`` is its case and keys when already read."""
+    """Compose a build's stack; ``loaded`` is its case and keys when already read.
+
+    ``cell_graph`` records the first run's mesh and cell graph, whatever the plugin, for the
+    models later built from the runs (``--runs-only``).
+    """
     if loaded is None:
         case_config = _case_config(config.case.config_file)
         keys, variances = case_keys(case_config, config.case.outputs)
     else:
         case_config, keys, variances = loaded
     assert config.surrogate.output_dir is not None
+    outputs = derived_data(
+        case_config, keys, variances, config.case.fields, config.case.field_times
+    )
     case = surrogate_case(
-        case_config, keys, variances, execution=config.execution,
+        case_config, outputs.keys, outputs.variances, execution=config.execution,
         output_dir=config.surrogate.output_dir, coarse=config.coarse,
-        fields=config.case.fields, field_times=config.case.field_times,
+        fields=outputs.fields, field_times=outputs.field_times, derived=outputs.derived,
         field_cells=config.case.field_cells, field_plugin=config.surrogate.model,
         field_region=config.case.field_region,
-        # the first run's cells and faces, for a plugin that takes them.
+        # the first run's cells and faces, for a plugin that takes them
+        # (chosen runs have theirs beside their file: _copy_connectivity).
         connectivity_file=(
             config.surrogate.output_dir / FIELDS_CONNECTIVITY
-            if _wants_connectivity(config.surrogate.model, config.surrogate.options)
-            and (config.case.fields or not _wants_gradients(config)) else None
+            if config.design.plan != SNAPSHOTS_PLAN and (cell_graph
+                or _wants_connectivity(config.surrogate.model, config.surrogate.options))
+            and (outputs.fields or not _wants_gradients(config)) else None
         ),
     )  # fmt: skip
     series = config.case.fit_only
@@ -3442,6 +3913,7 @@ def _build(
     stopped: Callable[[], bool] | None = None,
     *,
     own_logging: bool = True,
+    runs_only: bool = False,
 ) -> BuildResult:
     section = config.surrogate
     assert section.output_dir is not None
@@ -3460,7 +3932,27 @@ def _build(
         if done is not None:
             return done
         raise ConfigError("\n".join(problems))
-    case = _build_case(config)
+    if runs_only and config.design.plan in STORED_PLANS:
+        raise ConfigError(f"--runs-only: plan {config.design.plan!r} makes no runs")
+    if runs_only and config.design.plan not in BUILTIN_PLANS:
+        raise ConfigError(
+            f"--runs-only: the plan {config.design.plan!r} chooses its runs by fitting the "
+            "surrogate on those made so far"
+        )
+    if runs_only and all(f.is_file() for f in _model_files(directory)):
+        # Before the folder changes: its summary, gate and snapshots are the model's.
+        done = _completed_build(directory, config)
+        if done is not None:
+            return done
+        raise ConfigError(
+            f"{directory.path} holds a fitted model, whose summary and runs --runs-only would "
+            "replace: give the runs another name, or build without it to fit again"
+        )
+    case = _build_case(config, cell_graph=runs_only)
+    picked: ChosenSnapshots | None = None
+    if config.design.plan == SNAPSHOTS_PLAN and not directory.read_state():
+        # Before the folder is claimed: refused runs leave it free for a corrected list.
+        picked = choose(config.design, case)
     _open_build(directory, config, case)
     if own_logging:
         composition.configure_logging(directory.path)
@@ -3500,6 +3992,13 @@ def _build(
     design = directory.load_design()
     if design is not None and adaptive and "adaptive" not in directory.read_state():
         design = None  # saved, but its state was never written: draw it again (same draws)
+    # Read again on a resume: the fingerprint holds the file's digest and the ids.
+    if config.design.plan == SNAPSHOTS_PLAN:
+        picked = picked or choose(config.design, case)
+        design = picked.design()
+        directory.save_design(design, case.input_layout)
+        _copy_connectivity(config, directory)
+        _copy_activity(config, directory)
     if design is None:
         if isinstance(plan, BuiltinDesign):
             design = draw_design(config, case, streams["design"], counted)
@@ -3533,7 +4032,7 @@ def _build(
             extra={"event": "surrogate_design", "plan": design.plan,
                    "training": len(design.training_ids), "held_out": len(design.held_out_ids)},
         )  # fmt: skip
-    if isinstance(plan, BuiltinDesign):
+    if isinstance(plan, BuiltinDesign) and picked is None:
         design = _reconciled_design(config, case, directory, design, counted)
     notice = counted.notice()
     if notice is not None:
@@ -3547,6 +4046,14 @@ def _build(
         "plan": design.plan, "seed": section.seed,
         "source": None if source is None else str(source),
     })  # fmt: skip
+    if picked is not None:
+        # The runs' own versions, and the file by its content (a copied file is the same one).
+        made = picked.snapshots.provenance
+        plan_provenance = plan_provenance.model_copy(update={
+            "source": f"snapshots {picked.digest}",
+            "simulator_version": made.simulator_version,
+            "coarse": None if config.coarse is None else made.coarse,
+        })  # fmt: skip
     keep = config.output.keep_simulations
     calibration_values: dict[int, NDArray[np.float64]] = {}
     calibration_failed: dict[int, str] = {}
@@ -3554,7 +4061,12 @@ def _build(
     coarse_values: dict[int, NDArray[np.float64]] | None = None
     coarse_only: tuple[dict[str, NDArray[np.float64]], NDArray[np.float64]] | None = None
     coarse_only_failed: dict[int, str] = {}
-    if design.plan in FREE_PLANS:
+    failed: dict[int, str] = {}
+    seconds: Mapping[int, float] = {}
+    simulator_runs = 0
+    if picked is not None:
+        values: dict[int, NDArray[np.float64]] = {}  # in picked.snapshots
+    elif design.plan in FREE_PLANS:
         assert design.held_out_outputs is not None
         assert design.training_outputs is not None
         values = {int(m): design.held_out_outputs[:, j] for j, m in enumerate(design.held_out_ids)}
@@ -3564,11 +4076,7 @@ def _build(
                 int(m): design.calibration_outputs[:, j]
                 for j, m in enumerate(design.calibration_ids)
             }
-        failed: dict[int, str] = dict.fromkeys(
-            design.failed_ids, "its stored forecast is not finite at every key"
-        )
-        seconds: Mapping[int, float] = {}
-        simulator_runs = 0
+        failed = dict.fromkeys(design.failed_ids, "its stored forecast is not finite at every key")
     else:
         journal_before = len(directory.journal())
         if isinstance(plan, BuiltinDesign):
@@ -3699,25 +4207,52 @@ def _build(
         logger.info("build stopped", extra={"event": "surrogate_stopped", "pending": 0})
         return BuildResult(directory.path, summary)
     failed_ids = sorted(failed)
-    calibration = _calibration_snapshots(case, design, calibration_values)
     held_out: SnapshotSet | None = None
     training: SnapshotSet | None = None
-    if config.design.validation != "folds":  # folds: every run trains, none is held out
+    if picked is not None:
+        if config.design.validation != "folds":
+            held_out = picked.runs(design.held_out_ids, plan_provenance)
+            training = picked.runs(design.training_ids, plan_provenance)
+        everything = picked.runs((*design.held_out_ids, *design.training_ids), plan_provenance)
+        if picked.calibration is not None:
+            calibration_values = dict(
+                zip(design.calibration_ids, picked.calibration[1].T, strict=True)
+            )
+        coarse_only = picked.coarse_only
+    else:
+        calibration = _calibration_snapshots(case, design, calibration_values)
+    if picked is None and config.design.validation != "folds":
+        # folds: every run trains, none is held out
         held_out = _snapshot_set(case, design.held_out_ids, design.held_out, values,
                                  plan_provenance, failed_ids, coarse_values, coarse_only,
                                  calibration)  # fmt: skip
         training = _snapshot_set(case, design.training_ids, design.training, values,
                                  plan_provenance, failed_ids, coarse_values, coarse_only,
                                  calibration)  # fmt: skip
-    # Every successful run, in id order: the snapshot set a refit starts from (phase 3).
-    everything = _snapshot_set(
-        case,
-        list(design.held_out_ids) + list(design.training_ids),
-        {k: np.concatenate([design.held_out[k], design.training[k]], axis=1)
-         for k in design.held_out},
-        values, plan_provenance, failed_ids, coarse_values, coarse_only, calibration,
-    )  # fmt: skip
+    if picked is None:
+        # Every successful run, in id order: the snapshot set a refit starts from (phase 3).
+        everything = _snapshot_set(
+            case,
+            list(design.held_out_ids) + list(design.training_ids),
+            {k: np.concatenate([design.held_out[k], design.training[k]], axis=1)
+             for k in design.held_out},
+            values, plan_provenance, failed_ids, coarse_values, coarse_only, calibration,
+        )  # fmt: skip
     directory.save_snapshots(everything)
+    if runs_only:
+        summary = _summary(config, design, case, failed, 0, simulator_runs).model_copy(update={
+            "runs_only": True, "calibration_fallback": fallback,
+            "calibration_runs": len(calibration_values),
+            "calibration_failed": sorted(calibration_failed),
+            "coarse_only_runs": 0 if coarse_only is None else coarse_only[1].shape[1],
+            "coarse_only_failed": sorted(coarse_only_failed),
+        })  # fmt: skip
+        directory.write_json(SUMMARY, json.loads(summary.model_dump_json()))
+        directory.write_state(complete=False)
+        logger.info("runs made, no fit asked for",
+                    extra={"event": "surrogate_runs_only", "runs": simulator_runs})  # fmt: skip
+        return BuildResult(directory.path, summary)
+    _refuse_inactive(directory.path, case.derived)
     try:
         model = surrogate_models.create(section.model, **section.options)
     except (TypeError, ValueError) as error:
@@ -3744,7 +4279,7 @@ def _build(
                 model, training, held_out, streams["surrogate"],
                 tolerances=config.gate.tolerances(), variances=case.variances,
                 kinds=config.gate.kinds, extent=section.extent, failed=failed_ids,
-                objective=case.objective_of(),
+                objective=case.objective_of(), derived=case.derived,
             )  # fmt: skip
     except (TypeError, ValueError, ArithmeticError, LookupError, AttributeError) as error:
         # A plugin's own failure (an option of the wrong type, a shape it cannot take), named
@@ -3770,7 +4305,9 @@ def _build(
         else coarse_relative_to(config.coarse, directory.model.parent),
         # An optimization's: the box its checks draw within, kept with the
         # model so that a copied model can be checked without its build directory.
-        control_box=_box_of(design, case) if case.optimization else None,
+        control_box=_box_of(design if picked is None else picked.control_design(), case)
+        if case.optimization
+        else None,
         # And the inputs the model saw (decision 6): a prediction's scenario is checked
         # against them without the build's snapshots.
         input_sizes=None
@@ -3863,7 +4400,8 @@ def _fit_by_folds(
         return model
 
     split = fold_split(snapshots.run_ids, config.design.n_folds, _fold_seed(config))
-    keys = [_fold_key(config, snapshots, k, fold) for k, fold in enumerate(split)]
+    graph = _cell_graph_part(config)  # read once: it may be large
+    keys = [_fold_key(config, snapshots, k, fold, graph) for k, fold in enumerate(split)]
 
     def saved(k: int) -> FoldPrediction | None:
         found = directory.load_fold(k, keys[k])
@@ -3879,7 +4417,7 @@ def _fit_by_folds(
         fold_seed=_fold_seed(config), tolerances=config.gate.tolerances(),
         variances=case.variances, kinds=config.gate.kinds, extent=section.extent,
         failed=failed, objective=case.objective_of(), saved=saved, save=save,
-        stopped=stopped,
+        stopped=stopped, derived=case.derived,
     )  # fmt: skip
 
 
@@ -3911,9 +4449,14 @@ def _summary(
         failed=sorted(int(m) for m in failed),
         pending=pending,
         simulator_runs=simulator_runs,
-        keys=len(case.keys),
-        datatypes=sorted({k.datatype for k in case.keys}),
+        keys=len(_gated_keys(case)),
+        datatypes=sorted({k.datatype for k in _gated_keys(case)}),
     )
+
+
+def _gated_keys(case: SurrogateCase) -> tuple[DataKey, ...]:
+    """Return a build's outputs, its field responses' included."""
+    return case.keys if case.derived is None else (*case.keys, *case.derived.keys)
 
 
 @dataclass(frozen=True)
@@ -3998,11 +4541,44 @@ def checks_folder(model_path: Path) -> Path:
     return model_path.parent / "checks"
 
 
-def _complete_checks(model_path: Path) -> list[SurrogateCheckSummary]:
+def _complete_checks(
+    model_path: Path, *, other_than: str | None = None
+) -> list[SurrogateCheckSummary]:
+    """Return a model's complete checks, the one in the folder ``other_than`` left out unread.
+
+    Raises
+    ------
+    ConfigError
+        If a recorded check cannot be read: it may be one that failed, so it is not skipped.
+    """
     folder = checks_folder(model_path)
     found = []
     for path in sorted(folder.glob(f"*/{CHECK}")) if folder.is_dir() else []:
-        summary = SurrogateCheckSummary.model_validate_json(path.read_text())
+        if path.parent.name == other_than:
+            continue
+        again = (
+            "Run the same 'apex surrogate check' again, which judges its stored runs and writes "
+            f"the file anew. {path.parent / 'config.json'} says which check it was, but not its "
+            "--min-inside and --min-success-fraction: give them again if they were not the "
+            "defaults. If several checks cannot be read, move their check.json files away first, "
+            "then run each again: one of them may have failed"
+        )
+        try:
+            summary = SurrogateCheckSummary.model_validate_json(path.read_text(encoding="utf-8"))
+        except OSError as error:
+            raise ConfigError(
+                f"cannot read the surrogate's check {path}: {error}\nMake the file readable. If "
+                f"it is lost: {again}"
+            ) from error
+        except UnicodeDecodeError as error:
+            raise ConfigError(
+                f"the surrogate's check {path} cannot be read (damaged): {error}\n{again}"
+            ) from error
+        except ValidationError as error:
+            raise ConfigError(
+                f"the surrogate's check {path} cannot be read (damaged, or written by another "
+                f"version of APEX):\n{validation_problems(error)}\n{again}"
+            ) from error
         if summary.status == "complete":
             found.append(summary)
     return found
@@ -4019,7 +4595,7 @@ def record_check(
     unless it is the latest already (it keeps its number).
     """
     with serialized(checks_folder(model_path), ".sequence.lock"):
-        others = [c for c in _complete_checks(model_path) if c.id != summary.id]
+        others = _complete_checks(model_path, other_than=folder.name)
         numbered = summary.model_copy(
             update={"sequence": max((c.sequence for c in others), default=0) + 1}
         )
@@ -4122,15 +4698,35 @@ def check_surrogate(
     else:
         case_config = _case_config(against)
         source = "controls" if isinstance(case_config, OptimizationConfig) else "prior"
+    derived, unserved = _checked_responses(Path(model_path), loaded, case_config)
+    # Before any run: groups on cells inactive in the build's runs would fail them all, and the
+    # failed check would stand against the model.
+    _refuse_inactive(Path(model_path).resolve().parent.parent, derived, quiet=True)
     check_id = _digest({
         "identity": loaded.identity, "against": str(against), "runs": runs, "seed": seed,
         "source": source,
+        # Another map in the same file is another check: the earlier one still stands.
+        **({} if derived is None else {"responses": derived.signatures}),
     })[:16]  # fmt: skip
     folder = checks_folder(Path(model_path)) / check_id
+    # Before any run: this one is numbered after the others, so each must be readable. Its own
+    # record it writes anew.
+    _complete_checks(Path(model_path), other_than=check_id)
     keys: tuple[DataKey, ...] = tuple(loaded.model.keys)
     variances = None
-    if manifest.gate is not None and any(
-        d.measure == "sigma_ratio" for d in manifest.gate.datatypes
+    required = manifest.gate is None or any(
+        d.required for d in manifest.gate.datatypes if d.measure == "field_rms"
+    )
+    if not (keys or derived is not None or required or isinstance(case_config, OptimizationConfig)):
+        raise ConfigError(
+            f"{against} gives nothing to check: the model predicts only "
+            f"{', '.join(manifest.fields)}, saved for field responses, and "
+            + (unserved or "the case has no [[field_responses]]")
+        )
+    if (
+        manifest.gate is not None
+        and any(d.measure == "sigma_ratio" for d in manifest.gate.datatypes)
+        and keys
     ):
         # Gated against observation errors: checked against the case's, at the same keys.
         observed, observed_variances = case_keys(case_config, "observations")
@@ -4151,6 +4747,7 @@ def check_surrogate(
             fields=manifest.fields, field_times=manifest.field_times,
             field_cells=_field_cells(trained) if manifest.fields else None,
             field_plugin=manifest.plugin, field_region=manifest.provenance.field_region,
+            derived=derived,
         )  # fmt: skip
         mismatches = manifest.provenance.stack_mismatches(case.provenance)
         if mismatches:
@@ -4166,6 +4763,8 @@ def check_surrogate(
                                     "source": source}, indent=2),
             fingerprint=check_id,
         )  # fmt: skip
+        if case.fields and not directory.journal():
+            begin_activity(directory.path / ACTIVE_CELLS)
         composition.configure_logging(directory.path)
         design = directory.load_design()
         if design is None:
@@ -4263,6 +4862,7 @@ def check_surrogate(
         outside = set(found.members)
         inside = [j for j, m in enumerate(snapshots.run_ids) if m not in outside]
         tolerances = manifest.gate.tolerances if manifest.gate is not None else GateTolerances()
+        _refuse_inactive(directory.path, derived)
         if inside:
             gated = snapshots.columns(inside)
             if isinstance(loaded.model, CoarseCorrectedSurrogate):
@@ -4297,17 +4897,29 @@ def check_surrogate(
                       tuple(case.keys[r] for r in rows),
                       None if case.variances is None else case.variances[rows])
             )  # fmt: skip
+            relative = relative_datatypes(derived, scored[2], scored[3])
+            scored = with_derived(derived, fields, gated.field_times, *scored)
             # a vector the checked runs hold only zeros of is judged
             # against the model's own runs' scale of it (the build's gate does the same).
             verdict = gate(scored[0], scored[1], scored[2], gated.run_ids, fields=fields,
                            tolerances=tolerances, variances=scored[3], kinds=kinds,
                            failed=sorted(failed_ids), objectives=objectives,
                            reference_scales=reference_scales(trained.keys, trained.outputs),
+                           reported=() if manifest.gate is None else [
+                               d.datatype for d in manifest.gate.datatypes if not d.required
+                           ],
+                           relative=relative,
+                           per_time=() if derived is None else derived.operators,
                            )  # fmt: skip
+            if derived is not None:
+                n = len(derived.keys)
+                verdict = verdict.model_copy(update={
+                    "responses": derived.gated(scored[0][-n:], scored[1][-n:])
+                })  # fmt: skip
         else:
             verdict = GateResult(held_out=[], failed=sorted(failed_ids), datatypes=[],
                                  tolerances=tolerances, passed=False)  # fmt: skip
-        notes = []
+        notes = [] if unserved is None else [unserved]
         if source == "controls" and loaded.domain.extent != "box":
             notes.append(
                 f"the controls were drawn over the design's box, and the model's domain is its "
@@ -4335,6 +4947,30 @@ def check_surrogate(
                    "passed": summary.passed, "outside": len(outside)},
         )  # fmt: skip
         return CheckResult(directory.path, summary)
+
+
+def _checked_responses(
+    path: Path, loaded: LoadedSurrogate, case: HistoryMatchConfig | OptimizationConfig
+) -> tuple[DerivedData | None, str | None]:
+    """Return the case's field responses a check gates, or why it cannot gate them.
+
+    Whatever maps the model was gated on, and whether its own data were gated by relative
+    errors or by the observations'. The model's own fields stay as required as its build
+    had them.
+    """
+    if not isinstance(case, HistoryMatchConfig) or not case.field_responses:
+        return None, None
+    try:
+        observed, variances = case_keys(case, "observations")
+        outputs = derived_data(case, observed, variances)
+        if outputs.derived is None:
+            return None, None
+        _refuse_unserved(path, loaded.model, loaded.domain, outputs)
+    except ConfigError as error:
+        return None, f"the [[field_responses]] are not checked: {error}"
+    gate = loaded.manifest.gate
+    reported = () if gate is None else (d.datatype for d in gate.datatypes if not d.required)
+    return dataclasses.replace(outputs.derived, reported=frozenset(reported)), None
 
 
 def _field_cells(trained: SnapshotSet) -> int | None:
@@ -4510,12 +5146,17 @@ def fitted_model(path: str, identity: str) -> tuple[SurrogateModel, TrainingDoma
 
 
 def active_model(
-    path: Path, identity: str | None = None, *, extrapolate: bool = False
+    path: Path,
+    identity: str | None = None,
+    *,
+    extrapolate: bool = False,
+    responses: Mapping[str, FieldOperator] | None = None,
 ) -> ActiveModel:
     """Load a model as a run forecasts with it: a :class:`SurrogateSimulator` and its files.
 
     ``extrapolate``: answer members outside the domain (a history match's ``outside =
-    "surrogate"``); keys, fields and times outside it are refused either way.
+    "surrogate"``); keys, fields and times outside it are refused either way. ``responses``:
+    the run's ``[[field_responses]]`` operators, applied to the model's fields.
 
     Raises
     ------
@@ -4529,6 +5170,7 @@ def active_model(
         identity=loaded.identity,
         loader=functools.partial(fitted_model, str(Path(path).resolve()), loaded.identity),
         guard=refuse_keys_outside if extrapolate else refuse_outside,
+        responses=responses,
     )
     return ActiveModel(Path(path), loaded.identity, loaded.manifest, simulator)
 
@@ -4577,6 +5219,18 @@ def refusals(config: HistoryMatchConfig) -> list[str]:
     if config.method.name == "multilevel_esmda" or "levels" in config.method.options:
         found.append(
             "[surrogate] with fidelity levels (multilevel ES-MDA): a surrogate is not a level"
+        )
+    if config.field_responses and section.on_check_failure == "refit":
+        # The checks' runs return the observed data, not the state fields a
+        # refit would learn from.
+        found.append(
+            '[surrogate] on_check_failure = "refit" with [[field_responses]]: the checks\' runs '
+            'do not save the state fields a refit learns; use "stop" or "simulator"'
+        )
+    if config.field_responses and section.variance_in_errors:
+        found.append(
+            "[surrogate] variance_in_errors with [[field_responses]]: the model's predictive "
+            "variance is of its own outputs, not of data computed from its fields"
         )
     name = config.simulator.name
     if name in REFUSED_SIMULATORS:
@@ -4643,6 +5297,205 @@ def refuse_parts(method: object, executor: object, section: SurrogateRunSection)
             "[surrogate] with an executor running members on other hosts (remote mode): "
             "surrogate forecasts stay on local workers; use the executor's other mode "
             '(e.g. mode = "files") for the simulator\'s runs'
+        )
+
+
+def _refuse_unserved(
+    name: Path, model: SurrogateModel, domain: TrainingDomain, outputs: ObservedOutputs
+) -> None:
+    """Refuse ``[[field_responses]]`` a model was not gated to give.
+
+    Raises
+    ------
+    ConfigError
+        If the model predicts no fields, or not those the operators read at the observed times.
+    """
+    derived = outputs.derived
+    assert derived is not None
+    if isinstance(model, EarlyStartSurrogate | CoarseCorrectedSurrogate):
+        raise ConfigError(
+            f"the surrogate {name} predicts from runs of each member (an early part, or a coarse "
+            "model), which [[field_responses]] do not support"
+        )
+    if not isinstance(model, FieldSurrogate):
+        raise ConfigError(
+            f"the surrogate {name} predicts no state fields, which the [[field_responses]] "
+            f"({', '.join(derived.operators)}) are computed from"
+        )
+    fields = [f for f in outputs.fields if f not in domain.fields]
+    known = {field_time_position(t) for t in domain.field_times}
+    times = [t for t in outputs.field_times if field_time_position(t) not in known]
+    if fields or times:
+        raise ConfigError(
+            f"the surrogate {name} was not gated on what the [[field_responses]] read: "
+            + "; ".join(
+                f"{what} {', '.join(found)}"
+                for what, found in (("fields", fields), ("times", times))
+                if found
+            )
+            + " (build it from this case, or with [case] fields and field_times)"
+        )
+
+
+def _standing_check(
+    name: Path, identity: str, config: HistoryMatchConfig, observations: ObservationSet
+) -> SurrogateCheckSummary | None:
+    """Return a model's last check, those that failed on other maps alone left out.
+
+    One model serves several maps: poor where one looks, it may be good where
+    this run's do, which its own gate or a check of them says (:func:`_refuse_ungated`).
+    A failure on one of this run's maps stands until a newer check of that map passes.
+    """
+    checks = sorted(
+        (c for c in _complete_checks(name) if c.identity == identity),
+        key=lambda c: c.sequence,
+        reverse=True,
+    )
+    derived = None
+    if any(c.gate is not None and c.gate.responses for c in checks):
+        derived = derived_data(
+            config, observations.keys, np.asarray(observations.variances)
+        ).derived
+    # Each of this run's maps by the newest check that says something of it. A check passed on
+    # another map does not, nor one that found it good with too few runs inside the domain to
+    # judge; found bad by as few, it is bad.
+    for label in () if derived is None else sorted(derived.signatures):
+        for check in checks:
+            if not _compared(check.gate, label, derived):
+                continue
+            if label.rpartition("@")[0] in _failed_datatypes(check) and not _accurate(
+                check.gate, label, derived
+            ):
+                return check
+            if _judged(check):
+                break
+    for check in checks:
+        if check.passed or not _failed_elsewhere(check, derived):
+            return check
+    return None
+
+
+def _compared(gate: GateResult | None, label: str, derived: DerivedData | None) -> bool:
+    """Whether a gate compared this run's map ``label`` (``datatype@time``).
+
+    The same operator and groups, at the same value indices: an RMS over a whole map bounds
+    nothing on a part of it.
+    """
+    if gate is None or derived is None or label not in gate.responses:
+        return False
+    found = gate.responses[label]
+    return (
+        found.operator == derived.signatures.get(label)
+        and found.indices == derived.errors[label].indices
+    )
+
+
+def _accurate(gate: GateResult | None, label: str, derived: DerivedData | None) -> bool:
+    """Whether the error a gate found on a map passes by this run's observation errors.
+
+    By the smallest of them, which bounds the RMS of the errors each divided by its own.
+    """
+    if gate is None or derived is None or not _compared(gate, label, derived):
+        return False
+    rms = gate.responses[label].rms
+    return rms is not None and rms <= gate.tolerances.sigma_ratio * derived.errors[label].smallest
+
+
+def _failed_datatypes(check: SurrogateCheckSummary) -> set[str]:
+    """Return what a check's gate required and did not find, the state fields left out."""
+    return set() if check.gate is None else _failed_outputs(check.gate)
+
+
+def _failed_outputs(gate: GateResult) -> set[str]:
+    """Return the datatypes a gate required and found too far off, the state fields left out."""
+    return {d.datatype for d in gate.datatypes
+            if d.required and not d.passed and d.measure != "field_rms"}  # fmt: skip
+
+
+def _judged(check: SurrogateCheckSummary) -> bool:
+    """Whether enough of a check's runs lay inside the model's domain to judge it."""
+    return check.inside >= check.min_inside * check.succeeded
+
+
+def _failed_elsewhere(check: SurrogateCheckSummary, derived: DerivedData | None) -> bool:
+    """Whether a check failed only on other maps than this run's, or by smaller errors."""
+    gate = check.gate
+    if gate is None or not gate.responses or not _judged(check):
+        return False
+    if gate.rank is not None and not gate.rank.passed:
+        return False
+    if any(d.required and not d.passed and d.measure == "field_rms" for d in gate.datatypes):
+        return False
+    failed = _failed_datatypes(check)
+    maps: dict[str, list[str]] = {}
+    for label in gate.responses:
+        maps.setdefault(label.rpartition("@")[0], []).append(label)
+    return bool(failed) and all(
+        d in maps
+        and not any(
+            _compared(gate, label, derived) and not _accurate(gate, label, derived)
+            for label in maps[d]
+        )
+        for d in failed
+    )
+
+
+def _refuse_ungated(
+    name: Path, identity: str, manifest: SurrogateManifest, derived: DerivedData
+) -> None:
+    """Refuse maps that neither the model's gate nor a passed check has compared.
+
+    The fields they are computed from need not have passed (``DatatypeGate.required``), and
+    a run may end before its first check.
+
+    Raises
+    ------
+    ConfigError
+        If a map or its groups are others than those gated, or its observation errors are too
+        small for the error found there.
+    """
+    checks = sorted(
+        (c for c in _complete_checks(name) if c.identity == identity),
+        key=lambda c: c.sequence,
+        reverse=True,
+    )
+    # The newest comparison of a map decides, the build's own being the oldest: an older pass
+    # says nothing against what was found since. With too few runs inside the domain to judge,
+    # a check may find a map bad, not good. A failed check counts for the maps it found good.
+    gates = [*((c.gate, _judged(c)) for c in checks), (manifest.gate, True)]
+    errors = derived.errors
+    new, tighter = [], []
+    for label in sorted(derived.signatures):
+        good = None
+        for compared, judged in gates:
+            if compared is None or not _compared(compared, label, derived):
+                continue
+            entry = compared.responses[label]
+            same = entry.rms is not None and entry.variances == errors[label].variances
+            # By the gate's own verdict on the map, whatever else it failed (well data).
+            passed = label.rpartition("@")[0] not in _failed_outputs(compared)
+            found = (passed and same) or _accurate(compared, label, derived)
+            if judged or not found:
+                good = found
+                break
+        if good is None:
+            new.append(label)
+        elif not good:
+            tighter.append(label)
+    advice = (
+        "run 'apex surrogate check' on the model against this configuration, which compares "
+        "them with new simulator runs, or build the surrogate from this case"
+    )
+    if new:
+        raise ConfigError(
+            f"the surrogate {name} was not gated on this case's {', '.join(new)} (another map, "
+            f"time or groups): {advice}"
+        )
+    if tighter:
+        raise ConfigError(
+            f"the surrogate {name} was compared on {', '.join(tighter)}, but the error last "
+            "found there was not finite, or is not known to be small enough for this case's "
+            f"observation errors: {advice}"
         )
 
 
@@ -4721,7 +5574,7 @@ def refuse_model(
             f"the surrogate {name} did not pass its gate ({'; '.join(failures) or 'none'}): "
             "rebuild it"
         )
-    check = last_check(name, model.identity)
+    check = _standing_check(name, model.identity, config, observations)
     if check is not None and not check.passed:
         raise ConfigError(
             f"the surrogate {name} failed its last check ({check.id}: "
@@ -4733,7 +5586,11 @@ def refuse_model(
             f"the surrogate {name} was built for another simulator stack or case "
             f"({', '.join(mismatches)} differ)"
         )
-    outside = check_request(model.domain, observations.keys)
+    outputs = derived_data(config, observations.keys, np.asarray(observations.variances))
+    if outputs.derived is not None:
+        _refuse_unserved(name, model.model, model.domain, outputs)
+        _refuse_ungated(name, model.identity, manifest, outputs.derived)
+    outside = check_request(model.domain, outputs.keys)
     if not outside.inside:
         raise ConfigError(f"the surrogate {name} cannot forecast this run: {outside.message()}")
     if section.variance_in_errors and not capabilities_of(model.model).uncertainty:
@@ -4784,7 +5641,9 @@ def surrogate_forecasting(
     if found:
         raise ConfigError("; ".join(found))
     extrapolate = section.outside == "surrogate"
-    original = active_model(section.model_file, extrapolate=extrapolate)
+    built = composition.build_field_responses(config)
+    responses = None if built is None else built.operators
+    original = active_model(section.model_file, extrapolate=extrapolate, responses=responses)
     refuse_model(config, original, observations, stack)
     step_dates = None
     if model_error is not None:
@@ -4847,7 +5706,7 @@ def surrogate_forecasting(
         tolerances=tolerances,
         variances=variances,
         kinds=kinds,
-        loader=functools.partial(active_model, extrapolate=extrapolate),
+        loader=functools.partial(active_model, extrapolate=extrapolate, responses=responses),
         plugin=functools.partial(surrogate_models.create, manifest.plugin, **resolved),
         snapshots=snapshots,
         cost=model_cost(Path(section.model_file), original.identity),
@@ -4861,6 +5720,7 @@ def surrogate_forecasting(
         ),
         model_error=model_error,
         step_dates=step_dates,
+        apex_commit=code_version()["commit"],
     )
 
 
@@ -5713,7 +6573,8 @@ def _optimization_refitter(
             options=options_relative_to(resolved, model_file.parent),
             snapshots=SnapshotReference(path=f"../{SNAPSHOTS}", digest=snapshots.digest()),
             fit=FitRecord(stream_state=dict(stream_state)),  # type: ignore[arg-type]
-            apex_commit=manifest.apex_commit,
+            # The code fitting the refit, not the original's (whose commit stays in its own).
+            apex_commit=code_version()["commit"],
         )
         return stored.path, stored.identity
 

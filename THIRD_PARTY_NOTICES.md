@@ -25,6 +25,25 @@ as each module docstring records.
 - pymoo itself is not a dependency of APEX: it is installed only in a separate environment
   that writes the reference outputs of the tests (`tools/pymoo_reference/generate.py`).
 
+## SPE10 model 2
+
+- Data: the porosity and permeability of SPE10's model 2 (Christie, M. A. & Blunt, M. J. (2001).
+  Tenth SPE Comparative Solution Project: A Comparison of Upscaling Techniques. SPE Reservoir
+  Evaluation & Engineering, 4(4), 308-317), from github.com/OPM/opm-data, commit
+  `eaa2261683a97027e057c2bc49612ad1c86390b3`.
+- Licence: Open Database License 1.0, its contents under the Database Contents License 1.0, by
+  the repository's README; the files themselves say that their data are public domain.
+- Not distributed with APEX: the benchmark case `spe10_layers` fetches them on request, and
+  what it makes of them stays under that licence. Its module holds the model's published
+  fluid, rock and well numbers, in metric units.
+
+## MPSlib
+
+- Program: `mps_snesim_tree` of MPSlib (github.com/ergosimulation/mpslib), GNU Lesser General
+  Public License 3, installed by the `facies` extra with the package `scikit-mps`.
+- Not distributed with APEX, which runs it as a separate program for the prior `mpslib_snesim`
+  and the benchmark case `wf2d_channel`.
+
 The methods ported from PET (GPL-3.0) and the code adapted from ERT and
 iterative_ensemble_smoother (GPL-3.0) are under the same licence family as APEX; their
 origins are recorded in the module docstrings.

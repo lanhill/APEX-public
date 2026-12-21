@@ -1051,14 +1051,35 @@ class ChatAssistant:
                 )
             return {"alternative_to": canonical(args.alternative_to)}
 
-        def finish(result: dict[str, Any], args: PlanArguments) -> dict[str, Any]:
+        def finish(
+            result: dict[str, Any],
+            args: PlanArguments,
+            previous: dict[str, Any] | None = None,
+            kept: Sequence[str] = (),
+            current: Mapping[str, Any] | None = None,
+        ) -> dict[str, Any]:
             """Order a plan's result: what the answer states first, the long blocks last.
 
             The events' excerpt keeps a result's first fields, and the tools' bound cuts
             its last long ones first (#288 review; the release tester saw a plan's cost
             line, approval and next missing from its events). An alternative points at
-            the draft it is offered beside.
+            the draft it is offered beside. A revision of this chat's previous plan of the
+            case says what it kept from it and what changed (#315).
             """
+            if previous is not None and current is not None:
+                result["previous_draft"] = previous.get("draft")
+                if kept:
+                    result["kept_from_previous"] = list(kept)
+                # An alternative is offered beside its original, not as a revision of it.
+                if args.alternative_to is None:
+                    changes, compared = _plan_changes(previous, current)
+                    if changes:
+                        result["changed_from_previous"] = changes
+                        result["next"] = str(result.get("next", "")) + REVISION_CHANGED_NEXT
+                    elif compared:
+                        result["next"] = str(result.get("next", "")) + (
+                            REVISION_SAME_NEXT.format(", ".join(compared))
+                        )
             if args.alternative_to is not None:
                 original = canonical(args.alternative_to)
                 result["alternative_to"] = original
@@ -1099,8 +1120,20 @@ class ChatAssistant:
             case = space.file(args.case)
             if access is not None and not access.folder(space.relative(case)):
                 raise KeyError(f"no case {args.case!r}")
+            shown_case = str(space.relative(case))
+            # #315: a new plan of a case this chat planned before is a revision of it: the
+            # metrics not given are the previous draft's, when they were given there (they
+            # had fallen back to the defaults, one dropped without a word; the rules' own
+            # defaults are not carried, or a goal-only plan would become a given design),
+            # and what changed is reported.
+            previous = self._previous_plan(chat_id, shown_case)
+            kept: list[str] = []
+            if (previous is not None and args.metrics is None and previous.get("metrics_given")
+                    and previous.get("metrics")):  # fmt: skip
+                args = args.model_copy(update={"metrics": list(previous["metrics"])})
+                kept.append("metrics")
             if is_optimization_config(case):  # a study of optimizations
-                return plan_optimizations(case, args)
+                return plan_optimizations(case, args, previous, kept)
             if OPTIMIZING.search(args.goal):
                 # The guard: an optimizing goal never gets a history-matching
                 # study, whatever the model asked for.
@@ -1164,15 +1197,20 @@ class ChatAssistant:
                 if args.replicates and args.replicates != proposal.replicates:
                     given["replicates"] = args.replicates
                 if given:
-                    said = "; ".join(
-                        f"{k} {', '.join(v) if isinstance(v, list) else v}"
-                        for k, v in given.items()
-                    )
+                    words = {k: f"{k} {', '.join(v) if isinstance(v, list) else v}"
+                             for k, v in given.items()}  # fmt: skip
+                    # Metrics kept from this chat's previous draft were not asked for now.
+                    asked = "; ".join(w for k, w in words.items() if k not in kept)
+                    carried = "; ".join(w for k, w in words.items() if k in kept)
+                    how = "; ".join(
+                        part for part in (asked and f"as asked, {asked}",
+                                          carried and f"kept from the previous draft, {carried}")
+                        if part
+                    )  # fmt: skip
                     proposal = proposal.model_copy(update={
                         **given,
-                        "hypothesis": f"{proposal.hypothesis} (as asked, {said})",
-                        "reasoning": f"{proposal.reasoning}; the assistant's {said} replace "
-                        "the rules' values",
+                        "hypothesis": f"{proposal.hypothesis} ({how})",
+                        "reasoning": f"{proposal.reasoning}; {how} replace the rules' values",
                     })  # fmt: skip
             # A setting both arms' strategies take (the truncation energy) is the case's
             # unless the arm sets it (#256); the rest of how compared algorithms differ is
@@ -1253,7 +1291,18 @@ class ChatAssistant:
                               "the chat assistant" if args.variants or args.methods
                               else "rules", facts.plugins.get("simulators", []))  # fmt: skip
             _write(space, target, text)
-            self._emit(chat_id, "draft", {"draft": target, "cost": total, **linked})
+            current = _plan_record(
+                shown_case,
+                args.metrics is not None,
+                proposal.metrics,
+                proposal.replicates,
+                {k: m.model_dump() for k, m in proposal.methods.items()},
+                [{"name": v.name, "patch": v.patch} for v in proposal.variants],
+                # As the study resolves it, so that leaving it out again is no change.
+                spec.study.simulator or f"each case's own ({facts.simulator})",
+            )
+            self._emit(chat_id, "draft", {"draft": target, "cost": total, **linked,
+                                          "plan": current})  # fmt: skip
             return finish({
                 "draft": target, "study": proposal.name,
                 "methods": {k: m.model_dump(exclude_unset=True)
@@ -1295,7 +1344,7 @@ class ChatAssistant:
                             "can review it in the editor and launch it"
                             + COST_NEXT + MATCHED_NEXT * bool(matched)
                             + UNMATCHED_NEXT * bool(comparison.get("unmatched"))}),
-            }, args)  # fmt: skip
+            }, args, previous, kept, current)  # fmt: skip
 
         def refused_plan(case: Path, error: Exception) -> ValueError:
             # Say what fits, so the next design can (a reported issue: an nsga2 design on a
@@ -1312,7 +1361,12 @@ class ChatAssistant:
                 )
             )
 
-        def plan_optimizations(case: Path, args: PlanArguments) -> dict[str, Any]:
+        def plan_optimizations(
+            case: Path,
+            args: PlanArguments,
+            previous: dict[str, Any] | None = None,
+            kept: Sequence[str] = (),
+        ) -> dict[str, Any]:
             given = _optimization_design(args)
             planner = OptimizationPlanner(service, None)
             if given:  # the model's design, checked, never replaced by the rules' (#113)
@@ -1345,7 +1399,17 @@ class ChatAssistant:
             target = f"{shown}/study_{result.proposal.name}.toml"
             linked = alternative(args, target, optimization=True)
             _write(space, target, result.toml(space, folder))
-            self._emit(chat_id, "draft", {"draft": target, "cost": result.cost, **linked})
+            current = _plan_record(
+                str(space.relative(case)),
+                args.metrics is not None,
+                result.spec.study.metrics,
+                result.proposal.replicates,
+                {k: m.model_dump() for k, m in result.proposal.methods.items()},
+                [{"name": v.name, "patch": v.patch} for v in result.proposal.variants],
+                None,
+            )
+            self._emit(chat_id, "draft", {"draft": target, "cost": result.cost, **linked,
+                                          "plan": current})  # fmt: skip
             return finish({
                 "draft": target, "study": result.proposal.name, "kind": "optimization",
                 "methods": {k: m.model_dump() for k, m in result.proposal.methods.items()},
@@ -1361,7 +1425,7 @@ class ChatAssistant:
                 "next": "summarise the plan, then propose_action(draft=...)"
                 + MATCHED_NEXT * bool(result.matched)
                 + UNMATCHED_NEXT * bool(comparison.get("unmatched")),
-            }, args)  # fmt: skip
+            }, args, previous, kept, current)  # fmt: skip
 
         def draft(args: DraftOptimizationArguments) -> dict[str, Any]:
             from apex.services.optimization import load_optimization_config
@@ -1556,7 +1620,8 @@ class ChatAssistant:
             diff = "".join(difflib.unified_diff(
                 before.splitlines(True), args.text.splitlines(True), "before", "after", n=1
             ))[:4000]  # fmt: skip
-            self._emit(chat_id, "draft_revised", {"draft": draft, "diff": diff})
+            self._emit(chat_id, "draft_revised", {"draft": draft, "diff": diff,
+                                                  **_revised_study(args.text)})  # fmt: skip
             comparison, approval = _draft_facts(service, path, total)
             return {"draft": draft, "cost": total, "diff": diff, **comparison,
                     "approval": approval}  # fmt: skip
@@ -1829,7 +1894,11 @@ class ChatAssistant:
                       "the algorithm (budget, strategy) comes back in 'differences': state "
                       "each with the plan and propose it (propose_action) as usual; offer to "
                       "match them, "
-                      "keeping each algorithm its own base unless the user asks. A method "
+                      "keeping each algorithm its own base unless the user asks. A new plan of "
+                      "a case this chat planned before keeps the previous draft's metrics "
+                      "unless you give them, and reports changed_from_previous: state each "
+                      "change, and never call it the same design when something changed. "
+                      "A method "
                       "the goal names must be in the draft (the goal names only what the "
                       "study compares); one that cannot be planned is asked about, never "
                       "replaced by another comparison.",
@@ -2316,6 +2385,41 @@ class ChatAssistant:
                 asked |= requested_methods(turn.content, names)
         return sorted(asked)
 
+    def _previous_plan(self, chat_id: str, case: str) -> dict[str, Any] | None:
+        """Return this chat's last plan of ``case`` (its draft and what it planned), if any.
+
+        From the ``draft`` events, which record each plan (#315), with a later revision by
+        hand (``draft_revised``) laid over it: its metrics and replicates as the study now
+        has them (given only when the revision changed them), its arms no longer known.
+        The last draft of the case counts, an alternative (``alternative_to``) included.
+        """
+        plans: dict[str, dict[str, Any]] = {}
+        last: str | None = None
+        for event in self.store.events(chat_id):
+            draft = event.data.get("draft")
+            if not isinstance(draft, str):
+                continue
+            plan = event.data.get("plan")
+            if event.kind == "draft" and isinstance(plan, dict):
+                plans[draft] = {**plan, "draft": draft}
+            elif event.kind == "draft_revised" and draft in plans:
+                study = event.data.get("study")
+                revised = {k: v for k, v in (study or {}).items() if k in REVISED_FIELDS}
+                record = {k: v for k, v in plans[draft].items()
+                          if k not in PLAN_FIELDS or k in REVISED_FIELDS}  # fmt: skip
+                # Every study draft writes its metrics: they count as given only when the
+                # revision changed them.
+                changed = "metrics" in revised and sorted(revised["metrics"]) != sorted(
+                    record.get("metrics") or []
+                )
+                given = bool(record.get("metrics_given")) or changed
+                plans[draft] = {**record, **revised, "metrics_given": given}
+            else:
+                continue
+            if plans[draft].get("case") == case:
+                last = draft
+        return plans[last] if last is not None else None
+
     def _dropped_methods(
         self, chat_id: str, access: "Access | None", facts: PlanFacts, args: PlanArguments
     ) -> list[str]:
@@ -2622,9 +2726,19 @@ FILE_NAME_CORRECTION_MIN_LENGTH = 12
 #: ``_4``, ``study_seed_01.toml`` and ``_02``) are different files, often both real, and a
 #: model writes them out on purpose; a hash it can only copy, and a retyped one is wrong.
 FILE_NAME_CORRECTION_HASH_LENGTH = 8
+#: A hash may hold no letter: a 12-character hexadecimal key (a report's run key) is all
+#: digits about once in 280 draws, and its misquote went uncorrected (a flaky test of #307).
+#: An all-digit run counts as generated only from this length, so that dates
+#: (``20261221``) and step numbers stay names written on purpose; shorter all-digit hashes
+#: (an 8-character one about once in 43) and all-letter ones stay uncorrected. Compact
+#: timestamps (``20261221114145``) do count: a model would rewrite one a digit off only
+#: when it is the one name that close.
+FILE_NAME_CORRECTION_DIGIT_HASH_LENGTH = 12
 _HASH = re.compile(
-    r"(?<![0-9a-f])(?=[0-9a-f]*[a-f])(?=[0-9a-f]*[0-9])"
-    rf"[0-9a-f]{{{FILE_NAME_CORRECTION_HASH_LENGTH},}}(?![0-9a-f])"
+    r"(?<![0-9a-f])(?:"
+    rf"(?=[0-9a-f]*[a-f])(?=[0-9a-f]*[0-9])[0-9a-f]{{{FILE_NAME_CORRECTION_HASH_LENGTH},}}"
+    rf"|[0-9]{{{FILE_NAME_CORRECTION_DIGIT_HASH_LENGTH},}}"
+    r")(?![0-9a-f])"
 )
 #: A file name or path in text: word characters, ``.~/-``, and an extension (not in a URL).
 _FILE_NAME = re.compile(r"(?<![\w.~/:-])(?!//)[\w.~/-]*\w\.[A-Za-z0-9]{1,6}(?![\w~/-]|\.\w)")
@@ -2830,7 +2944,8 @@ def _over_budget(message: str) -> bool:
 #: H33): the events' excerpt keeps a result's first fields, and the tools' bound cuts its
 #: last long fields first. ``seeds`` is short and early, so the events keep it (#297).
 PLAN_FIRST = (
-    "draft", "study", "kind", "alternative_to", "cost", "budget", "within_budget", "seeds",
+    "draft", "study", "kind", "alternative_to", "previous_draft", "changed_from_previous",
+    "kept_from_previous", "cost", "budget", "within_budget", "seeds",
     "seed_rule", "cost_line",
     "design_warnings", "design_revision", "design_unfit", "design_warnings_note", "approval",
     "arm_costs",
@@ -2841,6 +2956,81 @@ PLAN_FIRST = (
 #: four localization arms were halved to two) and how they differ are cut last, the
 #: comparison's guidance note and the defaults (which read_draft gives again) first.
 PLAN_LAST = ("methods", "variants", "differs", "held_fixed", "defaults", "note")
+
+#: What a plan's ``draft`` event records of it, for the next plan of the case (#315).
+PLAN_FIELDS = ("metrics", "replicates", "methods", "variants", "simulator")
+#: What a revision by hand (``revise_draft``) is read for: the study's own keys. Its arms
+#: are not read back (their form differs from a plan's), so they are not compared after it.
+REVISED_FIELDS = ("metrics", "replicates")
+REVISION_CHANGED_NEXT = (
+    "; this plan revises this chat's previous draft of the case (previous_draft): state "
+    "every change in changed_from_previous to the user (a metric dropped or added, the "
+    "replicates, an arm or variant), and never call it the same design"
+)
+REVISION_SAME_NEXT = "; it keeps the previous draft's (previous_draft) {}"
+
+
+def _revised_study(text: str) -> dict[str, Any]:
+    """Return a revised study draft's metrics and replicates, for its next plan (#315)."""
+    try:
+        study = tomllib.loads(text).get("study")
+    except tomllib.TOMLDecodeError:
+        return {}
+    if not isinstance(study, dict):
+        return {}
+    found = {k: study[k] for k in REVISED_FIELDS if k in study}
+    return {"study": found} if found else {}
+
+
+def _plan_record(
+    case: str,
+    metrics_given: bool,
+    metrics: Sequence[str],
+    replicates: int,
+    methods: Mapping[str, Any],
+    variants: Sequence[Mapping[str, Any]],
+    simulator: str | None,
+) -> dict[str, Any]:
+    """Return what a plan's ``draft`` event keeps of it, in JSON's own types (#315).
+
+    ``metrics_given``: whether the metrics were given (by the model, or kept from a draft
+    where they were), not the defaults: only given ones are carried to the next plan.
+    ``variants``: each variant's name and patch (a reworded rationale is no change);
+    ``simulator``: as the study resolves it, or ``None`` where a study has none (left out).
+    """
+    record: dict[str, Any] = json.loads(json.dumps({
+        "case": case, "metrics_given": metrics_given, "metrics": list(metrics),
+        "replicates": replicates, "methods": methods, "variants": list(variants),
+        **({"simulator": simulator} if simulator is not None else {}),
+    }, default=str))  # fmt: skip
+    return record
+
+
+def _plan_changes(
+    previous: Mapping[str, Any], current: Mapping[str, Any]
+) -> tuple[dict[str, Any], list[str]]:
+    """Return how a plan differs from the previous plan of its case, and what was compared.
+
+    Metrics as those dropped and added (their order is no change); the rest as before and
+    after. A field one of them does not know (the arms after a revision by hand) is not
+    compared (#315).
+    """
+    changes: dict[str, Any] = {}
+    compared: list[str] = []
+    for name in PLAN_FIELDS:
+        if name not in current or name not in previous:
+            continue
+        compared.append(name)
+        before, after = previous[name], current[name]
+        if name == "metrics":
+            dropped = [m for m in before if m not in after]
+            added = [m for m in after if m not in before]
+            if dropped or added:
+                changes[name] = {"dropped": dropped, "added": added}
+        elif json.dumps(before, sort_keys=True) != json.dumps(after, sort_keys=True):
+            changes[name] = {"before": before, "after": after}
+    return changes, compared
+
 
 #: Folders find_cases never enters: run output, not cases.
 _NOT_CASES = frozenset({"runs", "simulations", "checkpoints", "predictions", "report",
@@ -3891,8 +4081,15 @@ def _comparison(
         "from the same prior ensemble (paired); replicate 0 keeps the case's own seed",
         "note": "report these settings as they are; 'none' means not used (e.g. no "
         "localization), 'the plugin's default' an option left out: its value is in "
-        "'defaults'; 'not an option of <plugin>' an option that arm's method or strategy "
-        "does not have (another arm's), so it neither applies nor has a default there; "
+        # #313: "the only difference beyond the strategy you asked for is those per-plugin
+        # default options" made the planner's choice read as the user's. Early in the note,
+        # which a long plan's result shortens from its end.
+        "'defaults'; the options in 'defaults' were left out by you, not by the user (unless "
+        "the user's messages asked for them): call them your choice ('I left each "
+        "strategy's other options at their defaults'), never part of what the user asked "
+        "for; settings inherited from the case are the case's; 'not an option of "
+        "<plugin>' an option that arm's method or strategy does not have (another arm's), "
+        "so it neither applies nor has a default there; "
         "'not set: the method's own default, <plugin> (...)' a section the method chooses "
         "itself: that plugin with the option values it runs with (name them; #260), its "
         "entries pointing there ('(see method.damping)'), or the bare words when it cannot "
