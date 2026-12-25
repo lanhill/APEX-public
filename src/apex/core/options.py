@@ -20,7 +20,7 @@ its other keys must hold no string.
 """
 
 import typing
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -109,3 +109,55 @@ def holds_text(value: object) -> bool:
     if isinstance(value, list | tuple | set | frozenset):
         return any(holds_text(v) for v in value)
     return False
+
+
+def map_strings(
+    options: Mapping[str, Any],
+    roles: Mapping[str, Role | None],
+    change: "Callable[[str, str, Role | None], str]",
+) -> dict[str, Any]:
+    """Return ``options`` with their strings passed through ``change(key, text, role)``.
+
+    By the options' declarations: a :func:`mapping`'s keys (in a mapping or a sequence of
+    them) by their own roles, every string of another declared option by its role. An
+    undeclared option's string is passed only when it is the value itself (with role
+    ``None``); its nested strings are left as they are (resolved by no one, and refused as
+    undeclared under a ``[policy]``: declare them). ``key`` is dotted, with list positions
+    (``stations.file``, ``table[1].file``), so every string has a key of its own. A
+    ``[policy]`` names the same strings without positions (``table.file``): it judges a
+    value whatever its position, as tool clients' overrides are compared by name and value.
+    """
+    return {
+        key: _mapped(value, roles.get(key), key, change, True) for key, value in options.items()
+    }
+
+
+def _mapped(
+    value: object,
+    role: Role | None,
+    key: str,
+    change: "Callable[[str, str, Role | None], str]",
+    top: bool,
+) -> object:
+    if role is None:
+        return change(key, value, None) if top and isinstance(value, str) else value
+    if role.kind == "mapping":
+        if isinstance(value, Mapping):
+            return {
+                k: _mapped(v, role.keys.get(str(k)), f"{key}.{k}", change, False)
+                for k, v in value.items()
+            }
+        if isinstance(value, list | tuple):
+            return type(value)(
+                _mapped(v, role, f"{key}[{i}]", change, top) for i, v in enumerate(value)
+            )
+        return value
+    if isinstance(value, str):
+        return change(key, value, role)
+    if isinstance(value, Mapping):
+        return {k: _mapped(v, role, key, change, False) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return type(value)(
+            _mapped(v, role, f"{key}[{i}]", change, False) for i, v in enumerate(value)
+        )
+    return value

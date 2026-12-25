@@ -2,7 +2,7 @@
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -86,7 +86,15 @@ def validate_history_match(
             return Validation(
                 valid=False, errors=[f"prior variables have different ensemble sizes: {sizes}"]
             )
-    planned = plan(resolved, run, store)
+    said: list[str] = []
+    if run.workflow.surrogate is not None:
+        from apex.services import surrogates
+
+        try:
+            said = surrogates.prior_notes(resolved, run.workflow.layout, run.workflow.surrogate)
+        except ApexError as error:
+            return Validation(valid=False, errors=[str(error)])
+    planned = plan(resolved, run, store, said)
     section = resolved.surrogate
     if (
         section is not None
@@ -114,8 +122,16 @@ NOISE_FREE_WARNING = (
 )
 
 
-def plan(config: HistoryMatchConfig, run: "composition.Run", store: RunStore | None) -> RunPlan:
-    """Return the cost of a built run (see :class:`~apex.domain.services.RunPlan`)."""
+def plan(
+    config: HistoryMatchConfig,
+    run: "composition.Run",
+    store: RunStore | None,
+    prior_notes: Sequence[str] = (),
+) -> RunPlan:
+    """Return the cost of a built run (see :class:`~apex.domain.services.RunPlan`).
+
+    ``prior_notes``: what its prior gives to warn of (``surrogates.prior_notes``).
+    """
     warnings: list[str] = []
     members = config.prior.ensemble_size
     generator = config.prior.generator
@@ -181,6 +197,8 @@ def plan(config: HistoryMatchConfig, run: "composition.Run", store: RunStore | N
                 "counted with the simulator runs"
             )
         if forecasting is not None:
+            warnings += [*forecasting.notes, *prior_notes]
+            warnings += surrogates.geophysics_notes(config, forecasting.original, ensemble)
             original = forecasting.original
             surrogate = f"{original.manifest.plugin} {original.identity[:12]}"
     options = config.simulator.options

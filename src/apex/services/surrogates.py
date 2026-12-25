@@ -38,7 +38,8 @@ import os
 import re
 import shutil
 import tomllib
-from collections.abc import Callable, Collection, Mapping, Sequence
+import zipfile
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, TypedDict
@@ -87,6 +88,7 @@ from apex.core.simulation import (
     CaseFileSimulator,
     Executor,
     FieldOperator,
+    GeophysicalForwardModel,
     ModelErrorModel,
     SeriesRequest,
     Simulator,
@@ -94,19 +96,24 @@ from apex.core.simulation import (
     match_vectors,
 )
 from apex.core.surrogates import (
+    SURROGATE_REQUIREMENTS,
     AdaptiveDesign,
     BuiltinDesign,
     CoarseCorrectedSurrogate,
     EarlyStartSurrogate,
-    FieldSurrogate,
+    LimitedFields,
     RefitOptions,
     SurrogateModel,
+    WorkflowRefuser,
     capabilities_of,
+    predicts_fields,
     refusal,
 )
 from apex.core.warn_once import once_per_operation
 from apex.domain.case_state import (
     DEFAULT_BYTES_PER_VALUE,
+    ReferencePack,
+    StateAt,
     parse_state_times,
     state_output_bytes,
 )
@@ -137,6 +144,7 @@ from apex.domain.surrogate import (
     TrainingDomain,
     field_time_position,
     key_document,
+    one_value_each,
     time_position,
 )
 from apex.services import composition
@@ -153,6 +161,13 @@ from apex.services.plugins import check_options, option_roles
 from apex.simulation.deck import deck_layout, restart_schedule
 from apex.simulation.geophysics import GeophysicsSimulator
 from apex.simulation.model_error import ModelErrorSimulator
+from apex.simulation.predicted_case import SATURATION_NAMES
+from apex.simulation.reference_pack import (
+    collect_pack,
+    has_record,
+    recorded_runs,
+    snapshot_states,
+)
 from apex.simulation.sensitivity import SensitivityRun
 from apex.simulation.state_fields import (
     ACTIVITY_COMPLETE,
@@ -179,21 +194,27 @@ from apex.storage.surrogate_directory import (
     FOLDS_RECORD,
     GATE,
     MODEL,
+    PACK_RECORD,
     SNAPSHOTS,
     SUMMARY,
     StoredDesign,
     SurrogateDirectory,
+    constant_snapshot_inputs,
     load_snapshots,
     snapshots_digest,
 )
 from apex.storage.surrogate_files import (
     cost_path,
     read_cost,
+    read_reference_pack,
     read_surrogate,
     write_cost,
     write_surrogate,
 )
+from apex.workflows.geophysics import GeophysicsModel
+from apex.workflows.history_matching import RandomStreams
 from apex.workflows.parameterization import PropertyMap, parameterized
+from apex.workflows.predicted_geophysics import PredictedGeophysics, is_constant_value
 from apex.workflows.prediction import PredictionSurrogate
 from apex.workflows.simulated_objective import SimulatedObjective
 from apex.workflows.surrogate import (
@@ -510,26 +531,38 @@ def stack_provenance(
     options = json.loads(case.simulator.model_dump_json())["options"]
     template = case.simulator.options.get("deck_template_file")
     version = getattr(simulator, "version", None)
-    # An optimization has neither section: its case digest is that of an empty document.
-    document = (
-        json.loads(
-            case.model_copy(update={"model_error": None}).model_dump_json(
-                include={"geophysics", "model_error"}
-            )
-        )
-        if isinstance(case, HistoryMatchConfig)
-        else {}
-    )
     left_out = isinstance(case, HistoryMatchConfig) and case.model_error is not None
     return SnapshotProvenance(
         simulator=case.simulator.name,
         simulator_version=None if not callable(version) else _version(version),
         options_digest=_digest(_with_contents(options)),
         deck_digest=None if template is None else tree_hash(Path(str(template)).parent),
-        case_digest=_digest(_with_contents(document)),
+        case_digest=case_digest(case),
         apex_commit=code_version()["commit"],
         model_error_left_out=left_out,
     )
+
+
+def case_digest(case: HistoryMatchConfig | OptimizationConfig, *, geophysics: bool = True) -> str:
+    """Return a stack's ``case_digest`` (:func:`stack_provenance`).
+
+    ``geophysics=False`` leaves ``[geophysics]`` out, as ``[model_error]`` always is: the
+    digest of a run whose ``[geophysics]`` data a surrogate's predicted fields give, which
+    the surrogate (built on the flow stack alone) is compared with.
+    """
+    # An optimization has neither section: its case digest is that of an empty document.
+    if not isinstance(case, HistoryMatchConfig):
+        return _digest(_with_contents({}))
+    update: dict[str, object] = {"model_error": None}
+    if not geophysics:
+        update["geophysics"] = None
+    elif case.geophysics is not None:
+        # Read only on predicted fields, so no part of what the deck's runs give.
+        update["geophysics"] = case.geophysics.model_copy(update={"static_from_state": {}})
+    document = json.loads(
+        case.model_copy(update=update).model_dump_json(include={"geophysics", "model_error"})
+    )
+    return _digest(_with_contents(document))
 
 
 def _version(version: Callable[[], object]) -> str | None:
@@ -726,6 +759,13 @@ def _input_layout(layout: StateLayout, properties: PropertyMap) -> StateLayout:
     )  # fmt: skip
 
 
+def _input_sizes(config: HistoryMatchConfig, layout: StateLayout | None) -> dict[str, int]:
+    """Return the values a case's deck reads, by name, with their sizes."""
+    layout = composition.build_layout(config) if layout is None else layout
+    properties = PropertyMap(composition.build_parameterizations(config), layout)
+    return {v.name: v.size for v in _input_layout(layout, properties).variables}
+
+
 def case_keys(
     case: HistoryMatchConfig | OptimizationConfig, outputs: object
 ) -> tuple[tuple[DataKey, ...], NDArray[np.float64] | None]:
@@ -815,6 +855,7 @@ def surrogate_case(
     connectivity_file: Path | None = None,
     record: Callable[[Simulator, Executor], Simulator] | None = None,
     derived: DerivedData | None = None,
+    reference_pack: bool | None = False,
 ) -> SurrogateCase:
     """Compose the stack a build (or a check) runs, from the case's configuration.
 
@@ -833,6 +874,8 @@ def surrogate_case(
     cell graph for a plugin with ``uses_connectivity``, with or
     without fields (:func:`_cell_graph_stack`), ``None``: not written. ``derived`` is the
     field-response data computed from ``fields`` (:func:`derived_data`), not among ``keys``.
+    ``reference_pack`` is ``[case]``'s: whether the runs whose fields are read are recorded
+    for the model's reference pack (``None``: when they can be).
 
     Raises
     ------
@@ -892,6 +935,9 @@ def surrogate_case(
             if derived is not None:
                 named["operators"] = derived.operators
             named["activity_dir"] = Path(output_dir) / ACTIVE_CELLS
+            if reference_pack is not False:
+                named["pack_dir"] = Path(output_dir) / PACK_RECORD
+                named["pack_required"] = reference_pack is True
             inner, cells, per_value = _field_stack(
                 case, inner, fields, field_times, field_cells, field_plugin, **named,
             )  # fmt: skip
@@ -1015,6 +1061,8 @@ class _FieldStackOptions(TypedDict, total=False):
     connectivity_file: Path
     operators: Mapping[str, FieldOperator]
     activity_dir: Path
+    pack_dir: Path
+    pack_required: bool
 
 
 @dataclass(frozen=True)
@@ -1216,6 +1264,8 @@ def _field_stack(
     connectivity_file: Path | None = None,
     operators: Mapping[str, FieldOperator] | None = None,
     activity_dir: Path | None = None,
+    pack_dir: Path | None = None,
+    pack_required: bool = False,
 ) -> tuple[Simulator, int, float | None]:
     """Return the stack that also answers the state fields' keys, and the fields' size.
 
@@ -1235,13 +1285,15 @@ def _field_stack(
     ``region`` names the region of a multi-region case (``[case] field_region``), passed to
     the writer and the reader; a simulator without a writer has one region and refuses it.
     ``connectivity_file`` is handed to the snapshots when the reader gives its
-    ``connectivity``, else dropped.
+    ``connectivity``, else dropped. ``pack_dir`` records the runs for
+    the reference pack when the reader gives corner geometry and the times are dates.
 
     Raises
     ------
     ConfigError
         If the case has ``[geophysics]`` (its field keys would clash), the times are neither
-        dates nor seconds, a region is refused, or the cells cannot be known.
+        dates nor seconds, a region is refused, the cells cannot be known, or a reference
+        pack is required (``pack_required``) and the simulator's results cannot give one.
     """
     if case.geophysics is not None:
         raise ConfigError(
@@ -1276,6 +1328,8 @@ def _field_stack(
             fields, times, output.cells, reader, structured=structured, region=region,
             connectivity_file=_connectivity_target(reader, connectivity_file),
             operators=operators, activity_dir=activity_dir,
+            pack_dir=_pack_target(reader, pack_dir, moments, region, required=pack_required),
+            pack_required=pack_required,
         )  # fmt: skip
         per_value = output.bytes_per_value or DEFAULT_BYTES_PER_VALUE
         return GeophysicsSimulator(simulator, model), output.cells, per_value
@@ -1326,6 +1380,8 @@ def _field_stack(
             fields, times, total, reader, structured=structured,
             connectivity_file=_connectivity_target(reader, connectivity_file),
             operators=operators, activity_dir=activity_dir,
+            pack_dir=_pack_target(reader, pack_dir, moments, region, required=pack_required),
+            pack_required=pack_required,
         )  # fmt: skip
         # A restart holds the active cells only; ACTNUM, where the template states it plainly.
         # At least one cell: the estimate's bytes per value must stay positive.
@@ -1336,6 +1392,11 @@ def _field_stack(
         raise ConfigError(
             f"[case] fields with the {case.simulator.name!r} simulator, which has no restart "
             "files: give field_cells, and the simulator must answer the field keys itself"
+        )
+    if pack_required:
+        raise ConfigError(
+            f"{_NO_PACK}: the {case.simulator.name!r} simulator's runs leave no files to read "
+            "the grid and static arrays from"
         )
     return simulator, int(cells), None
 
@@ -1429,6 +1490,138 @@ def _connectivity_target(reader: CaseStateReaderFactory, target: Path | None) ->
         )
         return None
     return target
+
+
+_NO_PACK = "[case] reference_pack = true cannot be kept"
+
+
+def _pack_target(
+    reader: CaseStateReaderFactory,
+    target: Path | None,
+    moments: Sequence[StateAt],
+    region: str | None,
+    *,
+    required: bool,
+) -> Path | None:
+    """Return ``target`` when the runs can give a reference pack.
+
+    Raises
+    ------
+    ConfigError
+        If they cannot and one is ``required``.
+    """
+    if target is None:
+        return None
+    problem = None
+    if "corner_geometry" not in frozenset(getattr(reader, "capabilities", ())):
+        problem = "the simulator's results give no corner-point grid"
+    elif region is not None:
+        problem = "it is of a case with one region (field_region is given)"
+    elif not all(isinstance(t, dt.date) for t in moments):
+        problem = "field_times must be dates"
+    if problem is None:
+        return target
+    if required:
+        raise ConfigError(f"{_NO_PACK}: {problem}")
+    logger.info("the surrogate keeps no reference pack: %s", problem)
+    return None
+
+
+def _collected_pack(
+    config: SurrogateConfig,
+    directory: SurrogateDirectory,
+    case: SurrogateCase,
+    snapshots: SnapshotSet,
+) -> ReferencePack | None:
+    """Return the reference pack of ``snapshots``' runs, ``None`` if there is none (logged).
+
+    Raises
+    ------
+    ConfigError
+        If the runs give none and ``[case] reference_pack = true``.
+    """
+    wanted = config.case.reference_pack
+    if not case.fields or wanted is False:
+        return None
+    record = directory.path / PACK_RECORD
+    recorded = has_record(record)  # else no digests are computed for nothing
+    runs = snapshot_states(snapshots.fields, snapshots.field_times) if recorded else ()
+    found = collect_pack(record, case.field_times, runs)
+    if found.pack is None:
+        if wanted:
+            raise ConfigError(
+                f"{_NO_PACK}: {found.reason}. The runs are kept: build again in this folder "
+                "without reference_pack (its [geophysics] data then need the simulator)"
+            )
+        # Had the model one before (a changed file, its runs' record gone), a history match
+        # that used it now cannot run: said aloud, not as a build that never had one.
+        lost = _names_a_pack(directory)
+        logger.log(
+            logging.WARNING if lost else logging.INFO,
+            "no reference pack%s: %s", ", which the earlier model had" if lost else "",
+            found.reason,
+            extra={"event": "surrogate_reference_pack", "kept": False, "reason": found.reason},
+        )  # fmt: skip
+        return None
+    pack = dataclasses.replace(
+        found.pack,
+        inputs=tuple(snapshots.inputs),
+        constant_inputs={
+            name: np.ascontiguousarray(values[:, 0])
+            for name, values in snapshots.inputs.items()
+            if one_value_each(values)  # as the manifest records them
+        },
+    )
+    logger.info(
+        "reference pack kept",
+        extra={"event": "surrogate_reference_pack", "kept": True,
+               "static": sorted(found.pack.statics), "differing": list(found.pack.differing),
+               "initial": sorted(found.pack.initial),
+               "constant_inputs": list(pack.constant_inputs)},
+    )  # fmt: skip
+    return pack
+
+
+def _names_a_pack(directory: SurrogateDirectory) -> bool:
+    """Whether the build's present model, if any, names a reference pack."""
+    try:
+        return bool(json.loads(directory.model.read_bytes()).get("reference_pack"))
+    except (OSError, ValueError):
+        return False
+
+
+def _copy_pack_record(source: Path, target: Path) -> None:
+    """Copy the runs' record for a reference pack beside snapshots; replaces another one."""
+    if not has_record(source) or source.resolve() == target.resolve():
+        return
+    temporary = target.with_name(f".{target.name}.tmp")
+    shutil.rmtree(temporary, ignore_errors=True)
+    # Without the files a running build is still writing (their names start with a dot).
+    shutil.copytree(source, temporary, ignore=shutil.ignore_patterns(".*"))
+    if target.is_dir():
+        shutil.rmtree(target)
+    temporary.replace(target)
+
+
+def _pack_record_part(config: SurrogateConfig) -> dict[str, object]:
+    """Return what a build's reference pack adds to its fit's fingerprint, or nothing.
+
+    ``[case] reference_pack`` when given, and for chosen runs their record's content (beside
+    the snapshot file, or once that is gone the build's own copy): another record is another
+    pack, so another model. Other builds keep their fingerprints.
+    """
+    part: dict[str, object] = {}
+    if config.case.reference_pack is not None:
+        part["reference_pack"] = config.case.reference_pack
+    snapshots, output = config.design.snapshots_file, config.surrogate.output_dir
+    if snapshots is None or not config.case.fields or config.case.reference_pack is False:
+        return part
+    for folder in (snapshots.parent / PACK_RECORD, output and output / PACK_RECORD):
+        if folder is not None and has_record(folder):
+            files = sorted([*folder.glob("run_*.json"), *folder.glob("*.npz")])
+            part["pack_record"] = _digest({p.name: provenance.file_hash(p) for p in files})
+            break
+    return part
 
 
 def _cell_graph_stack(
@@ -3072,6 +3265,7 @@ def _fit_fingerprint(config: SurrogateConfig) -> str:
             _case_config(config.case.config_file), config.case.outputs
         )
     document |= _cell_graph_part(config)
+    document |= _pack_record_part(config)
     return _digest(document)
 
 
@@ -3168,6 +3362,9 @@ def plan_build(config: SurrogateConfig) -> SurrogateBuildPlan:
         purpose = _purpose_problem(config, case_config)
         if purpose is not None:
             problems.append(purpose)
+        fields = _fields_problem(config)
+        if fields is not None:
+            problems.append(fields)
     except (ConfigError, PluginError) as error:
         problems.append(str(error))
     except (TypeError, ValueError) as error:  # e.g. a response objective's options
@@ -3395,6 +3592,29 @@ def _purpose_problem(
     )
 
 
+def _fields_problem(config: SurrogateConfig) -> str | None:
+    """Return why the plugin, as its options make it, cannot predict the build's fields.
+
+    Asked before any run, for the fit would refuse them after. A class without
+    ``predict_fields`` is :func:`design_plan`'s to refuse; a plugin that is not installed, or
+    refuses its options, is left to the checks that say so (as :func:`_purpose_problem`).
+    """
+    if not (config.case.fields or _has_responses(config)):
+        return None
+    try:
+        factory = surrogate_models.factory(config.surrogate.model)
+        model = surrogate_models.create(config.surrogate.model, **config.surrogate.options)
+    except (PluginError, ImportError, TypeError, ValueError, ConfigError, OSError):
+        return None
+    if not callable(getattr(factory, "predict_fields", None)) or predicts_fields(model):
+        return None
+    return (
+        f"[case] fields{_RESPONSES_TOO if _has_responses(config) else ''}: the surrogate "
+        f"{config.surrogate.model!r} predicts no fields with its [surrogate] options: "
+        "change them (an option such as outputs), or remove fields"
+    )
+
+
 def _build_case(
     config: SurrogateConfig,
     loaded: tuple[
@@ -3425,7 +3645,7 @@ def _build_case(
         output_dir=config.surrogate.output_dir, coarse=config.coarse,
         fields=outputs.fields, field_times=outputs.field_times, derived=outputs.derived,
         field_cells=config.case.field_cells, field_plugin=config.surrogate.model,
-        field_region=config.case.field_region,
+        field_region=config.case.field_region, reference_pack=config.case.reference_pack,
         # the first run's cells and faces, for a plugin that takes them
         # (chosen runs have theirs beside their file: _copy_connectivity).
         connectivity_file=(
@@ -3736,8 +3956,32 @@ def _run_adaptive(
         )  # fmt: skip
 
 
-def _model_files(directory: SurrogateDirectory) -> tuple[Path, Path]:
-    return directory.model, directory.model.with_suffix(".npz")
+def _model_files(directory: SurrogateDirectory) -> tuple[Path, ...]:
+    """Return the files a build's model needs: without one of them it is fitted again."""
+    files = (directory.model, directory.model.with_suffix(".npz"))
+    try:
+        pack = json.loads(directory.model.read_bytes()).get("reference_pack")
+    except (OSError, ValueError):  # no model yet, or a damaged one, which its reader refuses
+        return files
+    return files if not pack else (*files, directory.model.with_name(Path(pack["file"]).name))
+
+
+def _model_intact(directory: SurrogateDirectory) -> bool:
+    """Whether a build's model has all its files, its reference pack unchanged.
+
+    The pack is read only when a run needs it, so a changed one would otherwise be found
+    there, and building again would not mend it.
+    """
+    if not all(f.is_file() for f in _model_files(directory)):
+        return False
+    try:
+        pack = json.loads(directory.model.read_bytes()).get("reference_pack")
+    except (OSError, ValueError):  # a damaged manifest: its reader refuses it
+        return True
+    if not pack:
+        return True
+    stored = directory.model.with_name(Path(pack["file"]).name)
+    return bool(provenance.file_hash(stored) == pack["sha256"])
 
 
 def _calibration_digest(design: StoredDesign) -> str:
@@ -3927,6 +4171,9 @@ def _build(
         # Only an optimization's responses are a build for a workflow (_purpose_problem).
         purpose = _purpose_problem(config, _case_config(config.case.config_file))
         problems = [] if purpose is None else [purpose]
+    if not problems and not runs_only:  # a bank of runs is fitted by others
+        fields = _fields_problem(config)
+        problems = [] if fields is None else [fields]
     if problems:
         done = _completed_build(directory, config)
         if done is not None:
@@ -3966,7 +4213,6 @@ def _build(
     )  # fmt: skip
     state = directory.read_state()
     fit_key = _fit_fingerprint(config)
-    model_files = _model_files(directory)
     lenient = _lenient_count(config, case)
     if (
         state.get("complete")
@@ -3976,11 +4222,11 @@ def _build(
         saved = directory.read_json(SUMMARY)
         # A complete build whose model files are gone (deleted, say, to drop a model a
         # changed format cannot read) is fitted again on the runs it made.
-        if saved is not None and all(f.is_file() for f in model_files):
+        if saved is not None and _model_intact(directory):
             return BuildResult(directory.path, SurrogateBuildSummary.model_validate(saved))
         if saved is not None:
             logger.info(
-                "surrogate model files missing; refitting on the runs made",
+                "surrogate model files missing or changed; refitting on the runs made",
                 extra={"event": "surrogate_refit_missing_model"},
             )
     plan = design_plan(config)
@@ -3999,6 +4245,23 @@ def _build(
         directory.save_design(design, case.input_layout)
         _copy_connectivity(config, directory)
         _copy_activity(config, directory)
+        assert config.design.snapshots_file is not None
+        _copy_pack_record(
+            config.design.snapshots_file.parent / PACK_RECORD, directory.path / PACK_RECORD
+        )
+    # Known before any other run: a chosen bank has no record, or this folder's successful
+    # runs more than it.
+    needed = (
+        1
+        if config.design.plan == SNAPSHOTS_PLAN
+        else sum(run.ok for run in directory.journal().values())
+    )
+    if config.case.reference_pack and recorded_runs(directory.path / PACK_RECORD) < needed:
+        raise ConfigError(
+            f"{_NO_PACK}: the runs of {config.design.snapshots_file or directory.path} were "
+            "made without a record for it (by an earlier version, or with reference_pack = "
+            "false), or two of them are identical: make them again in another folder"
+        )
     if design is None:
         if isinstance(plan, BuiltinDesign):
             design = draw_design(config, case, streams["design"], counted)
@@ -4239,6 +4502,9 @@ def _build(
             values, plan_provenance, failed_ids, coarse_values, coarse_only, calibration,
         )  # fmt: skip
     directory.save_snapshots(everything)
+    pack = None
+    if not runs_only or config.case.reference_pack:  # before the fit, which may take hours
+        pack = _collected_pack(config, directory, case, everything)
     if runs_only:
         summary = _summary(config, design, case, failed, 0, simulator_runs).model_copy(update={
             "runs_only": True, "calibration_fallback": fallback,
@@ -4320,7 +4586,12 @@ def _build(
             for name, values in everything.inputs.items()
             if name in _control_inputs(case)
         },
+        # Not recorded for an optimization's build (revision 13): earlier code refuses the
+        # field, and one realization is a constant input of most of them. A prediction with
+        # such a model reads them from its snapshots (revision 14).
+        inputs=None if case.optimization else everything.inputs,
         validation=fitted.validation,
+        reference_pack=pack,
     )
     directory.write_json(GATE, json.loads(fitted.gate.model_dump_json()))
     if fitted.validation is not None:
@@ -4521,6 +4792,68 @@ def build_summary(path: Path) -> SurrogateBuildSummary:
     return SurrogateBuildSummary.model_validate(content)
 
 
+def finished_runs(config: SurrogateConfig) -> SnapshotSet:
+    """Return the runs a build has made so far, before its design is complete.
+
+    The inputs, outputs and fields ``snapshots.npz`` will hold of them; the provenance is
+    this program's, as the build's own is only written at its end. Coarse and calibration
+    runs are left out. The build's folder is read, never written, and may still be running:
+    a run counts from the moment its file is saved, journalled or not (as a resume counts it).
+
+    Raises
+    ------
+    ConfigError
+        If the build has no design yet or no finished run, or its runs hold another number
+        of values than the configuration's keys and fields.
+    """
+    assert config.surrogate.output_dir is not None
+    path = config.surrogate.output_dir
+    directory = SurrogateDirectory(path)
+    design = directory.load_design() if SurrogateDirectory.holds_build(path) else None
+    if design is None:
+        raise ConfigError(f"{path} holds no surrogate build with a design")
+    case = _build_case(config)
+    ids = [*design.held_out_ids, *design.training_ids]
+    journal = directory.journal()
+    values, failed = {}, []
+    for member in (int(m) for m in ids):
+        saved = directory.load_member(member)
+        if saved is not None:
+            values[member] = saved[0]
+        elif member in journal and not journal[member].ok:
+            failed.append(member)
+    if not values:
+        raise ConfigError(f"{path} has no finished run yet")
+    if any(v.shape != (len(case.run_keys),) for v in values.values()):
+        raise ConfigError(f"the runs in {path} are not of its configuration's keys and fields")
+    return _snapshot_set(
+        case, ids,
+        {k: np.concatenate([design.held_out[k], design.training[k]], axis=1)
+         for k in design.held_out},
+        values,
+        case.provenance.model_copy(update={"plan": design.plan, "seed": config.surrogate.seed}),
+        sorted(failed),
+    )  # fmt: skip
+
+
+def copy_geometry(source: Path, target: Path) -> None:
+    """Copy the mesh, cell graph, active cells and reference-pack record beside a build's runs.
+
+    For snapshots kept elsewhere than their build: a later build of them (plan
+    ``snapshots``) looks for these files beside the snapshot file.
+    """
+    target.mkdir(parents=True, exist_ok=True)
+    if (source / FIELDS_CONNECTIVITY).is_file():
+        shutil.copyfile(source / FIELDS_CONNECTIVITY, target / FIELDS_CONNECTIVITY)
+    if (source / ACTIVE_CELLS).is_dir():
+        # Without the files a running build is still writing (their names start with a dot).
+        shutil.copytree(
+            source / ACTIVE_CELLS, target / ACTIVE_CELLS, dirs_exist_ok=True,
+            ignore=shutil.ignore_patterns(".*"),
+        )  # fmt: skip
+    _copy_pack_record(source / PACK_RECORD, target / PACK_RECORD)
+
+
 # ------------------------------------------------------------------------------- checks
 
 
@@ -4665,7 +4998,8 @@ def check_surrogate(
     Raises
     ------
     ConfigError
-        If the model, its snapshots or the case cannot be read, the case's stack is not the
+        If the model, its snapshots or the case cannot be read, the model refuses members it
+        was not built on (``core.surrogates.WorkflowRefuser``), the case's stack is not the
         model's, or too few members are new to the model.
     WorkflowError
         If fewer than ``min_success_fraction`` of the runs succeed.
@@ -4676,6 +5010,11 @@ def check_surrogate(
         raise ConfigError("min_success_fraction must be in (0, 1] and min_inside in [0, 1]")
     loaded = load_surrogate(Path(model_path))
     manifest = loaded.manifest
+    if isinstance(loaded.model, WorkflowRefuser):
+        # Before any run: a model with fields for its own members only fails on every new one.
+        reason = loaded.model.refuses_workflow("check", tuple(manifest.fields))
+        if reason is not None:
+            raise ConfigError(f"the surrogate {model_path} cannot be checked on new runs: {reason}")
     coarse_section = None
     if isinstance(loaded.model, CoarseCorrectedSurrogate):
         if manifest.coarse is None or manifest.provenance.coarse is None:
@@ -4879,7 +5218,7 @@ def check_surrogate(
             kinds = {d.datatype: d.kind for d in (manifest.gate.datatypes if manifest.gate else [])
                      if d.kind is not None}  # fmt: skip
             fields = None
-            if case.fields and isinstance(loaded.model, FieldSurrogate):
+            if case.fields and predicts_fields(loaded.model):
                 names = tuple(sorted(gated.fields))
                 rebuilt = loaded.model.predict_fields(gated.inputs, names, gated.field_times)
                 fields = {n: (np.asarray(rebuilt[n]), gated.fields[n]) for n in names}
@@ -5151,12 +5490,15 @@ def active_model(
     *,
     extrapolate: bool = False,
     responses: Mapping[str, FieldOperator] | None = None,
+    geophysics: GeophysicalForwardModel | None = None,
 ) -> ActiveModel:
     """Load a model as a run forecasts with it: a :class:`SurrogateSimulator` and its files.
 
     ``extrapolate``: answer members outside the domain (a history match's ``outside =
     "surrogate"``); keys, fields and times outside it are refused either way. ``responses``:
-    the run's ``[[field_responses]]`` operators, applied to the model's fields.
+    the run's ``[[field_responses]]`` operators, applied to the model's fields;
+    ``geophysics``: the forward model of ``[geophysics]`` data computed from them
+    (:func:`predicted_geophysics`).
 
     Raises
     ------
@@ -5171,28 +5513,1001 @@ def active_model(
         loader=functools.partial(fitted_model, str(Path(path).resolve()), loaded.identity),
         guard=refuse_keys_outside if extrapolate else refuse_outside,
         responses=responses,
+        geophysics=geophysics,
     )
     return ActiveModel(Path(path), loaded.identity, loaded.manifest, simulator)
+
+
+def reference_pack(model_file: Path) -> ReferencePack | None:
+    """Return the reference pack a field surrogate was built with, or ``None``.
+
+    The deck runs' grid, units, shared static arrays and initial state that a predicted
+    case reads (``[case] reference_pack`` of its build).
+
+    Raises
+    ------
+    ConfigError
+        If the model names one that is missing or is not the one it records.
+    """
+    return read_reference_pack(Path(model_file))
+
+
+@dataclass(frozen=True)
+class GeophysicsDecision:
+    """Whether a run's ``[geophysics]`` data come from its surrogate's fields.
+
+    Attributes
+    ----------
+    model
+        ``[geophysics]``' forward model when they do (the model does not answer them
+        itself); ``None`` when there are none, or the model answers all of them.
+    refusal
+        Why the model cannot give them, raised only after the model's own refusals
+        (:func:`refuse_model`), so that a model refused anyway is refused for that.
+    """
+
+    model: GeophysicsModel | None = None
+    refusal: str | None = None
+
+
+def fields_geophysics(
+    config: HistoryMatchConfig,
+    original: ActiveModel,
+    observations: ObservationSet,
+    model: GeophysicsModel | None = None,
+) -> GeophysicsDecision:
+    """Decide whether ``[geophysics]``' data are to come from the surrogate's fields.
+
+    No model without ``[geophysics]``, and when the model answers every observed
+    ``[geophysics]`` datum itself (built on a stack with ``[geophysics]``): such a model is
+    used as before. ``model``: the deck stack's forward model, if built already (else it is
+    built here, :func:`composition.build_geophysics`). Refusals are returned, not raised
+    (:class:`GeophysicsDecision`): the model answers some of the data and not others, or
+    predicts neither the data nor state fields, or predicts from companion runs.
+    """
+    if config.geophysics is None:
+        return GeophysicsDecision()
+    if model is None:
+        model = composition.build_geophysics(config)
+    assert model is not None  # [geophysics] is configured
+    keys = [k for k in observations.keys if model.owns(k)]
+    own = set(original.domain.keys)
+    trained = [k for k in keys if k in own]
+    if len(trained) == len(keys):
+        return GeophysicsDecision()
+    name = original.path
+    if trained:
+        # Its own answers were gated; computed ones would silently replace them.
+        untrained = [k for k in keys if k not in own]
+        return GeophysicsDecision(
+            model,
+            f"the surrogate {name} was trained on {len(trained)} of the [geophysics] data "
+            f"(e.g. {', '.join(str(k) for k in trained[:3])}) and not on {len(untrained)} "
+            f"(e.g. {', '.join(str(k) for k in untrained[:3])}): it must answer all of them "
+            "itself, or none (then they are computed from its predicted fields)",
+        )
+    fitted = original.model
+    if isinstance(fitted, EarlyStartSurrogate | CoarseCorrectedSurrogate):
+        return GeophysicsDecision(
+            model,
+            f"the surrogate {name} predicts from runs of each member (an early part, or a "
+            "coarse model), which [geophysics] data computed from its fields do not support "
+            "yet",
+        )
+    if not predicts_fields(fitted):
+        return GeophysicsDecision(
+            model,
+            f"the surrogate {name} predicts neither the [geophysics] data nor the state fields "
+            "they are computed from",
+        )
+    return GeophysicsDecision(model)
+
+
+#: Why a refit is refused when ``[geophysics]`` data come from the fields.
+_DERIVED_REFIT = (
+    '[surrogate] on_check_failure = "refit" with [geophysics] data computed from the '
+    "surrogate's predicted fields: the checks' runs do not save the state fields a "
+    'refit learns; use "stop" or "simulator"'
+)
+
+
+def derived_geophysics_refusals(section: SurrogateRunSection) -> list[str]:
+    """Return why ``section`` is refused when ``[geophysics]`` data come from the fields.
+
+    As with ``[[field_responses]]`` (:func:`refusals`), for the same reasons: the checks'
+    runs save no state fields for a refit to learn from, and the model's predictive variance
+    is of its own outputs, not of the data the forward model computes from them.
+    """
+    found = []
+    if section.on_check_failure == "refit":
+        found.append(_DERIVED_REFIT)
+    if section.variance_in_errors:
+        found.append(
+            "[surrogate] variance_in_errors with [geophysics] data computed from the "
+            "surrogate's predicted fields: the model's predictive variance is of its own "
+            "outputs, not of data computed from its fields"
+        )
+    return found
+
+
+@dataclass(frozen=True)
+class _TrainedInputs:
+    """What a model's build recorded of its inputs.
+
+    ``constant``: those with one value in every run, ``{name: (size,)}`` (``None``: its values
+    are not at hand); ``None`` when that is not known. ``where(name)``: how to read such a
+    value in full.
+    """
+
+    names: frozenset[str]
+    constant: Mapping[str, NDArray[np.float64] | None] | None
+    where: Callable[[str], str]
+
+
+def _recorded_inputs(path: Path, manifest: SurrogateManifest) -> _TrainedInputs | None:
+    """Return a model's inputs from its manifest, its reference pack or its snapshots.
+
+    In that order: a model built before its manifest recorded them needs one of its other
+    files. The snapshots are found by a relative path, so a copied model's folder may hold
+    another build's: they count only with the digest the manifest records. ``None`` when
+    nothing readable has them.
+    """
+    if manifest.input_sizes is not None and manifest.records_constants():
+        names = frozenset(manifest.input_sizes)
+        constant = manifest.constant_values()
+        if None not in constant.values():
+            return _TrainedInputs(names, constant, lambda n: f"constant_inputs[{n!r}] of {path}")
+        # Many values: in the pack or the snapshots, if they are still there.
+        other = _inputs_beside(path, manifest)
+        if other is not None and other.constant is not None:
+            return other
+        return _TrainedInputs(names, constant, str)
+    return _inputs_beside(path, manifest)
+
+
+def _inputs_beside(path: Path, manifest: SurrogateManifest) -> _TrainedInputs | None:
+    """Return a model's inputs from its reference pack or its snapshots (as above)."""
+    try:
+        pack = reference_pack(path)
+    except ConfigError:  # missing or damaged: whatever needs it says so
+        pack = None
+    if pack is not None and pack.inputs:
+        return _TrainedInputs(
+            frozenset(pack.inputs), pack.constant_inputs, lambda n: _in_pack(path, n)
+        )
+    names = None if manifest.input_sizes is None else frozenset(manifest.input_sizes)
+    reference = manifest.snapshots
+    if reference is not None and reference.path is not None:
+        file = Path(path).resolve().parent / reference.path
+        constant = None
+        try:
+            if snapshots_digest(file) == reference.digest:
+                with np.load(file, allow_pickle=False) as data:
+                    found = frozenset(str(v["name"]) for v in json.loads(str(data["layout"])))
+                names = found if names is None else names
+                constant = constant_snapshot_inputs(file)
+        except (ApexError, OSError, EOFError, KeyError, ValueError, TypeError,
+                zipfile.BadZipFile):  # fmt: skip
+            pass  # a missing or corrupt file, or a malformed layout: not known
+        if names is not None:
+            return _TrainedInputs(
+                names, constant,
+                lambda n: "apex.storage.surrogate_directory.constant_snapshot_inputs("
+                          f"pathlib.Path({str(file)!r}))[{n!r}]",
+            )  # fmt: skip
+    return None if names is None else _TrainedInputs(names, None, str)
+
+
+def _trained_inputs(path: Path, manifest: SurrogateManifest) -> frozenset[str] | None:
+    """Return the names of a model's inputs (:func:`_recorded_inputs`), ``None`` if unknown."""
+    found = _recorded_inputs(path, manifest)
+    return None if found is None else found.names
+
+
+def _refuse_unseen_inputs(name: Path, learnt: Collection[str], given: Iterable[str]) -> None:
+    """Refuse a run whose deck reads values the surrogate was not trained on.
+
+    Such a value changes the member's deck run but neither the predicted fields nor the
+    reference pack's arrays, which would then be used as if they were the member's own.
+    One the build gave every run alike is held to that value, member by member
+    (:meth:`PredictedGeophysics.forecast`): the same value again is no error.
+
+    Raises
+    ------
+    ConfigError
+        Naming the values, and what to do.
+    """
+    unknown = [n for n in given if n not in learnt]
+    if not unknown:
+        return
+    raise ConfigError(
+        f"the surrogate {name} was not trained on {', '.join(unknown)}, which this run's state "
+        "gives its deck: its fields, and the static arrays its reference pack shares, would be "
+        "the same for every value, and so would the [geophysics] data computed from them. "
+        "Build the surrogate again on a case that varies them, or take them out of "
+        "[[state.variables]]; or, if one is a petro-elastic parameter, name it in [geophysics] pem"
+    )
+
+
+def _refuse_absent_inputs(
+    name: Path, learnt: Iterable[str], given: Collection[str], pack: ReferencePack
+) -> None:
+    """Refuse a run whose deck is not given a value every run of the build was.
+
+    The run's deck then has a value of its own, unknown here, which neither the predicted
+    fields nor the pack's arrays follow; and a surrogate need not miss an input it was fitted
+    with (one that never varied, say).
+
+    Raises
+    ------
+    ConfigError
+        Naming the values, those the build held constant with theirs, and what to do.
+    """
+    absent = sorted(n for n in learnt if n not in given)
+    if not absent:
+        return
+    known = [
+        f"{n}: {_brief(v, _in_pack(name, n))}"
+        for n, v in pack.constant_inputs.items()
+        if n in absent
+    ]
+    held = (
+        f" The build held these at one value, which is the one to give: {'; '.join(known)}. A "
+        "[prior.variables] generator 'file' whose members are all equal gives it (gaussian "
+        "refuses std = 0)."
+        if known else ""
+    )  # fmt: skip
+    raise ConfigError(
+        f"the surrogate {name} was trained with {', '.join(absent)} as inputs, which this run's "
+        "state does not give its deck: the deck's own values may be others, and the predicted "
+        "fields, the reference pack's arrays and the [geophysics] data computed from them would "
+        "not follow them. Add them to [[state.variables]] (or as a [[parameterizations]] output) "
+        f"and to the deck template, or build the surrogate again on a case without them.{held}"
+    )
+
+
+def _brief(values: NDArray[np.float64], where: str) -> str:
+    """Return a constant input's value, or its range and where to read it when its cells differ.
+
+    In full: a rounded one, given to the run, would be refused as another value. ``where``:
+    the expression that gives every value.
+    """
+    low, high = float(values.min()), float(values.max())
+    if low == high:
+        return repr(low)
+    return f"{low!r} to {high!r} over its {values.size} values (all of them: {where})"
+
+
+def _in_pack(model_file: Path, variable: str) -> str:
+    """Return the expression that reads a constant input from a model's reference pack."""
+    return (
+        f"apex.services.surrogates.reference_pack({str(model_file)!r})"
+        f".constant_inputs[{variable!r}]"
+    )
+
+
+def _refuse_untrained(
+    config: HistoryMatchConfig,
+    original: ActiveModel,
+    observations: ObservationSet,
+    *,
+    layout: StateLayout | None,
+    model_error: ModelErrorModel | None,
+    geophysics: GeophysicsModel | None,
+) -> tuple[list[str], "_HeldInputs | None"]:
+    """Refuse a run that estimates a variable its surrogate was not trained on.
+
+    The surrogate gives the same forecast for every value of it, so the data would update it
+    by chance correlations only, without a sign that anything is wrong (a model need not miss
+    an input it does not know). Judged on what the deck reads, after any
+    ``[[parameterizations]]``, whatever ``outside`` says; left out is what a wrapper alone
+    reads: the model error's parameters, and the petro-elastic ones when no ``[geophysics]``
+    datum is observed (a surrogate that answers such data itself must know them).
+
+    A variable with one value in every run of the build was not learnt either: it is refused
+    when the run's own prior varies it. Nothing is drawn here: that is judged on the prior
+    the run starts from (:meth:`_HeldInputs.judge`).
+
+    Returns
+    -------
+    tuple[list[str], _HeldInputs or None]
+        What cannot be told (for the plan), and the inputs the prior is to be judged for.
+
+    Raises
+    ------
+    ConfigError
+        Naming the variables, and what to do.
+    """
+    wrapped = set() if model_error is None else {model_error.state_variable}
+    if config.geophysics is not None:
+        forward = composition.build_geophysics(config) if geophysics is None else geophysics
+        assert forward is not None  # [geophysics] is configured
+        if not any(forward.owns(k) for k in observations.keys):
+            wrapped |= set(forward.state_variables)
+    given = [n for n in _input_sizes(config, layout) if n not in wrapped]
+    return _judge_inputs(config, original, given, layout)
+
+
+def refuse_unlearnt_prediction(
+    config: HistoryMatchConfig, model_file: Path, layout: StateLayout, identity: str | None = None
+) -> "tuple[list[str], _HeldInputs | None]":
+    """Refuse a prediction whose ensembles hold a variable its surrogate was not trained on.
+
+    As a history match is (:func:`_refuse_untrained`): the members' forecasts would not
+    follow that variable, so their spread would lack its effect without a sign. ``config`` is
+    the run whose ensembles are forecast. A prediction forecasts the deck's series alone, so
+    the petro-elastic variables of the run's ``[geophysics]`` are left out.
+
+    Returns
+    -------
+    tuple[list[str], _HeldInputs or None]
+        What cannot be told, and the inputs each ensemble is to be judged for
+        (:meth:`_HeldInputs.of`, :meth:`_HeldInputs.judge`).
+
+    Raises
+    ------
+    ConfigError
+        Naming the variables, and what to do; or if the model's files are refused, or are
+        not those of ``identity`` (when given).
+    """
+    original = active_model(model_file, identity)
+    wrapped: set[str] = set()
+    if config.geophysics is not None:
+        try:
+            forward = composition.build_geophysics(config)
+        except (OSError, TypeError, ValueError, KeyError, PluginError) as error:
+            raise ConfigError(
+                "the predicted run's [geophysics] cannot be built, which tells the variables "
+                f"that only its data depend on: {_said(error)}"
+            ) from error
+        assert forward is not None  # [geophysics] is configured
+        wrapped = set(forward.state_variables)
+    given = [n for n in _input_sizes(config, layout) if n not in wrapped]
+    return _judge_inputs(config, original, given, layout, predicts=True)
+
+
+def _judge_inputs(
+    config: HistoryMatchConfig,
+    original: ActiveModel,
+    given: Sequence[str],
+    layout: StateLayout | None,
+    *,
+    predicts: bool = False,
+) -> "tuple[list[str], _HeldInputs | None]":
+    """Hold the values ``given`` to the deck to what the surrogate's build recorded.
+
+    ``predicts``: for a prediction of the run ``config``, not for the run itself. Returns and
+    raises as :func:`_refuse_untrained`.
+    """
+    name = original.path
+    learnt = _recorded_inputs(name, original.manifest)
+    partly = _simulates_part(original)
+    ignored = "missed by what the surrogate learnt" if partly else "ignored"
+    uses = "of the predicted run's state" if predicts else "this run estimates"
+    if learnt is None:
+        return [
+            f"the surrogate {name} records neither its inputs nor a readable snapshot set of its "
+            f"own build, so whether it was trained on every variable {uses} "
+            f"({', '.join(given)}) cannot be told: one it was not trained on would be {ignored} "
+            "without a sign"
+        ], None
+    unknown = [n for n in given if n not in learnt.names]
+    if unknown:
+        raise ConfigError(
+            _untrained(
+                f"the surrogate {name} was not trained on {', '.join(unknown)}"
+                + (", which the predicted run's state gives its members" if predicts else ""),
+                unknown,
+                "take it out of this run's [[state.variables]] (or [[parameterizations]]): the "
+                "build's deck template, which this run shares, has no place for it",
+                partly=partly,
+                predicts=predicts,
+            )
+        )
+    if learnt.constant is None:
+        return [
+            f"the snapshots of the surrogate {name} cannot be read, or are another build's, so "
+            f"whether a variable {uses} ({', '.join(given)}) had one value in every "
+            f"run of its build cannot be told: one that had would be {ignored} without a sign"
+        ], None
+    constant = {n: v for n, v in learnt.constant.items() if n in given}
+    held = _held_inputs(config, name, constant, layout, learnt.where, partly=partly)
+    return [], held
+
+
+def _simulates_part(original: ActiveModel) -> bool:
+    """Whether each forecast starts from a run of its member (a coarse one, or an early part)."""
+    return original.manifest.coarse is not None or hasattr(original.model, "predict_from_early")
+
+
+@dataclass(frozen=True)
+class _HeldInputs:
+    """The inputs a surrogate's build held at one value, against which a prior is judged.
+
+    ``constant``: the build's values ``{variable: (n,)}`` (``None``: not at
+    hand); ``where(name)``: how to read them in full; ``partly``: :func:`_simulates_part`.
+    """
+
+    config: HistoryMatchConfig
+    model_file: Path
+    constant: Mapping[str, NDArray[np.float64] | None]
+    layout: StateLayout
+    where: Callable[[str], str]
+    partly: bool
+    #: Whether another constant value than the build's is to be said (predicted fields'
+    #: own notes and forecasts say it).
+    others: bool = True
+    #: The prediction's ensemble that is judged; ``None``: a history match's own prior.
+    ensemble: str | None = None
+
+    def of(self, ensemble: str) -> "_HeldInputs":
+        """Return these inputs to judge a prediction's ensemble for, named in its messages."""
+        return dataclasses.replace(self, ensemble=ensemble)
+
+    def judge(self, prior: NDArray[np.float64]) -> list[str]:
+        """Refuse a prior ``(n_state, members)`` that varies one of the inputs.
+
+        Returns
+        -------
+        list[str]
+            What is to be warned of: an input at one value over the prior too, but another
+            than the build's; an output of a parameterization whose state varies over the
+            prior, so that an update may move it; or that the prior could not be judged.
+
+        Raises
+        ------
+        ConfigError
+            Naming the variables, their values in the build, and what to do.
+        """
+        try:
+            state = dict(self.layout.split(prior))
+            properties = PropertyMap(composition.build_parameterizations(self.config), self.layout)
+            members = properties.ensemble(state)
+        except Exception as error:  # noqa: BLE001  (any plugin's; the forecast says it again)
+            return [self.unknown(f"its [[parameterizations]] fail: {_said(error)}")]
+        # What a parameterization computes from a state variable that varies.
+        moving = {n for n, v in state.items() if np.any(np.asarray(v) != np.asarray(v)[:, :1])}
+        computed: set[str] = set()
+        for parameterization in properties.parameterizations:
+            if moving & set(parameterization.variables):
+                moving |= set(parameterization.outputs)
+                computed |= set(parameterization.outputs)
+        varied, other, movable, unread = [], [], [], []
+        for variable, recorded in self.constant.items():
+            values = np.asarray(members[variable], dtype=np.float64)
+            known = values[:, 0] if recorded is None else recorded
+            if values.shape[0] != known.size:
+                continue  # another size: the model's own refusal
+            # But for round-off, which an update leaves in a variable with no spread.
+            if not one_value_each(values):
+                varied.append(variable)
+                continue
+            if not is_constant_value(values, known):
+                other.append(variable)
+            if recorded is None:
+                unread.append(variable)
+            if variable in computed and self.ensemble is None:  # a prediction updates nothing
+                movable.append(variable)
+        if varied:
+            raise ConfigError(self._refusal(varied, [n for n in varied if n in computed]))
+        notes = []
+        if other and self.others:
+            notes.append(
+                f"every run of the surrogate's build had one value of {', '.join(other)}, and "
+                f"every member of {self._whose} has another one: {self._what} of the build's "
+                "value"
+            )
+        if unread and self.others:
+            notes.append(
+                f"{', '.join(unread)}: one value in every run of the surrogate's build and in "
+                f"every member of {self._whose}, but the build's is in its snapshots.npz, "
+                f"which cannot be read here: if it is another one, {self._what} of the build's "
+                "value"
+            )
+        if movable and self.others:
+            notes.append(
+                f"{', '.join(movable)}: one value in every run of the surrogate's build and in "
+                "every member of this run's prior, but computed by [[parameterizations]] from "
+                "state variables that vary: an update may give a member another value, and "
+                f"{self._what} of the build's value"
+            )
+        return notes
+
+    @property
+    def _whose(self) -> str:
+        """Whose members are judged."""
+        return "this run" if self.ensemble is None else f"the ensemble {self.ensemble!r}"
+
+    @property
+    def _what(self) -> str:
+        """What stays the build's whatever the member's value (``... of the build's value``)."""
+        return (
+            "what the surrogate makes of each member's own simulation is that"
+            if self.partly
+            else "the surrogate's forecasts are those"
+        )
+
+    def unknown(self, why: str) -> str:
+        """Return the warning that the prior could not be judged, ``why``."""
+        whose = "this run's prior" if self.ensemble is None else self._whose
+        return (
+            "every run of the surrogate's build had one value of "
+            f"{', '.join(sorted(self.constant))}, and whether {whose} varies it cannot "
+            f"be told: {why}"
+        )
+
+    def _refusal(self, varied: Sequence[str], made: Sequence[str]) -> str:
+        """Return the refusal of ``varied``; ``made``: those a parameterization computes."""
+        known = ((n, self.constant[n]) for n in varied)
+        held = "; ".join(
+            f"{n}: in the build's snapshots.npz, which cannot be read here"
+            if v is None
+            else f"{n}: {_brief(v, self.where(n))}"
+            for n, v in known
+        )
+        if self.ensemble is not None:
+            return _untrained(
+                f"every training run of the surrogate {self.model_file} had one value of "
+                f"{', '.join(varied)} ({held}), and {self._whose} varies it",
+                varied, "", partly=self.partly, predicts=True,
+            )  # fmt: skip
+        # A parameterization's output has no prior of its own.
+        through = (
+            f" ({', '.join(made)}: computed by [[parameterizations]], so hold the state variables "
+            "it is computed from at the value that gives it)"
+            if made else ""
+        )  # fmt: skip
+        return _untrained(
+            f"every training run of the surrogate {self.model_file} had one value of "
+            f"{', '.join(varied)}",
+            varied,
+            f"give every member the build's value ({held}; a [prior.variables] generator "
+            f"'file' whose members are all equal gives it, gaussian refuses std = 0){through}",
+            partly=self.partly,
+        )
+
+
+def _held_inputs(
+    config: HistoryMatchConfig, model_file: Path,
+    constant: Mapping[str, NDArray[np.float64] | None],
+    layout: StateLayout | None, where: Callable[[str], str], *, partly: bool = False,
+    others: bool = True,
+) -> _HeldInputs | None:  # fmt: skip
+    """Return the build's constant inputs to judge a prior for, ``None`` when it held none."""
+    if not constant:
+        return None
+    layout = composition.build_layout(config) if layout is None else layout
+    return _HeldInputs(config, model_file, constant, layout, where, partly, others)
+
+
+#: The most a prediction's validation reads of its run's stored ensembles, in bytes of their
+#: checkpoints (ASSUMED: a second or so from a local disk); more are judged at the start.
+VALIDATION_READ_BYTES = 100_000_000
+
+
+#: The largest prior a validation draws (ASSUMED, from timings on 2 cores of a dense
+#: Gaussian field with 100 members: 0.5 s at 2,900 cells per layer, 9 s at 4,900): the
+#: values of one variable, and those of the whole ensemble.
+VALIDATION_DRAW_SIZE = 3_000
+VALIDATION_DRAW_VALUES = 1_000_000
+
+
+def prior_notes(
+    config: HistoryMatchConfig, layout: StateLayout, forecasting: SurrogateForecasting
+) -> list[str]:
+    """Judge the prior a run will draw, before it starts, where that costs little.
+
+    Only when the surrogate's build held an input at one value, only with generators that
+    allow it, and up to :data:`VALIDATION_DRAW_SIZE` and :data:`VALIDATION_DRAW_VALUES`:
+    otherwise a warning says that the run's start judges it. Drawn as the run will draw it
+    (its seed and stream).
+
+    Raises
+    ------
+    ConfigError
+        If the prior varies such an input.
+    """
+    held = forecasting.held_inputs
+    if held is None:
+        return []
+    later = "the run's start will tell, before its first forecast, and refuse it then"
+    try:
+        undrawn = composition.undrawn_priors(config)
+        if undrawn:
+            named = ", ".join(f"{v} ({g})" for v, g in undrawn.items())
+            return [held.unknown(f"validation does not draw the prior of {named}; {later}")]
+        sizes = [n for n in composition.sized_priors(config).values() if n is not None]
+        members = config.prior.ensemble_size or max(sizes, default=0)
+        if (
+            max(v.size for v in layout.variables) > VALIDATION_DRAW_SIZE
+            or layout.n_state * members > VALIDATION_DRAW_VALUES
+        ):
+            return [held.unknown(f"the prior is too large to draw in validation; {later}")]
+        drawn = composition.draw_prior_ensemble(
+            config, layout, config.prior.ensemble_size,
+            RandomStreams.from_seed(config.run.seed)["prior"],
+        )  # fmt: skip
+    except Exception as error:  # noqa: BLE001  (any generator's own failure)
+        return [held.unknown(f"it cannot be drawn: {_said(error)}")]
+    return list(held.judge(drawn))
+
+
+def _said(error: BaseException) -> str:
+    """Return an error's type and message."""
+    return f"{type(error).__name__}: {error}"
+
+
+def _untrained(
+    found: str,
+    variables: Sequence[str],
+    instead: str,
+    *,
+    partly: bool = False,
+    predicts: bool = False,
+) -> str:
+    """Return the refusal of a run that estimates ``variables``, ``found`` not to be learnt.
+
+    ``instead``: what to do for a run that should not estimate them. ``partly``:
+    :func:`_simulates_part`. ``predicts``: of a prediction of such a run, which has no
+    ``instead``: its ensembles are what the finished run left.
+    """
+    listed = ", ".join(variables)
+    if predicts:
+        effect = (
+            "only the simulation each forecast starts from follows it, not what the surrogate "
+            f"makes of it, so the forecasts would miss part of the effect of {listed}"
+            if partly
+            else "the surrogate's forecasts do not follow it, so they would miss the effect of "
+            f"{listed}, and their spread its uncertainty"
+        )
+        return (
+            f"{found}: {effect}. "
+            "Build the surrogate again on runs that vary it (in the build's case or its "
+            "realizations), or predict without [surrogate]"
+        )
+    effect = (
+        "only the simulation each forecast starts from follows it, not what the surrogate makes "
+        f"of it, so the data would change {listed} wrongly by an unknown amount"
+        if partly
+        else "the surrogate's forecasts do not follow it, so the data could only change "
+        f"{listed} by chance"
+    )
+    return (
+        f"{found}, which this run estimates: {effect}. Build the surrogate again on a case "
+        f"that varies what this run estimates; or {instead}; or run without [surrogate]. A run "
+        "already started must be started again: it cannot be resumed with this surrogate"
+    )
+
+
+def _statics_from_state(
+    declared: Mapping[str, str], pack: ReferencePack, inputs: Mapping[str, int]
+) -> dict[str, str]:
+    """Return ``[geophysics] static_from_state``, checked against the pack and the state.
+
+    ``inputs`` are the values the deck reads, by name, with their sizes: the state's after
+    any ``[[parameterizations]]``.
+
+    Raises
+    ------
+    ConfigError
+        If a variable is not one of them or is not a value per cell, or the array was equal
+        in every deck run, so that the deck did not take it from the variable, or the
+        variable had one value (which every member is held to).
+    """
+    where = "[geophysics] static_from_state"
+    for name, variable in declared.items():
+        if variable not in inputs:
+            raise ConfigError(
+                f"{where}: {name} from {variable!r}, which is not a variable the deck reads "
+                f"({', '.join(inputs) or 'none'})"
+            )
+        if inputs[variable] not in (pack.n_cells, pack.n_active):
+            raise ConfigError(
+                f"{where}: {name} from {variable!r}, which has {inputs[variable]} values, not "
+                f"the grid's {pack.n_cells} cells or its {pack.n_active} active cells"
+            )
+        if name in pack.statics:
+            raise ConfigError(
+                f"{where}: {name} was equal in every deck run of the surrogate, so the deck "
+                f"does not take it from {variable!r}, or that had one value: leave it out (the "
+                "reference pack gives it)"
+            )
+        if name not in pack.differing:
+            raise ConfigError(
+                f"{where}: the deck runs' INIT files hold no {name} that differs between the "
+                f"members (those that do: {', '.join(pack.differing) or 'none'})"
+            )
+    return dict(declared)
+
+
+def predicted_geophysics(
+    original: ActiveModel,
+    model: GeophysicsModel,
+    observations: ObservationSet,
+    *,
+    static_from_state: Mapping[str, str] | None = None,
+    inputs: Mapping[str, int] | None = None,
+    model_error_variable: str | None = None,
+) -> GeophysicalForwardModel:
+    """Return the forward model of ``model`` over the surrogate's predicted fields.
+
+    What every member would lack is refused here, before any run: the observed data's
+    fields and times are asked of the forward model once and held to the model's.
+    ``static_from_state`` is ``[geophysics]``' own, ``inputs`` the values the run's deck
+    reads, with their sizes: it is checked against them (:func:`_statics_from_state`), and
+    they against the surrogate's own inputs (``None``: not checked).
+    ``model_error_variable``: the state variable ``[model_error]`` takes as its own, left out
+    of ``inputs``.
+
+    Raises
+    ------
+    ConfigError
+        If the surrogate has no reference pack; the run's deck reads a value the model was
+        not trained on (:func:`_refuse_unseen_inputs`), or is not given one it was
+        (:func:`_refuse_absent_inputs`); ``static_from_state`` is refused; the surrogate was
+        trained on ``model_error_variable``, or on one of the forward model's own state
+        variables (which it would no longer see), or its inputs are not recorded while the
+        forward model has such variables; or does not predict a field or time the data read
+        (or the pack's initial state lacks one); or the data read a static array neither the
+        pack nor the member's state gives, temperature tables by region without the regions,
+        a survey runs a program in the member's folder, the pack's grid is not
+        ``[geophysics] grid_file``'s or has active cells the overburden file gives no
+        pressure for, or its oil may be brine (an oil-gas deck with a CO₂ petro-elastic
+        model) (:meth:`PredictedGeophysics.check_case`).
+    """
+    name = original.path
+    pack = reference_pack(name)
+    if pack is None:
+        raise ConfigError(
+            f"the surrogate {name} predicts state fields, and [geophysics] data computed from "
+            "them need its reference pack (the deck runs' grid, units, shared static arrays "
+            "and initial state), which it has none of: rebuild the surrogate with [case] "
+            "reference_pack = true, which says why when its runs cannot give one"
+        )
+    variables = set(model.state_variables)
+    learnt = frozenset(pack.inputs) or _trained_inputs(name, original.manifest)
+    if inputs is not None:
+        if learnt is None:
+            raise ConfigError(
+                f"the surrogate {name} records neither its inputs nor a readable snapshot set, "
+                "so whether it knows the values this run's deck reads cannot be told: rebuild "
+                "the surrogate"
+            )
+        deck = [n for n in inputs if n not in variables]
+        _refuse_unseen_inputs(name, learnt, deck)
+        if model_error_variable is not None and model_error_variable in learnt:
+            raise ConfigError(
+                f"the surrogate {name} takes {model_error_variable} as an input, which "
+                "[model_error] sets as its own: build the surrogate without it"
+            )
+        # One the forward model takes as its own is refused below, for that reason.
+        _refuse_absent_inputs(name, learnt - variables, inputs, pack)
+    if variables:
+        if learnt is None:
+            raise ConfigError(
+                f"[geophysics] sets {', '.join(sorted(variables))} as the petro-elastic "
+                f"model's own, and the surrogate {name} records neither its inputs nor a "
+                "readable snapshot set, so whether it was trained on them cannot be told: "
+                "rebuild the surrogate"
+            )
+        taken = sorted(variables & learnt)
+        if taken:
+            raise ConfigError(
+                f"the surrogate {name} takes {', '.join(taken)} as inputs, which [geophysics] "
+                "sets as the petro-elastic model's own: build the surrogate without them"
+            )
+    declared = _statics_from_state(static_from_state or {}, pack, inputs or {})
+    keys = [k for k in observations.keys if model.owns(k)]
+    domain = original.domain
+    forward = PredictedGeophysics(
+        model, pack, declared, _limits_setting(original.model, domain.fields)
+    )
+    forward.check_case(keys)
+    forward = forward.with_initial_for(keys, domain.fields, domain.field_times)
+    forward.field_names(keys, domain.fields)
+    fitted = {field_time_position(t) for t in domain.field_times}
+    missing = [t for t in forward.field_times(keys) if field_time_position(t) not in fitted]
+    if missing:
+        raise ConfigError(
+            f"[geophysics] reads the states at {', '.join(missing)}, which are not field "
+            f"times of the surrogate {name} ({', '.join(domain.field_times) or 'none'})"
+        )
+    return forward
+
+
+def _limits_setting(model: SurrogateModel, fields: Collection[str]) -> str | None:
+    """Return the option that holds the model's saturations within 0 to 1 (``LimitedFields``).
+
+    ``""`` when they are held already, ``None`` when the model cannot.
+    """
+    saturations = sorted(set(fields) & set(SATURATION_NAMES.values()))
+    if not saturations or not isinstance(model, LimitedFields):
+        return None
+    return model.field_limits_setting(dict.fromkeys(saturations, (0.0, 1.0)))
+
+
+def with_geophysics(active: ActiveModel, geophysics: GeophysicalForwardModel) -> ActiveModel:
+    """Return ``active`` whose simulator computes ``[geophysics]`` data from its fields.
+
+    The same loaded model, identity and loader: it is neither loaded nor hashed again, so
+    it cannot change between the two.
+    """
+    old = active.simulator
+    model, domain = old.fitted()
+    simulator = SurrogateSimulator(
+        model, domain, identity=old.identity, loader=old.loader, guard=old.guard,
+        threads=old.threads, responses=old.responses, geophysics=geophysics,
+    )  # fmt: skip
+    return dataclasses.replace(active, simulator=simulator)
+
+
+def refit_loader(
+    extrapolate: bool,
+    responses: Mapping[str, FieldOperator] | None,
+    geophysics: GeophysicalForwardModel | None,
+) -> functools.partial[ActiveModel]:
+    """Return how a run loads its refits: as the original, derived data included."""
+    return functools.partial(
+        active_model, extrapolate=extrapolate, responses=responses, geophysics=geophysics
+    )
 
 
 def _field_data(config: HistoryMatchConfig) -> bool:
     return bool(config.observations.fields) or config.geophysics is not None
 
 
-def workflow_refusal(workflow: str, model: object, plugin: str) -> str | None:
-    """Return why ``workflow`` refuses a surrogate by its capabilities.
+def workflow_refusal(
+    workflow: str, model: object, plugin: str, fields: Sequence[str] = ()
+) -> str | None:
+    """Return why ``workflow`` refuses a surrogate, or why the surrogate refuses it.
 
-    ``model`` is the fitted model (its capabilities read by
-    :func:`apex.core.surrogates.capabilities_of`), ``plugin`` its registered name; ``None``
-    when the workflow's requirement (``core.surrogates.SURROGATE_REQUIREMENTS``) is met.
+    By its capabilities, then by the model's own word (revision 15,
+    ``core.surrogates.WorkflowRefuser``). ``model`` is the fitted model (its capabilities
+    read by :func:`apex.core.surrogates.capabilities_of`), ``plugin`` its registered name,
+    ``fields`` the state fields the workflow asks of it, where they are known; ``None``
+    when the workflow's requirement (``core.surrogates.SURROGATE_REQUIREMENTS``) is met and
+    the model does not refuse.
     """
-    return refusal(plugin, capabilities_of(model), workflow)
+    problem = refusal(plugin, capabilities_of(model), workflow)
+    if problem is not None or not isinstance(model, WorkflowRefuser):
+        return problem
+    reason = model.refuses_workflow(workflow, tuple(fields))
+    if reason is None:
+        return None
+    name = SURROGATE_REQUIREMENTS[workflow].name()
+    return f"the surrogate plugin {plugin!r} cannot serve {name}: {reason}"
+
+
+def _refuse_fields(model: ActiveModel, fields: Sequence[str]) -> None:
+    """Refuse a history match that reads fields the model does not give its members.
+
+    Raises
+    ------
+    ConfigError
+        With the model's own reason (``core.surrogates.WorkflowRefuser``).
+    """
+    plugin = _plugin_of(model.model, model.manifest)
+    problem = workflow_refusal("history_matching", model.model, plugin, fields)
+    if problem is not None:
+        raise ConfigError(f"the surrogate {model.path}: {problem}")
 
 
 def _plugin_of(model: object, manifest: object) -> str:
     """Return a model's registered name from its manifest (its class's name without one)."""
     plugin = getattr(manifest, "plugin", None)
     return plugin if isinstance(plugin, str) else type(model).__name__
+
+
+def _configured_refit_refusals(config: HistoryMatchConfig) -> list[str]:
+    """Return why ``config`` alone refuses ``on_check_failure = "refit"``."""
+    found = []
+    if config.model_error is not None:
+        # A refit learns the deck from the checks' runs, which with model error are g + r.
+        found.append(
+            '[surrogate] on_check_failure = "refit" with [model_error]: the checks\' runs '
+            "are the deck with its model error (g + r), not the deck alone a surrogate "
+            'learns; use "stop" or "simulator"'
+        )
+    if config.field_responses:
+        # The checks' runs return the observed data, not the state fields a
+        # refit would learn from.
+        found.append(
+            '[surrogate] on_check_failure = "refit" with [[field_responses]]: the checks\' runs '
+            'do not save the state fields a refit learns; use "stop" or "simulator"'
+        )
+    if config.data_transforms:
+        found.append(
+            '[surrogate] on_check_failure = "refit" with [[data_transforms]]: a refit is '
+            "gated in the raw space, the checks in the transformed one"
+        )
+    return found
+
+
+_REFIT_MODEL = '[surrogate] on_check_failure = "refit": the surrogate'
+
+
+def _model_refit_refusals(section: SurrogateRunSection, model: ActiveModel) -> list[str]:
+    """Return why a run's model, by its kind, refuses ``on_check_failure = "refit"``."""
+    manifest = model.manifest
+    name = model.path
+    where = _REFIT_MODEL
+    found = []
+    if (
+        getattr(manifest, "validation", None) is not None
+        and isinstance(section.check_members, int)
+        and section.check_members < 2
+    ):
+        # Validated by folds: a refit keeps none of the build's runs
+        # out, so it is gated on a share of the checked runs only, and one leaves none.
+        found.append(
+            f"{where} {name} was validated by "
+            "folds, so a refit is gated only on checked runs it holds out, and "
+            f"check_members = {section.check_members} leaves none; raise check_members to at "
+            'least 2, or use "stop" or "simulator"'
+        )
+    if getattr(model.model, "uses_gradients", False):
+        # A run's checks are plain simulator runs (no sensitivities): a refit set would have
+        # no gradients for such a model to learn from.
+        found.append(
+            f"{where} {name} learns from the "
+            'runs\' gradients, which a run\'s checks do not make; use "stop" or "simulator", '
+            "or rebuild it"
+        )
+    if getattr(model.model, "trains_on_coarse", False):
+        # A run makes no coarse runs for such a model, and its refit set would need them.
+        found.append(
+            f"{where} {name} trains on coarse "
+            'runs, which a run does not make; use "stop" or "simulator", or rebuild it'
+        )
+    if model.domain.fields and not getattr(model.model, "refits_without_fields", False):
+        # A refit's snapshots hold the outputs alone: the fit would fail, the runs spent.
+        found.append(
+            f"{where} {name} was fitted on state fields, which a run's checks do not save, and "
+            'cannot be fitted again without them; use "stop" or "simulator" ([surrogate] '
+            "on_check_failure, for a run already started in its config.json)"
+        )
+    return found
+
+
+def _refit_set_refusals(model: ActiveModel, observations: ObservationSet) -> list[str]:
+    """Return why a run's model has no set to refit from, or none a refit can be gated on."""
+    manifest = model.manifest
+    name = model.path
+    where = _REFIT_MODEL
+    found = []
+    if manifest.snapshots is None or manifest.snapshots.path is None:
+        found.append(f"{where} {name} records no snapshot set to refit from")
+    gate = manifest.gate
+    if gate is not None and any(d.measure == "sigma_ratio" for d in gate.datatypes):
+        observed = set(observations.keys)
+        if any(k not in observed for k in model.model.keys):
+            found.append(
+                f"{where} {name} was gated "
+                "against observation errors at keys this run does not observe"
+            )
+    return found
+
+
+def refit_refusals(
+    config: HistoryMatchConfig,
+    model: ActiveModel,
+    observations: ObservationSet,
+    *,
+    derived_geophysics: bool,
+) -> list[str]:
+    """Return why a run could not resume with ``on_check_failure = "refit"`` (none: it can).
+
+    Whatever its own ``on_check_failure`` is: a check's failure names only the policies a
+    resume would accept. The same rules refuse a run configured with ``"refit"``
+    (:func:`refusals`, :func:`refuse_model`, :func:`derived_geophysics_refusals`).
+    """
+    assert config.surrogate is not None
+    found = _configured_refit_refusals(config)
+    found += _model_refit_refusals(config.surrogate, model)
+    found += _refit_set_refusals(model, observations)
+    if derived_geophysics:
+        found.append(_DERIVED_REFIT)
+    return found
 
 
 def refusals(config: HistoryMatchConfig) -> list[str]:
@@ -5209,23 +6524,11 @@ def refusals(config: HistoryMatchConfig) -> list[str]:
     if section is None:
         return []
     found = []
-    if config.model_error is not None and section.on_check_failure == "refit":
-        # A refit learns the deck from the checks' runs, which with model error are g + r.
-        found.append(
-            '[surrogate] on_check_failure = "refit" with [model_error]: the checks\' runs '
-            "are the deck with its model error (g + r), not the deck alone a surrogate "
-            'learns; use "stop" or "simulator"'
-        )
+    if section.on_check_failure == "refit":
+        found += _configured_refit_refusals(config)
     if config.method.name == "multilevel_esmda" or "levels" in config.method.options:
         found.append(
             "[surrogate] with fidelity levels (multilevel ES-MDA): a surrogate is not a level"
-        )
-    if config.field_responses and section.on_check_failure == "refit":
-        # The checks' runs return the observed data, not the state fields a
-        # refit would learn from.
-        found.append(
-            '[surrogate] on_check_failure = "refit" with [[field_responses]]: the checks\' runs '
-            'do not save the state fields a refit learns; use "stop" or "simulator"'
         )
     if config.field_responses and section.variance_in_errors:
         found.append(
@@ -5246,11 +6549,6 @@ def refusals(config: HistoryMatchConfig) -> list[str]:
         found.append(
             "[surrogate] variance_in_errors with [[data_transforms]]: the predictive variance "
             "is per raw datum"
-        )
-    if section.on_check_failure == "refit" and config.data_transforms:
-        found.append(
-            '[surrogate] on_check_failure = "refit" with [[data_transforms]]: a refit is '
-            "gated in the raw space, the checks in the transformed one"
         )
     return found
 
@@ -5317,7 +6615,7 @@ def _refuse_unserved(
             f"the surrogate {name} predicts from runs of each member (an early part, or a coarse "
             "model), which [[field_responses]] do not support"
         )
-    if not isinstance(model, FieldSurrogate):
+    if not predicts_fields(model):
         raise ConfigError(
             f"the surrogate {name} predicts no state fields, which the [[field_responses]] "
             f"({', '.join(derived.operators)}) are computed from"
@@ -5504,8 +6802,15 @@ def refuse_model(
     model: ActiveModel,
     observations: ObservationSet,
     stack: SnapshotProvenance,
+    *,
+    geophysics: GeophysicsModel | None = None,
+    may_refit: bool = True,
 ) -> None:
     """Refuse a model a run cannot use ("Refused").
+
+    ``geophysics``: ``[geophysics]``' model when its data come from the model's fields
+    (:func:`fields_geophysics`): those keys are not the model's own. ``may_refit = False``:
+    the run will make no refit any more, so what one would lack is not refused.
 
     A model whose gate failed or whose last check failed; one built for another simulator
     stack or case; one whose domain lacks an observed key (every role: history matching,
@@ -5521,9 +6826,7 @@ def refuse_model(
     assert section is not None
     manifest = model.manifest
     name = model.path
-    problem = workflow_refusal("history_matching", model.model, _plugin_of(model.model, manifest))
-    if problem is not None:
-        raise ConfigError(f"the surrogate {name}: {problem}")
+    _refuse_fields(model, ())
     if isinstance(model.model, EarlyStartSurrogate) and isinstance(
         model.model, CoarseCorrectedSurrogate
     ):
@@ -5540,34 +6843,10 @@ def refuse_model(
                 f"{model.model.early_until}, and every observation of this run lies up to "
                 "that date: the simulator's early runs would be the whole forecast"
             )
-    if (
-        section.on_check_failure == "refit"
-        and getattr(manifest, "validation", None) is not None
-        and isinstance(section.check_members, int)
-        and section.check_members < 2
-    ):
-        # Validated by folds: a refit keeps none of the build's runs
-        # out, so it is gated on a share of the checked runs only, and one leaves none.
-        raise ConfigError(
-            f'[surrogate] on_check_failure = "refit": the surrogate {name} was validated by '
-            "folds, so a refit is gated only on checked runs it holds out, and "
-            f"check_members = {section.check_members} leaves none; raise check_members to at "
-            'least 2, or use "stop" or "simulator"'
-        )
-    if section.on_check_failure == "refit" and getattr(model.model, "uses_gradients", False):
-        # A run's checks are plain simulator runs (no sensitivities): a refit set would have
-        # no gradients for such a model to learn from.
-        raise ConfigError(
-            f'[surrogate] on_check_failure = "refit": the surrogate {name} learns from the '
-            'runs\' gradients, which a run\'s checks do not make; use "stop" or "simulator", '
-            "or rebuild it"
-        )
-    if section.on_check_failure == "refit" and getattr(model.model, "trains_on_coarse", False):
-        # A run makes no coarse runs for such a model, and its refit set would need them.
-        raise ConfigError(
-            f'[surrogate] on_check_failure = "refit": the surrogate {name} trains on coarse '
-            'runs, which a run does not make; use "stop" or "simulator", or rebuild it'
-        )
+    if section.on_check_failure == "refit" and may_refit:
+        found = _model_refit_refusals(section, model)
+        if found:
+            raise ConfigError("; ".join(found))
     if manifest.gate is None or not manifest.gate.passed:
         failures = [] if manifest.gate is None else manifest.gate.failures()
         raise ConfigError(
@@ -5589,8 +6868,11 @@ def refuse_model(
     outputs = derived_data(config, observations.keys, np.asarray(observations.variances))
     if outputs.derived is not None:
         _refuse_unserved(name, model.model, model.domain, outputs)
+        _refuse_fields(model, outputs.fields)
         _refuse_ungated(name, model.identity, manifest, outputs.derived)
-    outside = check_request(model.domain, outputs.keys)
+    # [geophysics] data computed from the model's fields are not its own keys.
+    own = [k for k in outputs.keys if geophysics is None or not geophysics.owns(k)]
+    outside = check_request(model.domain, own)
     if not outside.inside:
         raise ConfigError(f"the surrogate {name} cannot forecast this run: {outside.message()}")
     if section.variance_in_errors and not capabilities_of(model.model).uncertainty:
@@ -5598,19 +6880,10 @@ def refuse_model(
             f"[surrogate] variance_in_errors: the plugin {manifest.plugin!r} gives no "
             "predictive variance (predict_std; the capability uncertainty)"
         )
-    if section.on_check_failure == "refit":
-        if manifest.snapshots is None or manifest.snapshots.path is None:
-            raise ConfigError(
-                f'[surrogate] on_check_failure = "refit": the surrogate {name} records no '
-                "snapshot set to refit from"
-            )
-        sigma = any(d.measure == "sigma_ratio" for d in manifest.gate.datatypes)
-        observed = set(observations.keys)
-        if sigma and any(k not in observed for k in model.model.keys):
-            raise ConfigError(
-                f'[surrogate] on_check_failure = "refit": the surrogate {name} was gated '
-                "against observation errors at keys this run does not observe"
-            )
+    if section.on_check_failure == "refit" and may_refit:
+        found = _refit_set_refusals(model, observations)
+        if found:
+            raise ConfigError("; ".join(found))
 
 
 def surrogate_forecasting(
@@ -5621,8 +6894,13 @@ def surrogate_forecasting(
     layout: StateLayout | None = None,
     executor: object = None,
     model_error: ModelErrorModel | None = None,
+    geophysics_model: GeophysicsModel | None = None,
+    may_refit: bool = True,
 ) -> SurrogateForecasting:
     """Compose what a run with ``[surrogate]`` holds, after every refusal.
+
+    ``geophysics_model``: the deck stack's ``[geophysics]`` model, if built (it is not
+    built again). ``may_refit``: :func:`refuse_model`'s.
 
     ``observations`` are the run's raw observations (every role), ``stack`` its simulator
     stack's provenance (:func:`stack_provenance`). A coarse-corrected model's coarse stack
@@ -5644,7 +6922,57 @@ def surrogate_forecasting(
     built = composition.build_field_responses(config)
     responses = None if built is None else built.operators
     original = active_model(section.model_file, extrapolate=extrapolate, responses=responses)
-    refuse_model(config, original, observations, stack)
+    decision = fields_geophysics(config, original, observations, geophysics_model)
+    if decision.model is not None:
+        # The model stands for the flow stack alone and [geophysics] runs on its fields:
+        # the stack it is compared with leaves [geophysics] out, as [model_error] is (a
+        # model trained on the data themselves keeps the whole digest).
+        stack = stack.model_copy(update={"case_digest": case_digest(config, geophysics=False)})
+    # The model's own refusals (its gate, its stack) first: [geophysics]' must not hide
+    # them.
+    refuse_model(config, original, observations, stack, geophysics=decision.model,
+                 may_refit=may_refit)  # fmt: skip
+    if decision.refusal is not None:
+        raise ConfigError(decision.refusal)
+    if decision.model is not None:
+        derived = derived_geophysics_refusals(section)
+        if derived:
+            raise ConfigError("; ".join(derived))
+    geophysics = None
+    notes: list[str] = []
+    held: _HeldInputs | None = None
+    if decision.model is not None:
+        assert config.geophysics is not None
+        # The model error's own parameters are no deck's: it takes them off the member.
+        own = None if model_error is None else model_error.state_variable
+        geophysics = predicted_geophysics(
+            original, decision.model, observations,
+            static_from_state=config.geophysics.static_from_state,
+            inputs={n: v for n, v in _input_sizes(config, layout).items() if n != own},
+            model_error_variable=own,
+        )  # fmt: skip
+        assert decision.model is not None
+        asked = [k for k in observations.keys if decision.model.owns(k)]
+        _refuse_fields(original, geophysics.field_names(asked, original.domain.fields))
+        original = with_geophysics(original, geophysics)
+        if may_refit:
+            # A member with another constant value is held to the build's by the forecast
+            # itself (geophysics_notes says so); one the prior varies would stop it at its first
+            # forecast, or leave its members to the simulator (outside = "simulator").
+            names = set(_input_sizes(config, layout)) - {own}
+            assert isinstance(geophysics, PredictedGeophysics)
+            constant = {n: v for n, v in geophysics.pack.constant_inputs.items() if n in names}
+            path = original.path
+            held = _held_inputs(
+                config, path, constant, layout, lambda n: _in_pack(path, n), others=False
+            )
+    elif may_refit:
+        # Not of a run that asks the surrogate nothing more (complete, or the simulator's from
+        # now on): its results stay readable.
+        notes, held = _refuse_untrained(
+            config, original, observations,
+            layout=layout, model_error=model_error, geophysics=geophysics_model,
+        )  # fmt: skip
     step_dates = None
     if model_error is not None:
         # The model error of the members the surrogate forecasts is
@@ -5706,7 +7034,7 @@ def surrogate_forecasting(
         tolerances=tolerances,
         variances=variances,
         kinds=kinds,
-        loader=functools.partial(active_model, extrapolate=extrapolate, responses=responses),
+        loader=refit_loader(extrapolate, responses, geophysics),
         plugin=functools.partial(surrogate_models.create, manifest.plugin, **resolved),
         snapshots=snapshots,
         cost=model_cost(Path(section.model_file), original.identity),
@@ -5721,6 +7049,11 @@ def surrogate_forecasting(
         model_error=model_error,
         step_dates=step_dates,
         apex_commit=code_version()["commit"],
+        refit_refused=refit_refusals(
+            config, original, observations, derived_geophysics=geophysics is not None
+        ),
+        notes=notes,
+        held_inputs=held,
     )
 
 
@@ -5886,6 +7219,46 @@ def planned_simulator_runs(
             "by the surrogate (logged; counted in summary.extrapolated)"
         )
     return runs, notes
+
+
+def geophysics_notes(
+    config: HistoryMatchConfig, original: ActiveModel, ensemble: int | None
+) -> list[str]:
+    """Return what a plan says of ``[geophysics]`` data with a surrogate.
+
+    ``ensemble``: the run's ensemble forecasts, at most (``None``: unknown).
+    """
+    if config.geophysics is None or config.surrogate is None:
+        return []
+    if original.simulator.geophysics is None:
+        if not config.geophysics.static_from_state:
+            return []
+        return [
+            "[geophysics] static_from_state is not used: the surrogate answers the "
+            "[geophysics] data itself, not from predicted fields"
+        ]
+    forward = original.simulator.geophysics
+    constant = forward.pack.constant_inputs if isinstance(forward, PredictedGeophysics) else {}
+    notes = [
+        f"every run of the surrogate's build had one value of {', '.join(sorted(constant))}: a "
+        "member with another one stops this run (or is run by the simulator, if outside the "
+        'domain with outside = "simulator"); build it again on a case that varies them if '
+        "they are uncertain here"
+    ] if constant else []  # fmt: skip
+    every = config.surrogate.check_every
+    if every and (ensemble is None or (ensemble - 1) // every):
+        return notes
+    reason = (
+        "check_every = 0"
+        if not every
+        else f"check_every = {every}, and the run has at most {(ensemble or 1) - 1} updates"
+    )
+    return [
+        *notes,
+        "the [geophysics] data are computed from the surrogate's predicted fields, which no "
+        f"gate compared with the simulator's, and no check of this run will ({reason}): only "
+        "the posterior's forecast shows their error; set [surrogate] check_every = 1",
+    ]
 
 
 # ===================================================================== prediction (§6)

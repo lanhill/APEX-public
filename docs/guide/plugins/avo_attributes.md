@@ -21,7 +21,7 @@ items:
 
 A **history-matching run** adjusts a model until its results agree with the data you match against. The `avo_attributes` plugins decide which quantity APEX computes from the model's data for that comparison. The difference between that quantity and the same quantity from your data is the **data mismatch**. A different attribute gives a different mismatch.
 
-`uv run apex plugins` lists every plugin with its options. The `avo_attributes` registry holds seven plugins: `max`, `mean`, `min`, `rms`, `sum_negative`, `time_shift` and `trace`. Most of them reduce the samples of a trace inside a **window** to one amplitude attribute. The window is the contiguous range of samples the attribute looks at. Your run configuration sets it, not the plugin. `trace` returns the windowed trace itself. `time_shift` returns a **two-way time** instead of an amplitude. Two-way time is the time a wave takes to travel down to a reflector and back up.
+`uv run apex plugins` lists every plugin with its options. Plugins are grouped into **registries**: a registry is a named group of plugins of one kind. The `avo_attributes` registry holds seven plugins: `max`, `mean`, `min`, `rms`, `sum_negative`, `time_shift` and `trace`. Most of them reduce the samples of a trace inside a **window** to one amplitude attribute. The window is the contiguous range of samples the attribute looks at. Your run configuration sets it, not the plugin. `trace` returns the windowed trace itself. `time_shift` returns a **two-way time** instead of an amplitude. Two-way time is the time a wave takes to travel down to a reflector and back up.
 
 Terms used below:
 
@@ -49,7 +49,7 @@ Note that `max` returns the amplitude of the peak, not its position in time. Non
 - A basic idea of amplitude versus offset (AVO) analysis, and of a seismic trace as a series of amplitude samples.
 - An idea of the window: the contiguous range of samples an attribute looks at, for example "the 3rd to the 7th sample of the trace". The attributes work only on the samples inside it.
 - Access to the `apex` command line from the APEX folder.
-- A working run configuration: the TOML file you pass to `apex run`.
+- A working run configuration: the TOML file you pass to `apex run`. To switch between attributes, you need one that names an AVO attribute (see step 4).
 
 ### Where the window comes from
 
@@ -59,7 +59,7 @@ The windows in the hand examples below (five samples, or the 3rd to the 7th samp
 
 ## The plugins
 
-There is nothing to tune: you choose the behaviour by choosing the plugin. Six of them return amplitudes (or, for `trace`, the windowed samples); `time_shift` returns a time.
+There is nothing to tune: you choose the behaviour by choosing the plugin. Five of them return an amplitude value, `trace` returns the windowed samples, and `time_shift` returns a time.
 
 | Plugin | What it returns |
 |---|---|
@@ -96,9 +96,9 @@ There is nothing to tune: you choose the behaviour by choosing the plugin. Six o
 
 4. Prepare the configuration. Save a copy of a run configuration that already works under its own name, such as `config_max.toml`. Then change only the AVO attribute.
 
-   **How to recognise the attribute line.** Open the copy and look for a line whose value is exactly one of the seven plugin names (`max`, `mean`, `min`, `rms`, `sum_negative`, `time_shift` or `trace`), for example the value `"rms"` in quotes. The key on the left of that line is whatever your configuration uses. Leave the key and the section it sits in untouched, and replace only the value with the plugin you picked, written exactly as in the table above. Add no options, because these plugins have none.
+   **How to recognise the attribute line.** Open the copy and look for a line whose value is one of the seven plugin names, for example the value `"rms"` in quotes. Check that the line refers to the AVO attribute. Leave the key and the section it sits in untouched, and replace only the value with the plugin you picked, written exactly as in the table above. Add no options, because these plugins have none.
 
-   **If the configuration has no such line.** The attribute is then not chosen explicitly, and the run uses the default, `rms`. This is not an error. To get another plugin you must add an attribute line, written in the same form as the attribute line of any configuration that names one. Copy the key, its section and the quoting from that configuration, and put your plugin name as the value. Do not guess a key name.
+   **If the configuration has no such line.** Do not guess a key or section name. Ask the person who set up your case for a working configuration that names an AVO attribute, and start from that one. If there is none to be had, leave your configuration unchanged. You can still follow steps 5 to 8 with it and work through the hand examples, but leave out the comparison of two plugins in step 9.
 
    Before comparing two runs, check that the attribute is the only difference between the two files.
 
@@ -114,7 +114,7 @@ There is nothing to tune: you choose the behaviour by choosing the plugin. Six o
    uv run apex run config_max.toml --max-steps 4
    ```
 
-   The run works in the foreground, so this terminal is busy until it ends or reaches the step limit. Progress is shown on standard error. Use `--no-progress` to turn it off (`--progress` is the default; both `apex run` and `apex resume` accept it).
+   Progress is shown on standard error. Use `--no-progress` to turn it off (`--progress` is the default; both `apex run` and `apex resume` accept it).
 
 6. Find the run directory. `apex report`, `apex resume` and `apex stop` each take the directory of a run as their argument; below, `RUN_DIR` stands for it. To see the runs APEX has catalogued, oldest first:
 
@@ -122,9 +122,9 @@ There is nothing to tune: you choose the behaviour by choosing the plugin. Six o
    uv run apex runs list
    ```
 
-   Because the terminal that started the run is busy, run this command from a second terminal opened in the APEX folder while the run is in progress, or in the first terminal once the run has finished. Either way the list is oldest first, so the run you just started is the last entry, even after it has finished. Look at the list right after you start each run and write down its directory next to the configuration file name you used, so that runs and configurations stay paired.
+   The list is oldest first, so the run you started most recently is the last entry. Look at the list right after you start each run and write down its directory next to the configuration file name you used, so that runs and configurations stay paired. To do this while a run is still going, open a second terminal in the APEX folder.
 
-   The list is read from the services root. By default that is the folder in the environment variable `$APEX_HOME`, or `~/.apex/service` when that variable is not set. If printing `$APEX_HOME` in your shell gives a folder, that is your services root; if it gives an empty line, the default `~/.apex/service` is used. If `apex runs list` prints no runs even though you have started some, you are most likely looking at the wrong services root. Runs started in another session, or with another `$APEX_HOME`, are catalogued elsewhere. Give that folder with `--root`:
+   The list is read from the services root. By default that is the folder in the environment variable `$APEX_HOME`, or `~/.apex/service` when that variable is not set. If printing `$APEX_HOME` in your shell gives a folder, that is your services root; if it gives an empty line, the default `~/.apex/service` is used. If `apex runs list` prints no runs even though you have started some, you are most likely looking at the wrong services root. Runs started with another `$APEX_HOME` are catalogued elsewhere. Give that folder with `--root`:
 
    ```
    uv run apex runs list --root ~/.apex/service
@@ -132,7 +132,7 @@ There is nothing to tune: you choose the behaviour by choosing the plugin. Six o
 
    `apex runs list` also accepts `--annotation` with a `key=value` pair to show only runs with that annotation.
 
-   To pause a running run, use that second terminal as well:
+   To pause a running run, use a second terminal:
 
    ```
    uv run apex stop RUN_DIR
@@ -277,11 +277,11 @@ Choose it when your question is about *when* the reservoir's base appears, rathe
 - **Trying to set the window on the plugin.** The window comes from your run's configuration, not from the plugin.
 - **Taking the hand-example windows as real.** They are only illustrations.
 - **Expecting `max` or `min` to tell you where a peak is.** They return the amplitude only, not the position of the peak or trough in the window.
-- **Guessing how the attribute is written.** Start from a working configuration and replace only the plugin name in the value of the attribute line. If the configuration has none, it runs with `rms`; to choose another plugin, copy the form of an attribute line from a configuration that has one rather than inventing a key.
+- **Guessing how the attribute is written.** Start from a working configuration that names an AVO attribute and replace only the plugin name in that line. Do not invent a key or section.
 - **Changing more than the attribute when comparing.** Compare the two files to confirm nothing else differs.
 - **Using `mean` to judge strength.** Positive and negative samples cancel in the mean. Use `rms` for overall energy.
 - **Confusing `min` with `sum_negative`.** `min` is one value, the deepest trough. `sum_negative` adds up every negative sample.
-- **Forgetting that `rms` is the default.** A configuration that names no attribute runs with `rms`. If you want a peak or trough, choose `max` or `min` explicitly.
+- **Forgetting that `rms` is the default.** If you want a peak or trough, choose `max` or `min` explicitly.
 - **Reading `trace` as a single number.** It returns samples: unchanged inside the window, zero outside it.
 - **Mixing up `time_shift` with an amplitude attribute.** It returns a two-way time, so do not average it with, or plot it on the same scale as, amplitudes.
 - **Comparing mismatch values across attributes.** Compare the shape of the histories, and never compare `trace` or `time_shift` runs with amplitude runs.
@@ -289,7 +289,6 @@ Choose it when your question is about *when* the reservoir's base appears, rathe
 - **Trying to work out what `--max-steps` counts.** You do not need to. Count the values in the report before and after the resume, as in step 7 and the worked example. The limit 10 there is only an illustration.
 - **Applying the flattening rule too early.** The rule of thumb needs at least four values in the history.
 - **Letting two runs get mixed up.** Give each configuration its own name, and note the run directory right after you start each run.
-- **Running `apex runs list` in the busy terminal.** While a run is in the foreground, open a second terminal for it, or wait until the run has ended.
 - **Reading an empty `apex runs list` as "no runs exist".** It more likely means the wrong services root. Check the value of `$APEX_HOME` and, if needed, pass `--root`.
 - **Treating `sum_negative` as proof.** It is an indicator of soft sand or gas, not a confirmation. Compare it with other evidence.
 - **Picking a plugin from another registry.** `uv run apex plugins` lists plugins from every registry. For example, `run` in the `surrogate_designs` registry is not an AVO attribute. Only plugins in the `avo_attributes` registry belong where your configuration names the attribute.

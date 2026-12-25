@@ -38,6 +38,7 @@ from apex.services import composition, policy, prediction
 from apex.services.api import ApexService, SchemaKind
 from apex.services.approval import fingerprint
 from apex.services.identity import run_id
+from apex.services.plugins import plugin_description
 from apex.storage.catalogue import now
 
 if TYPE_CHECKING:
@@ -57,7 +58,7 @@ Registry = Literal[
     "reflectivity", "avo_attributes", "displacement_kernels", "chop_components",
     "converter_skills", "geomodeling_skills", "variogram_estimators", "simulation_skills",
     "surrogate_models",
-    "surrogate_designs", "case_state_readers",
+    "surrogate_designs", "case_state_readers", "geophysical_surveys",
 ]  # fmt: skip
 
 
@@ -73,7 +74,17 @@ class ListPlugins(_Arguments):
     """Arguments of ``list_plugins``."""
 
     registry: Registry | None = Field(default=None, description="Only this registry.")
-    details: bool = Field(default=False, description="Include each plugin's option types.")
+    names: list[str] | None = Field(
+        default=None,
+        min_length=1,
+        max_length=8,
+        description="Only the plugins of these names, each with its full description (what it "
+        "computes, its conventions); all those to compare in one call.",
+    )
+    details: bool = Field(
+        default=False,
+        description="Include each plugin's option types (with names, their descriptions too).",
+    )
 
 
 class GetSchema(_Arguments):
@@ -745,26 +756,123 @@ def _submitted(spending: Spending, submit: Callable[[], Any]) -> Any:  # noqa: A
 
 
 def _list_plugins(session: ToolSession, args: ListPlugins) -> Any:  # noqa: ANN401
-    rows = []
+    rows: list[dict[str, Any]] = []
+    elsewhere: dict[str, list[str]] = {}
     for info in session.service.plugins():
-        if args.registry and info.registry != args.registry:
-            continue
+        # First, so that nothing below, the hints included, tells of a hidden plugin.
         if session.access is not None and not session.access.plugin(info.registry, info.name):
+            continue
+        if args.names is not None and info.name not in args.names:
+            continue
+        if args.registry and info.registry != args.registry:
+            elsewhere.setdefault(info.name, []).append(info.registry)
             continue
         row: dict[str, Any] = {"registry": info.registry, "name": info.name}
         if info.status:
             row["status"] = info.status
         row["summary"] = info.summary
         properties = info.options.get("properties", {})
+        if args.names is not None:
+            row["description"] = plugin_description(info.registry, info.name)
         if args.details:
+            shown = ("type", "default", "enum", "anyOf", *(("description",) if args.names else ()))
             row["options"] = {
-                k: {key: v[key] for key in ("type", "default", "enum", "anyOf") if key in v}
-                for k, v in properties.items()
+                k: {key: v[key] for key in shown if key in v} for k, v in properties.items()
             }
         else:
             row["options"] = list(properties)
         rows.append(row)
-    return {"plugins": rows}
+    found = {row["name"] for row in rows}
+    where = f"registry {args.registry!r}" if args.registry else "any registry"
+    missing = [
+        f"no plugin {name!r} in {where}"
+        + (f"; it is in {', '.join(elsewhere[name])}" if name in elsewhere else "")
+        for name in dict.fromkeys(args.names or [])
+        if name not in found
+    ]
+    if missing and not rows:
+        raise ConfigError("; ".join(missing) + ": list_plugins without names lists them")
+    if args.names is not None:
+        rows, dropped = _fitting(rows, _room(missing))
+        missing += [_left_out(row) for row in dropped]
+    return {"plugins": rows, "missing": missing} if missing else {"plugins": rows}
+
+
+def _room(missing: list[str]) -> int:
+    """Return the characters an answer has for its plugins, beside what it tells of others."""
+    return RESULT_LIMIT - 100 - len(json.dumps(missing))
+
+
+def _alone(row: Mapping[str, Any]) -> str:
+    """Return how to ask for one plugin alone: a name may be in several registries."""
+    return f"alone, with registry={row['registry']!r}"
+
+
+def _left_out(row: Mapping[str, Any]) -> str:
+    """Return the line that tells of a plugin an answer had no room for."""
+    return f"{row['name']!r} left out, the answer is full: ask for it {_alone(row)}"
+
+
+def _shorter(row: dict[str, Any], alone: int) -> list[dict[str, Any]]:
+    """Return a detailed row without its options' descriptions, then with only their names.
+
+    Each says so in its ``options_note``, with what asking for the plugin alone (an answer of
+    ``alone`` characters) would show.
+    """
+    options: dict[str, dict[str, Any]] = row["options"]
+    plain = {
+        k: {key: v for key, v in option.items() if key != "description"}
+        for k, option in options.items()
+    }
+    ask = f"ask for this plugin {_alone(row)}, to see"
+    without = {**row, "options": plain, "options_note": ""}
+    if _size(row) <= alone:
+        more = f"{ask} them"
+        less = more
+    else:
+        more = less = "they are too long for an answer"
+        without["options_note"] = f"the options' descriptions are left out: {more}"
+        if _size(without) <= alone:
+            less = f"{ask} the types and defaults; the descriptions are too long for an answer"
+    without["options_note"] = f"the options' descriptions are left out: {more}"
+    names = {
+        **row,
+        "options": list(options),
+        "options_note": f"the options' types, defaults and descriptions are left out: {less}",
+    }
+    return [without, names]
+
+
+def _size(row: Any) -> int:  # noqa: ANN401
+    return len(json.dumps(row, default=str)) + 2  # and its separator
+
+
+def _fitting(
+    rows: list[dict[str, Any]], limit: int
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return the rows that fit in ``limit`` characters, and those left out for want of room.
+
+    ``bound`` would cut them without a word, and a model would then describe the lost plugin
+    from memory. A row too long for the room left is shortened (:func:`_shorter`). Each row not
+    yet placed holds the room of its :func:`_left_out` line, so the lines always fit too.
+    """
+    lines = [_size(_left_out(row)) for row in rows]
+    room = limit - sum(lines)
+    kept: list[dict[str, Any]] = []
+    dropped: list[dict[str, Any]] = []
+    for original, line in zip(rows, lines, strict=True):
+        room += line  # its line is needed only if it is left out
+        row = original
+        if isinstance(original["options"], dict) and _size(original) > room:
+            without, names = _shorter(original, _room([]))
+            row = without if _size(without) <= room else names
+        if kept and _size(row) > room:
+            dropped.append(original)
+            room -= line
+            continue
+        kept.append(row)
+        room -= _size(row)
+    return kept, dropped
 
 
 def _get_schema(session: ToolSession, args: GetSchema) -> Any:  # noqa: ANN401
@@ -893,13 +1001,14 @@ def _validate_study(
 
     spec, base = _checked_study(session, path)
     experiment = experiment or spec.study.annotations.get("experiment")
-    study_plan = plan_study(session.service, spec, base)
+    study_plan = plan_study(session.service, spec, base, judge_existing=True)
     checked = study_plan.validation
     if not checked.valid:
         return {"valid": False, "errors": checked.errors[:20]}
     total = study_plan.max_simulator_runs
     return {
         "valid": True,
+        **({"notes": checked.notes[:20]} if checked.notes else {}),
         "runs": len(checked.plans),
         "max_simulator_runs": total,
         **_issue_token(
@@ -919,11 +1028,12 @@ def _validate_prediction(session: ToolSession, path: Path) -> dict[str, Any]:
         return {"valid": False, "errors": [str(error)]}
     _confine_config(session, forecast, sources=[path])
     try:
-        prediction.check_prediction(forecast)  # after the confinement: it reads the run
+        notes = prediction.check_prediction(forecast)  # after the confinement: it reads the run
     except ApexError as error:
         return {"valid": False, "errors": [str(error)]}
     print_ = _prediction_print(forecast.model_dump_json())
-    return {"valid": True, **_issue_token(session, print_, None, 1)}
+    said = {"notes": notes} if notes else {}
+    return {"valid": True, **said, **_issue_token(session, print_, None, 1)}
 
 
 def _validate_optimization(
@@ -1118,7 +1228,7 @@ def _submit_study(session: ToolSession, args: SubmitStudy) -> Any:  # noqa: ANN4
 
     path = _path(session, args.study_file, "study")
     spec, base = _checked_study(session, path)
-    plan = plan_study(session.service, spec, base)
+    plan = plan_study(session.service, spec, base, judge_existing=True)
     if not plan.validation.valid:
         raise ToolFailure("invalid study: " + "; ".join(plan.validation.errors[:5]))
     print_ = fingerprint([p.run_id for p in plan.validation.plans])
@@ -1304,7 +1414,9 @@ def _annotations(session: ToolSession, given: Mapping[str, str]) -> dict[str, st
 #: What each tool does, in a line with an example: short, for small models.
 DESCRIPTIONS = {
     "list_plugins": "List methods, localizations, simulators and other plugins. "
-    'Example: list_plugins(registry="localizations").',
+    'Example: list_plugins(registry="localizations"). With names, their full '
+    "description: what it computes and its conventions. "
+    'Example: list_plugins(registry="metrics", names=["facies_log_score"]).',
     "get_schema": "Get the JSON Schema of a configuration, or one section of it. Examples: "
     'get_schema(kind="study"), get_schema(kind="history_match", section="prior").',
     "validate": "Check a run, study, prediction, optimization or surrogate build file "

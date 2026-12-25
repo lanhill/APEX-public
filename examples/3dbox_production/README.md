@@ -17,7 +17,7 @@ uv run apex run examples/3dbox_production/config_gies.toml         # GIES, on 10
 uv run python examples/3dbox_production/synthetic_demo.py          # all four, with tables and figures
 ```
 
-It needs OPM Flow on `PATH` and the `reservoir` extra (installed by `uv sync`); the demonstration also needs the `plots` extra. A run takes a while: 500 simulations for ES-MDA and up to 1,121 for GIES.
+It needs OPM Flow on `PATH` and the `reservoir` extra (installed by `uv sync`); the demonstration also needs the `plots` extra. A run takes a while: 500 simulations for ES-MDA and up to 1,121 for GIES. The whole demonstration (all four runs) took about 5 hours in a test, so run it overnight or on a cluster; `workers` in the configurations sets how many members run at once (10).
 
 `synthetic_demo.py` (and the notebook `synthetic_demo.ipynb`, its steps one by one) runs the four configurations into `results/`, tabulates the prior and final metrics (`results/comparison/final_metrics.csv`) and the metrics at every kept iteration (`results/comparison/metrics_by_iteration_<run>.csv`) and draws the figures: the metrics over the iterations for the four runs, and per run the observed and simulated rates with the true model's, and per layer the true model and the ensembles' means and spreads (`results/<run>/report`). `--plots-only` redraws them from finished runs.
 

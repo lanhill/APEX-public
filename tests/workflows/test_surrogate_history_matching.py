@@ -19,24 +19,29 @@ checks, and each of ``stop``, ``refit`` and ``simulator`` behaves as §5 says.
 import importlib.util
 import json
 import shutil
+import subprocess
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any, cast
 
 import numpy as np
 import pytest
 
+from apex.algorithms.data_assimilation.gies import GIES
 from apex.core.errors import ConfigError, SurrogateDomainError, WorkflowError
 from apex.core.options import InputFile
-from apex.core.plugins import simulators, surrogate_models
+from apex.core.plugins import priors, simulators, surrogate_models
+from apex.core.simulation import PriorGenerator
 from apex.domain.observations import DataKey
+from apex.domain.state import StateVariable
 from apex.domain.surrogate import SnapshotSet
 from apex.execution.local import SerialExecutor
 from apex.services import composition, surrogates
 from apex.services.summaries import summarize
 from apex.services.validation import validate_history_match
 from apex.simulation.surrogate import SurrogateSimulator
+from apex.storage import surrogate_directory, surrogate_files
 from apex.storage.run_directory import RunDirectory
 from apex.storage.run_results import RunResults
 from apex.storage.surrogate_directory import SurrogateDirectory, load_snapshots
@@ -405,6 +410,40 @@ def test_refits_are_bounded(tmp_path: Path, built: Path) -> None:
     )
     with pytest.raises(SurrogateCheckFailed, match="max_refits"):
         composition.start(config)
+
+
+@pytest.mark.parametrize(
+    ("max_refits", "offered"),
+    [(2, '"refit" or "simulator"'), (0, '"refit" with a larger max_refits or "simulator"')],
+)
+def test_a_stopped_check_offers_what_a_resume_accepts(
+    tmp_path: Path, built: Path, max_refits: int, offered: str
+) -> None:
+    """A plain surrogate's run stopped by its check may resume with either policy; with no
+    refit left, "refit" needs a larger max_refits, whatever the policy that stopped it."""
+    config = cases.write_case(
+        tmp_path, name="hm",
+        surrogate=_section(_biased(built), check_every=1, max_refits=max_refits),
+    )  # fmt: skip
+    with pytest.raises(SurrogateCheckFailed) as error:
+        composition.start(config)
+    assert f"what to do (on_check_failure = {offered}), or rebuild" in str(error.value)
+
+
+def test_a_method_that_cannot_rescore_is_told_to_start_again(
+    tmp_path: Path, built: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An iterative method without ``rescore_accepted`` takes neither policy: the stop says to
+    rebuild the surrogate and start a new run, not to resume with one."""
+    config = cases.write_case(
+        tmp_path, name="hm", method=cases.GIES,
+        surrogate=_section(_biased(built), check_every=1),
+    )  # fmt: skip
+    monkeypatch.setattr(GIES, "rescore_accepted", None)
+    with pytest.raises(SurrogateCheckFailed) as error:
+        composition.start(config)
+    assert "rebuild the surrogate and start a new run" in str(error.value)
+    assert 'on_check_failure = "refit"' not in str(error.value)
 
 
 def test_resume_is_bit_identical_across_checks_and_a_refit(tmp_path: Path, built: Path) -> None:
@@ -1764,3 +1803,469 @@ def test_the_extra_fit_only_keys_change_no_check_score_or_metric(tmp_path: Path)
         np.testing.assert_array_equal(plain[key], extra[key])
     for key in ("final_data_mismatch_mean", "prior_data_mismatch_mean", "final_metrics"):
         assert plain_summary[key] == extra_summary[key]
+
+
+# ------------------------------------------- variables the surrogate was not trained on
+
+
+def _with_depth(config: Path, mean: float, std: float) -> Path:
+    """Add the scalar state variable ``depth`` (in [1, 9]) to a case written by ``write_case``.
+
+    The linear simulator does not read it, so the simulator stack stays the build's.
+    """
+    text = config.read_text()
+    variable = '\n[[state.variables]]\nname = "depth"\nsize = 1\nlower = 1.0\nupper = 9.0\n'
+    prior = (
+        "\n[prior.variables.depth]\n"
+        f'name = "gaussian"\noptions = {{ mean = {mean}, std = {std} }}\n'
+    )
+    text = text.replace("\n[prior]\n", f"{variable}\n[prior]\n")
+    config.write_text(text.replace("\n[observations]\n", f"{prior}\n[observations]\n"))
+    np.savez(config.parent / "truth.npz", x=cases.TRUTH, depth=np.array([5.0]))
+    return config
+
+
+#: Clipped to the lower bound, 1, in every member (gaussian refuses std = 0); and to 9.
+CONSTANT, OTHER, VARIED = (-50.0, 0.1), (60.0, 0.1), (5.0, 1.0)
+
+
+def _depth_built(folder: Path, depth: tuple[float, float]) -> Path:
+    """Build a surrogate on a case with ``depth``, from its prior; return its manifest."""
+    _with_depth(cases.write_case(folder, name="base", prior_std=2.0), *depth)
+    path = cases.write_build(folder, PLUGIN, case="base.toml", name="deep")
+    text = path.read_text()
+    box = next(line for line in text.splitlines() if line.startswith("box"))
+    path.write_text(text.replace('plan = "lhs"', 'plan = "prior"').replace(box, ""))
+    surrogates.build(path)
+    return folder / "runs" / "deep" / "model" / "surrogate.json"
+
+
+@pytest.mark.parametrize("outside", ["stop", "simulator", "surrogate"])
+def test_a_variable_the_surrogate_never_saw_is_refused(
+    tmp_path: Path, built: Path, outside: str
+) -> None:
+    """The model answers without it, the same for every value: refused by validate, too."""
+    case = cases.write_case(tmp_path, surrogate=_section(built, outside=outside))
+    _with_depth(case, *VARIED)
+    found = validate_history_match(case)
+    assert not found.valid
+    assert "was not trained on depth, which this run estimates" in found.errors[0]
+    assert "Build the surrogate again" in found.errors[0]
+    assert "take it out of this run's [[state.variables]]" in found.errors[0]
+    with pytest.raises(ConfigError, match="was not trained on depth"):
+        composition.start(case)
+    assert not (_run(tmp_path, "hm") / "state.json").exists()
+
+
+@pytest.mark.parametrize("outside", ["stop", "simulator", "surrogate"])
+def test_a_variable_the_build_held_constant_is_refused_when_the_run_varies_it(
+    tmp_path: Path, outside: str
+) -> None:
+    model = _depth_built(tmp_path, CONSTANT)
+    section = _section(model, outside=outside)
+    varied = _with_depth(cases.write_case(tmp_path, name="varied", surrogate=section), *VARIED)
+    found = validate_history_match(varied)
+    assert not found.valid
+    assert "had one value of depth, which this run estimates" in found.errors[0]
+    assert "give every member the build's value (depth: 1.0;" in found.errors[0]
+    assert "[[state.variables]]" not in found.errors[0]  # the template must stay the build's
+    composition.build_run(composition.load_config(varied))  # judged on a prior, not here
+    with pytest.raises(ConfigError, match="had one value of depth"):
+        composition.start(varied)
+    assert not (_run(tmp_path, "varied") / "state.json").exists()  # before any forecast
+
+
+@pytest.mark.parametrize("failure", [
+    RuntimeError("the program exceeded 600 s"), ImportError("no module"), KeyError("poro"),
+    IndexError("out of range"), MemoryError("8 GB"), subprocess.TimeoutExpired("snesim", 600),
+    subprocess.CalledProcessError(1, "snesim"), None,
+])  # fmt: skip
+def test_a_prior_that_cannot_be_drawn_is_a_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: Exception | None
+) -> None:
+    """Validation says so instead of failing: a generator's program that fails, and a corrupt
+    ``file`` prior (which the run itself would then report)."""
+    model = _depth_built(tmp_path, CONSTANT)
+    case = cases.write_case(tmp_path, name="v", surrogate=_section(model, outside="surrogate"))
+    text = _with_depth(case, *VARIED).read_text()
+    if failure is not None:
+
+        def fails(*args: object) -> None:
+            raise failure
+
+        monkeypatch.setattr(composition, "_generated", fails)
+        said = f"{type(failure).__name__}: {failure}"
+    else:
+        (tmp_path / "prior.npz").write_bytes(b"PK\x03\x04 junk")
+        mean, std = VARIED
+        own = f'name = "gaussian"\noptions = {{ mean = {mean}, std = {std} }}'
+        assert text.count(own) == 1
+        case.write_text(
+            text.replace(own, 'name = "file"\noptions = { ensemble_file = "prior.npz" }')
+        )
+        said = "BadZipFile"
+    found = validate_history_match(case)
+    assert found.valid, found.errors
+    assert found.plan is not None
+    (warning,) = [w for w in found.plan.warnings if "depth" in w]
+    assert "cannot be drawn" in warning
+    assert said in warning
+
+
+def test_a_constant_a_parameterization_computes_is_warned_of(tmp_path: Path) -> None:
+    """``depth`` is 1 in every member of the prior, from a ``u`` that varies: an update could
+    move it."""
+    model = _depth_built(tmp_path, CONSTANT)
+    case = cases.write_case(tmp_path, name="s", surrogate=_section(model, outside="surrogate"))
+    text = _with_depth(case, *VARIED).read_text()
+    text = text.replace('name = "depth"', 'name = "u"').replace("variables.depth", "variables.u")
+    np.savez(tmp_path / "truth.npz", x=cases.TRUTH, u=np.array([5.0]))
+    case.write_text(
+        text + '\n[[parameterizations]]\nname = "control_scaling"\noptions = '
+        '{ variable = "u", lower = 1.0, upper = 1.000000001, output = "depth" }\n'
+    )
+    found = validate_history_match(case)
+    assert found.valid, found.errors
+    assert found.plan is not None
+    (warning,) = [w for w in found.plan.warnings if "depth" in w]
+    assert "an update may give a member another value" in warning
+    # Varied through u: the advice is to hold u, since depth has no prior to set.
+    case.write_text(case.read_text().replace("upper = 1.000000001", "upper = 2.0"))
+    found = validate_history_match(case)
+    assert not found.valid
+    assert "(depth: computed by [[parameterizations]], so hold the state" in found.errors[0]
+
+
+def test_a_variable_constant_in_the_build_and_the_run_is_accepted(tmp_path: Path) -> None:
+    """The same value: nothing to say, and the run ends. Another one: the plan warns."""
+    model = _depth_built(tmp_path, CONSTANT)
+    section = _section(model, outside="surrogate")
+    same = _with_depth(cases.write_case(tmp_path, name="same", surrogate=section), *CONSTANT)
+    found = validate_history_match(same)
+    assert found.plan is not None
+    assert not any("depth" in w for w in found.plan.warnings)
+    composition.start(same)
+    other = _with_depth(cases.write_case(tmp_path, name="other", surrogate=section), *OTHER)
+    found = validate_history_match(other)
+    assert found.valid, found.errors
+    assert found.plan is not None
+    (warning,) = [w for w in found.plan.warnings if "depth" in w]
+    assert "every member of this run has another one" in warning
+    composition.start(other)  # and its log has the warning
+    events = (_run(tmp_path, "other") / "events.jsonl").read_text().splitlines()
+    (logged,) = [e for e in map(json.loads, events) if e.get("event") == "surrogate_inputs"]
+    assert warning in logged.values()
+
+
+def test_a_variable_the_build_varied_is_accepted(tmp_path: Path) -> None:
+    model = _depth_built(tmp_path, VARIED)
+    case = cases.write_case(tmp_path, surrogate=_section(model, outside="surrogate"))
+    found = validate_history_match(_with_depth(case, *VARIED))
+    assert found.valid, found.errors
+    assert found.plan is not None
+    assert not any("depth" in w for w in found.plan.warnings)
+
+
+def test_untrained_variables_are_judged_after_the_parameterizations(tmp_path: Path) -> None:
+    """The state's ``u`` becomes the ``depth`` the model knows; as ``height`` it does not."""
+    model = _depth_built(tmp_path, VARIED)
+    case = cases.write_case(tmp_path, surrogate=_section(model, outside="surrogate"))
+    text = _with_depth(case, *VARIED).read_text()
+    text = text.replace('name = "depth"', 'name = "u"').replace("variables.depth", "variables.u")
+    np.savez(tmp_path / "truth.npz", x=cases.TRUTH, u=np.array([5.0]))
+    scaling = (
+        '\n[[parameterizations]]\nname = "control_scaling"\n'
+        'options = {{ variable = "u", lower = 0.0, upper = 1.0, output = "{}" }}\n'
+    )
+    case.write_text(text + scaling.format("depth"))
+    found = validate_history_match(case)
+    assert found.valid, found.errors
+    case.write_text(text + scaling.format("height"))
+    found = validate_history_match(case)
+    assert not found.valid
+    assert "was not trained on height" in found.errors[0]
+
+
+def _as_before(model: Path) -> None:
+    """Take from a manifest what builds record since 2026-12-23."""
+    document = json.loads(model.read_text())
+    assert document.pop("input_sizes")
+    document.pop("constant_inputs", None)
+    model.write_text(json.dumps(document))
+
+
+def _copied(model: Path, folder: Path) -> Path:
+    """Copy a model's own folder, without its build's snapshots."""
+    shutil.copytree(model.parent, folder / "model")
+    return folder / "model" / model.name
+
+
+def test_a_copied_model_knows_its_inputs(tmp_path: Path) -> None:
+    """Without its build's directory, alone or beside another build's snapshots, it refuses
+    and accepts the same runs."""
+    model = _depth_built(tmp_path, CONSTANT)
+    other = _depth_built(tmp_path / "varied", VARIED)
+    copy = _copied(model, tmp_path / "copy")
+    for beside in (False, True):
+        if beside:
+            shutil.copy(other.parent.parent / "snapshots.npz", tmp_path / "copy")
+        section = _section(copy, outside="surrogate")
+        varied = _with_depth(cases.write_case(tmp_path, name="v", surrogate=section), *VARIED)
+        found = validate_history_match(varied)
+        assert not found.valid
+        assert "(depth: 1.0;" in found.errors[0]
+        same = _with_depth(cases.write_case(tmp_path, name="s", surrogate=section), *CONSTANT)
+        found = validate_history_match(same)
+        assert found.valid, found.errors
+
+
+def test_an_older_copied_model_needs_its_own_snapshots(tmp_path: Path) -> None:
+    """With them it refuses as a new one; without, or beside another build's, it warns."""
+    model = _depth_built(tmp_path, CONSTANT)
+    _as_before(model)
+    other = _depth_built(tmp_path / "varied", VARIED)
+    copy = _copied(model, tmp_path / "copy")
+    case = cases.write_case(tmp_path, name="v", surrogate=_section(copy, outside="surrogate"))
+    _with_depth(case, *VARIED)
+    for source in (None, other):
+        if source is not None:
+            shutil.copy(source.parent.parent / "snapshots.npz", tmp_path / "copy")
+        found = validate_history_match(case)
+        assert found.valid, found.errors
+        assert found.plan is not None
+        assert any("cannot be told" in w and "depth" in w for w in found.plan.warnings)
+    shutil.copy(model.parent.parent / "snapshots.npz", tmp_path / "copy")
+    found = validate_history_match(case)
+    assert not found.valid
+    assert "had one value of depth" in found.errors[0]
+
+
+@pytest.mark.parametrize("why", ["undeclared", "cells", "values"])
+def test_validation_leaves_a_costly_or_undeclared_prior_to_the_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, why: str
+) -> None:
+    """A generator that does not say a validation may draw it (it may start programs or clear
+    a run's folder), or a large prior: never drawn there, a warning; the start judges it."""
+    model = _depth_built(tmp_path, CONSTANT)
+    case = cases.write_case(tmp_path, name="v", surrogate=_section(model, outside="surrogate"))
+    _with_depth(case, *VARIED)
+    if why == "undeclared":
+        monkeypatch.delattr(priors.factory("gaussian"), "drawn_in_validation")
+    else:
+        limit = "VALIDATION_DRAW_SIZE" if why == "cells" else "VALIDATION_DRAW_VALUES"
+        monkeypatch.setattr(surrogates, limit, 0)
+    drawn: list[str] = []
+    generated = composition._generated
+
+    def counted(generator: PriorGenerator, variable: StateVariable, *args: Any) -> object:  # noqa: ANN401
+        drawn.append(variable.name)
+        return generated(generator, variable, *args)
+
+    monkeypatch.setattr(composition, "_generated", counted)
+    found = validate_history_match(case)
+    assert found.valid, found.errors
+    assert found.plan is not None
+    (warning,) = [w for w in found.plan.warnings if "depth" in w]
+    assert "the run's start will tell" in warning
+    assert ("depth (gaussian)" in warning) == (why == "undeclared")
+    assert drawn == []
+    with pytest.raises(ConfigError, match="had one value of depth"):
+        composition.start(case)
+    assert drawn == ["x", "depth"]  # once
+
+
+def test_which_generators_validation_draws() -> None:
+    """Those that start programs, change NumPy's global state or are slow do not say so."""
+    allowed = {
+        n for n in priors.names() if getattr(priors.factory(n), "drawn_in_validation", False)
+    }
+    assert allowed == {"file", "gaussian", "gaussian_field"}
+
+
+def test_a_resume_judges_the_stored_prior_and_draws_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = _depth_built(tmp_path, CONSTANT)
+    section = _section(model, outside="surrogate")
+    half = _with_depth(cases.write_case(tmp_path, name="half", surrogate=section), *VARIED)
+    same = _with_depth(cases.write_case(tmp_path, name="same", surrogate=section), *CONSTANT)
+    with monkeypatch.context() as patched:  # started before this was checked
+        patched.setattr(composition, "_judge_prior", lambda *args: None)
+        composition.start(half, max_steps=1)
+    composition.start(same, max_steps=1)
+
+    def draws(*args: object) -> None:
+        raise AssertionError("a resume drew the prior")
+
+    monkeypatch.setattr(composition, "draw_prior_ensemble", draws)
+    with pytest.raises(ConfigError, match=r"had one value of depth.*must be started again"):
+        composition.resume(_run(tmp_path, "half"))
+    composition.resume(_run(tmp_path, "same"))
+
+
+def test_a_model_on_a_partial_simulation_is_refused_for_what_is_true(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Such a model's forecasts do follow the variable in part, through the member's own run:
+    neither the refusal nor a warning says that they do not."""
+    model = _depth_built(tmp_path, CONSTANT)
+    active = surrogates.active_model(model)
+    assert not surrogates._simulates_part(active)
+    early = SimpleNamespace(manifest=active.manifest, model=SimpleNamespace(predict_from_early=1))
+    coarse = SimpleNamespace(manifest=SimpleNamespace(coarse=object()), model=object())
+    assert surrogates._simulates_part(cast(Any, early))
+    assert surrogates._simulates_part(cast(Any, coarse))
+    monkeypatch.setattr(surrogates, "_simulates_part", lambda original: True)
+    section = _section(model, outside="surrogate")
+    case = _with_depth(cases.write_case(tmp_path, name="v", surrogate=section), *VARIED)
+    (error,) = validate_history_match(case).errors
+    assert "only the simulation each forecast starts from follows it" in error
+    assert "do not follow it" not in error
+    case = _with_depth(cases.write_case(tmp_path, name="o", surrogate=section), *OTHER)
+    found = validate_history_match(case)
+    assert found.plan is not None
+    (warning,) = [w for w in found.plan.warnings if "depth" in w]
+    assert "what the surrogate makes of each member's own simulation is that" in warning
+    assert "forecasts are those" not in warning
+
+
+def test_a_manifest_records_its_inputs(tmp_path: Path) -> None:
+    """One value in every run: a number when its entries agree, all of them otherwise."""
+    model = _depth_built(tmp_path, CONSTANT)
+    manifest = read_surrogate(model).manifest
+    assert manifest.input_sizes == {"x": cases.TRUTH.size, "depth": 1}
+    assert manifest.constant_inputs == {"depth": 1.0}
+    inputs = {"a": np.tile([[1.0], [2.0]], (1, 3)), "b": np.arange(6.0).reshape(2, 3)}
+    assert surrogate_files._constant(inputs) == {"a": [1.0, 2.0]}
+    many = np.arange(surrogate_files.CONSTANT_ENTRIES + 1.0)
+    assert surrogate_files._constant({"a": many[:, None], "b": 0 * many[:, None]}) == {
+        "a": None, "b": 0.0,
+    }  # fmt: skip
+    recorded = {"input_sizes": {"a": 2, "c": 3}, "constant_inputs": {"a": [1.0, 2.0], "c": 0.5}}
+    given = manifest.model_copy(update=recorded)
+    np.testing.assert_array_equal(given.constant_values()["a"], [1.0, 2.0])
+    np.testing.assert_array_equal(given.constant_values()["c"], [0.5, 0.5, 0.5])
+    for damaged in ({"depth": [1.0, 2.0]}, {"other": 1.0}):
+        document = json.loads(model.read_text()) | {"constant_inputs": damaged}
+        with pytest.raises(ValueError, match="the manifest is damaged"):
+            type(manifest).model_validate(document)
+
+
+#: A manifest's fields at bb48aa8a (2026-12-22): an earlier APEX refuses any other.
+EARLIER_FIELDS = frozenset({
+    "format", "plugin", "plugin_version", "options", "keys", "fields", "field_times",
+    "domain", "gate", "provenance", "snapshots", "fit", "apex_commit", "model", "arrays",
+    "coarse", "control_box", "input_sizes", "control_inputs", "validation", "reference_pack",
+})  # fmt: skip
+
+
+def test_earlier_code_reads_a_new_model_without_a_constant_input(tmp_path: Path) -> None:
+    """Only a model with a constant input has a field that earlier code does not know."""
+    varied = _depth_built(tmp_path / "varied", VARIED)
+    document = json.loads(varied.read_text())
+    assert set(document) <= EARLIER_FIELDS
+    assert document["input_sizes"] == {"x": cases.TRUTH.size, "depth": 1}
+    assert "control_inputs" not in document  # so that a prediction is checked as before
+    constant = json.loads(_depth_built(tmp_path / "constant", CONSTANT).read_text())
+    assert set(constant) - EARLIER_FIELDS == {"constant_inputs"}
+
+
+def test_a_copied_model_without_a_constant_input_knows_that_it_has_none(tmp_path: Path) -> None:
+    """Told from its manifest alone, without a warning; an optimization's build, which has
+    ``control_inputs`` too, does not tell."""
+    copy = _copied(_depth_built(tmp_path, VARIED), tmp_path / "copy")
+    manifest = read_surrogate(copy).manifest
+    found = surrogates._recorded_inputs(copy, manifest)
+    assert found is not None
+    assert found.names == {"x", "depth"}
+    assert found.constant is not None
+    assert not found.constant
+    section = _section(copy, outside="surrogate")
+    case = _with_depth(cases.write_case(tmp_path, surrogate=section), *VARIED)
+    checked = validate_history_match(case)
+    assert checked.valid, checked.errors
+    assert checked.plan is not None
+    assert not any("depth" in w for w in checked.plan.warnings)
+    older = manifest.model_copy(update={"control_inputs": {"depth": ([0.0], [1.0])}})
+    found = surrogates._recorded_inputs(copy, older)
+    assert found is not None
+    assert found.constant is None
+
+
+def test_constant_values_too_many_for_the_manifest(tmp_path: Path) -> None:
+    """Read from the build's snapshots; without them a prior that varies is refused still."""
+    model = _depth_built(tmp_path, CONSTANT)
+    document = json.loads(model.read_text())
+    document["constant_inputs"]["depth"] = None
+    model.write_text(json.dumps(document))
+    section = _section(model, outside="surrogate")
+    varied = _with_depth(cases.write_case(tmp_path, name="v", surrogate=section), *VARIED)
+    same = _with_depth(cases.write_case(tmp_path, name="s", surrogate=section), *CONSTANT)
+    assert "(depth: 1.0;" in validate_history_match(varied).errors[0]
+    found = validate_history_match(same)
+    assert found.plan is not None
+    assert not any("depth" in w for w in found.plan.warnings)
+    (model.parent.parent / "snapshots.npz").unlink()
+    (error,) = validate_history_match(varied).errors
+    assert "(depth: in the build's snapshots.npz, which cannot be read here;" in error
+    found = validate_history_match(same)
+    assert found.plan is not None
+    (warning,) = [w for w in found.plan.warnings if "depth" in w]
+    assert "if it is another one" in warning
+
+
+def test_a_model_that_records_no_inputs_is_warned_of(tmp_path: Path, built: Path) -> None:
+    _as_before(built)
+    (built.parent.parent / "snapshots.npz").unlink()
+    case = _with_depth(cases.write_case(tmp_path, surrogate=_section(built)), *VARIED)
+    found = validate_history_match(case)
+    assert found.valid, found.errors
+    assert found.plan is not None
+    (warning,) = [w for w in found.plan.warnings if "cannot be told" in w]
+    assert "(x, depth)" in warning
+
+
+def test_older_runs_with_an_untrained_variable_stay_readable(
+    tmp_path: Path, built: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run made before the check: complete, its resume gives its result and its summary is
+    read; in progress, its resume is refused, saying to start it again."""
+    section = _section(built)
+    done = _with_depth(cases.write_case(tmp_path, name="done", surrogate=section), *VARIED)
+    half = _with_depth(cases.write_case(tmp_path, name="half", surrogate=section), *VARIED)
+    with monkeypatch.context() as patched:
+        patched.setattr(surrogates, "_refuse_untrained", lambda *args, **kwargs: ([], None))
+        posterior = composition.start(done).posterior
+        composition.start(half, max_steps=1)
+    np.testing.assert_array_equal(composition.resume(_run(tmp_path, "done")).posterior, posterior)
+    assert {"done", "half"} <= {s.name for s in summarize([tmp_path / "runs"])}
+    with pytest.raises(ConfigError, match=r"not trained on depth.*must be started again"):
+        composition.resume(_run(tmp_path, "half"))
+
+
+def test_constant_snapshot_inputs_reads_every_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Against the inputs read whole, over blocks of two rows; one varying row is enough."""
+    monkeypatch.setattr(surrogate_directory, "_CONSTANT_BLOCK", 6)
+    held = np.tile(np.array([[1.0], [2.0], [3.0], [4.0], [5.0]]), (1, 3))
+    late = held.copy()
+    late[4, 2] = 6.0
+    layout = [{"name": n, "size": 5} for n in ("held", "late")]
+    np.savez(tmp_path / "s.npz", layout=np.array(json.dumps(layout)), input_0=held, input_1=late)
+    found = surrogate_directory.constant_snapshot_inputs(tmp_path / "s.npz")
+    assert set(found) == {"held"}
+    np.testing.assert_array_equal(found["held"], held[:, 0])
+    # Stored column by column too.
+    np.savez(tmp_path / "f.npz", layout=np.array(json.dumps(layout)),
+             input_0=np.asfortranarray(held), input_1=np.asfortranarray(late))  # fmt: skip
+    found = surrogate_directory.constant_snapshot_inputs(tmp_path / "f.npz")
+    assert set(found) == {"held"}
+    np.testing.assert_array_equal(found["held"], held[:, 0])
+    (tmp_path / "bad.npz").write_bytes(b"PK\x03\x04 not a zip")
+    with pytest.raises(ConfigError, match="cannot read the snapshots"):
+        surrogate_directory.constant_snapshot_inputs(tmp_path / "bad.npz")
+    np.savez(tmp_path / "none.npz", layout=np.array(json.dumps(layout[:1])),
+             input_0=np.empty((5, 0)))  # fmt: skip
+    with pytest.raises(ConfigError, match="holds no run"):
+        surrogate_directory.constant_snapshot_inputs(tmp_path / "none.npz")

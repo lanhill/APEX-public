@@ -50,6 +50,7 @@ __all__ = [
     "EclipseFiles",
     "Grid",
     "column_centres",
+    "deck_unit",
     "face_areas",
     "grid_unit_stated",
 ]
@@ -90,6 +91,25 @@ _PHASE_BITS = {"oil": 1, "water": 2, "gas": 4}
 
 #: EGRID ``GRIDUNIT`` lengths in m.
 _GRID_UNITS = {"METRES": 1.0, "FEET": 0.3048, "CM": 0.01}
+
+
+def deck_unit(name: str, units: UnitSystem) -> str | None:
+    """Return the unit an Eclipse-format file writes an array in, else ``None``.
+
+    By the array's quantity in the deck's unit system (a key of
+    :data:`~apex.domain.case_state.SI_UNITS`); ``None`` for an array whose quantity is not
+    known. Shared by every reader of deck units (a predicted case states them so too).
+    """
+    quantity = _QUANTITIES.get(name.upper())
+    if quantity is None:
+        return None
+    if quantity == "fraction":
+        return "1"
+    if quantity == "permeability":
+        return "mD"
+    if quantity == "temperature":
+        return units.temperature
+    return _UNITS[units.name][quantity]
 
 
 @dataclass(frozen=True)
@@ -320,6 +340,11 @@ class EclipseFiles:
         path = Path(f"{self._case}.UNRST")
         return self._open(path) if path.exists() else None
 
+    @property
+    def start_date(self) -> dt.date | None:
+        """The run's start, from its INIT, or ``None`` if it holds none."""
+        return self._start_date
+
     def _time(self, restart: _Restart) -> StateTime:
         """Return a restart's time: its date (INTEHEAD) and elapsed time.
 
@@ -533,16 +558,7 @@ class EclipseFiles:
 
     def unit(self, name: str) -> str | None:
         """Return the unit of an array the reader knows (deck units), else ``None``."""
-        quantity = _QUANTITIES.get(name.upper())
-        if quantity is None:
-            return None
-        if quantity == "fraction":
-            return "1"
-        if quantity == "permeability":
-            return "mD"
-        if quantity == "temperature":
-            return self._units.temperature
-        return _UNITS[self._units.name][quantity]
+        return deck_unit(name, self._units)
 
     @cached_property
     def run_end(self) -> dt.date | None:

@@ -216,8 +216,8 @@ class LengthScale(ChopComponent):
     "prior"``, the paper's rho^0) or of the current one (``"current"``, the published
     code's, recomputed before each update). ``mode = "data"`` has one length scale per
     datum (P-AutoAdaLoc-0), ``"scalar"`` one per member (P-AutoAdaLoc-1). The published
-    code's taper is ``factor = 2`` (its ``2 (l + 1e-6)``), the default (the user, 2026-10-11:
-    with the paper's formula, 1, and its prior, the taper zeroed most of the gain on 5Spots).
+    code's taper is ``factor = 2`` (its ``2 (l + 1e-6)``), the default
+    (with the paper's formula, 1, and its prior, the taper zeroed most of the gain on 5Spots).
 
     The hyper-update taper is the same rule on the correlations of the length scales with
     the new forecast, column ``s`` scaled by ``l_j[s]`` (the code's ``update_hyper``).

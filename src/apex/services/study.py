@@ -338,14 +338,26 @@ def switch_simulator(section: dict[str, Any], name: str) -> dict[str, Any]:
 
 
 def plan_study(
-    service: "ApexService", spec: StudySpec, base_dir: Path, output_root: Path | None = None
+    service: "ApexService",
+    spec: StudySpec,
+    base_dir: Path,
+    output_root: Path | None = None,
+    *,
+    judge_existing: bool = False,
+    check: Callable[[Any], None] | None = None,
 ) -> StudyPlan:
-    """Expand and validate every cell; check the budget (``output_root``: see :func:`expand`)."""
+    """Expand and validate every cell; check the budget (``output_root``: see :func:`expand`).
+
+    ``judge_existing``: for a validation or a submission, judge the predictions of runs that
+    exist already too (:func:`_judge_predictions`), which reads those runs and the files the
+    predictions name; ``check`` sees each prediction before (a web-UI user's access).
+    """
     try:
         cells = expand(spec, service.root, base_dir, output_root)
     except ConfigError as error:
         return StudyPlan(spec, [], Validation(valid=False, errors=[str(error)]))
     errors: list[str] = []
+    notes: list[str] = []
     plans: list[RunPlan] = []
     costs: list[tuple[str, int, int | None]] = []
     valid_cells: list[PlannedCell] = []
@@ -364,19 +376,27 @@ def plan_study(
             arm = label.rsplit("/", 1)[0]
             costs.append((arm, cell.replicate, None if runs is None or predictions is None
                           else runs + predictions))  # fmt: skip
-        errors += [f"{label}: {e}" for e in _prediction_violations(service, spec, cell, base_dir)]
+        refused, said = _judge_predictions(
+            service, spec, cell, base_dir,
+            None if validation.plan is None or not judge_existing else validation.plan.run_id,
+            check,
+        )  # fmt: skip
+        errors += [f"{label}: {e}" for e in refused]
+        notes += [f"{label}: {n}" for n in said]
         if not validation.errors:
             valid_cells.append(cell)
     unrecorded = _unrecorded_metrics(spec, valid_cells)
     errors += list(unrecorded.values())
     # One refusal per metric: a metric no cell records is not also refused for its label.
     errors += _unknown_metric_labels(spec, valid_cells, skip=set(unrecorded))
-    plan = StudyPlan(spec, cells, Validation(valid=not errors, errors=errors, plans=plans), skipped)
+    checked = Validation(valid=not errors, errors=errors, plans=plans, notes=notes)
+    plan = StudyPlan(spec, cells, checked, skipped)
     limit = spec.study.budget.max_simulator_runs
     total = plan.max_simulator_runs
     if not errors and limit is not None and (total is None or total > limit):
         errors.append(over_budget(total, limit, costs))
-        plan = StudyPlan(spec, cells, Validation(valid=False, errors=errors, plans=plans), skipped)
+        checked = checked.model_copy(update={"valid": False, "errors": errors})
+        plan = StudyPlan(spec, cells, checked, skipped)
     return plan
 
 
@@ -509,34 +529,65 @@ def _datatypes(config: HistoryMatchConfig) -> set[str] | None:
     return found
 
 
-def _prediction_violations(
-    service: "ApexService", spec: StudySpec, cell: PlannedCell, base_dir: Path
-) -> list[str]:
-    """Return what the ``[policy]`` refuses in a cell's predictions.
+def _judge_predictions(
+    service: "ApexService",
+    spec: StudySpec,
+    cell: PlannedCell,
+    base_dir: Path,
+    run: str | None,
+    check: Callable[[Any], None] | None,
+) -> tuple[list[str], list[str]]:
+    """Return what refuses a cell's predictions, and what is to be said of them.
 
     Checked when the study is planned, so a refused prediction stops the study before any
-    cell is queued (it was found only after, and the cells rolled back): the prediction as
-    configured, and what would run (the cell's configuration with the prediction's
-    simulator).
+    cell is queued (it was found only after, and the cells rolled back):
+
+    - under a ``[policy]``, the prediction as configured, and what would run (the
+      cell's configuration with the prediction's simulator);
+    - if the cell's run (``run``: its content id) is there already, so that the study would
+      reuse it, everything the prediction's submission checks on it
+      (:meth:`ApexService.validate_prediction`), in the folder the catalogue has it in. A run
+      still to be made is judged when its prediction starts. ``check`` sees the prediction,
+      and the configuration it runs, before anything it names is read.
     """
     from apex.services import policy
-    from apex.services.prediction import simulator_section
+    from apex.services.access import SUBMITTED_BY
+    from apex.services.composition import snapshot_config
+    from apex.services.identity import owned_run_id
+    from apex.services.prediction import as_predicted, simulator_section
+    from apex.storage.run_directory import RunDirectory
 
+    if not spec.study.predictions:
+        return [], []
     rules = service.jobs.settings.policy
-    if not policy.active(rules) or not spec.study.predictions:
-        return []
+    # As submit_run finds it: a guest reuses only their own runs.
+    owned = None if run is None else owned_run_id(run, spec.study.annotations.get(SUBMITTED_BY))
+    existing = None if owned is None else service.store.find(owned)
     assert cell.config.run.output_dir is not None
     problems: list[str] = []
+    notes: list[str] = []
     for template in spec.study.predictions:
+        named = f"prediction {template.get('prediction', {}).get('name')!r}: "
         try:
-            config = _prediction_config(template, cell.config.run.output_dir, base_dir)
-            policy.check(config, rules, service.root)
-            simulator = simulator_section(config, cell.config)
-            policy.check(cell.config.model_copy(update={"simulator": simulator}), rules,
-                         service.root)  # fmt: skip
+            if policy.active(rules):
+                config = _prediction_config(template, cell.config.run.output_dir, base_dir)
+                policy.check(config, rules, service.root)
+                simulator = simulator_section(config, cell.config)
+                policy.check(cell.config.model_copy(update={"simulator": simulator}), rules,
+                             service.root)  # fmt: skip
+            if existing is None or not (existing.path / "config.json").is_file():
+                continue
+            config = _prediction_config(template, existing.path, base_dir)
+            if check is not None:
+                check(config)
+                check(as_predicted(config, snapshot_config(RunDirectory(existing.path))))
+            found = service.validate_prediction(config)
         except ConfigError as error:  # PolicyViolation, or an invalid template
-            problems.append(f"prediction {template.get('prediction', {}).get('name')!r}: {error}")
-    return problems
+            problems.append(f"{named}{error}")
+            continue
+        problems += [f"{named}{e}" for e in found.errors]
+        notes += [f"{named}{n}" for n in found.notes]
+    return problems, notes
 
 
 def submit_study(
@@ -575,7 +626,7 @@ def submit_study(
         If it needs a person's approval first.
     """
     check_study_name(service, spec.study.name, spec.study.annotations)
-    plan = plan_study(service, spec, base_dir, output_root)
+    plan = plan_study(service, spec, base_dir, output_root, judge_existing=True, check=check)
     # The caller's check first: what a user may not use is refused as such, before whether
     # it would be valid is said (a hidden plugin is not described).
     if check is not None:

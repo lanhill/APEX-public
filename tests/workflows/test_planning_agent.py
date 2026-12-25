@@ -553,6 +553,14 @@ def test_a_localization_study_runs_every_arm_at_both_sizes_or_at_the_cases_alone
     # An unknown cost has no budget to fit both sizes in: every arm once, none trimmed.
     unknown = rules(facts.model_copy(update={"max_cells": None, "max_variants": 1000}), goal)
     assert [v.name for v in unknown.variants] == arms
+    # Fewer arms allowed than the rules' localizations: the first ones, and it says so.
+    two = rules(facts.model_copy(update={"max_cells": 1000, "max_variants": 2}), goal)
+    assert [v.name for v in two.variants] == arms[:2]
+    assert f"max_variants = 2: {', '.join(arms[2:])}" in two.reasoning
+    alone = rules(facts.model_copy(update={"max_cells": 1000, "max_variants": 1}), goal)
+    assert "max_variants allows no second variant" in alone.hypothesis
+    uncosted = rules(facts.model_copy(update={"max_cells": None, "max_variants": 1}), goal)
+    assert "max_variants allows no second variant" in uncosted.hypothesis
     # A case with its own localization gets no smaller arms.
     localized = rules(
         facts.model_copy(

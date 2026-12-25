@@ -445,6 +445,191 @@ def test_list_plugins_takes_every_registry(tmp_path: Path) -> None:
     assert "enopt" in json.dumps(listed["result"])
 
 
+def test_list_plugins_describes_the_named_plugins_whole(tmp_path: Path) -> None:
+    """Issues #316 and #317: a summary's one line gave neither a score's direction nor how
+    two localizations differ."""
+    session = _session(tmp_path)
+    found = call("list_plugins", {"names": ["facies_log_score", "ssim"]}, session)
+    assert found["ok"], found
+    rows = {row["name"]: row for row in found["result"]["plugins"]}
+    assert "lower is better" in rows["facies_log_score"]["description"]
+    assert "lower is better" not in rows["facies_log_score"]["summary"]
+    assert "higher is better" in rows["ssim"]["description"]
+    assert "grid" in rows["ssim"]["options"]
+    detailed = call("list_plugins", {"names": ["ssim"], "details": True}, session)
+    assert detailed["result"]["plugins"][0]["options"]["grid"]["description"]
+    # Without names nothing is longer than before: the whole list must fit the bound.
+    listed = call("list_plugins", {"registry": "metrics", "details": True}, session)
+    assert not any("description" in r for r in listed["result"]["plugins"])
+
+
+def test_a_name_list_plugins_lacks_is_told_with_its_registry(tmp_path: Path) -> None:
+    """A wrong registry names the right one; the plugins found are still described."""
+    session = _session(tmp_path)
+    wrong = {"registry": "localizations", "names": ["adaptive_rows"]}
+    refused = call("list_plugins", wrong, session)
+    assert not refused["ok"]
+    assert "it is in update_strategies" in json.dumps(refused)
+    partly = call("list_plugins", {"names": ["ssim", "no_such"]}, session)["result"]
+    assert [r["name"] for r in partly["plugins"]] == ["ssim"]
+    assert partly["missing"] == ["no plugin 'no_such' in any registry"]
+
+
+def test_list_plugins_tells_a_guest_nothing_of_a_hidden_plugin(tmp_path: Path) -> None:
+    """A hidden plugin reads as an absent one, by its name and by a wrong registry's hint."""
+
+    class Hides:
+        def plugin(self, registry: str, name: str) -> bool:
+            return name != "adaptive_rows"
+
+    session = _session(tmp_path)
+    session.access = cast(Any, Hides())
+    for arguments in ({}, {"registry": "localizations"}):
+        hidden = call("list_plugins", {**arguments, "names": ["adaptive_rows"]}, session)
+        absent = call("list_plugins", {**arguments, "names": ["no_such_rows"]}, session)
+        assert not hidden["ok"]
+        assert json.dumps(hidden).replace("adaptive_rows", "no_such_rows") == json.dumps(absent)
+
+
+def test_named_plugins_too_long_for_one_answer_are_named(tmp_path: Path) -> None:
+    """The bound would cut them silently, and the model describe them from memory."""
+    from apex.services.plugins import REGISTRIES, plugin_info
+
+    session = _session(tmp_path)
+    names = sorted(
+        {n for entries in REGISTRIES.values() for n in entries.names()},
+        key=lambda n: (
+            -max(
+                len(json.dumps(plugin_info(r, n).options))
+                for r, entries in REGISTRIES.items()
+                if n in entries.names()
+            )
+        ),
+    )[:8]
+    for details in (False, True):
+        result = call("list_plugins", {"names": names, "details": details}, session)["result"]
+        assert "truncated" not in result
+        told = {row["name"] for row in result["plugins"]}
+        assert told
+        for name in set(names) - told:
+            assert any(f"{name!r}" in line and "alone" in line for line in result["missing"])
+    for name in names:
+        alone = {"names": [name], "details": True}
+        result = call("list_plugins", alone, session)["result"]
+        assert "truncated" not in result, name
+        assert result["plugins"][0]["description"]
+
+
+def _plugin_row(name: str, options: int, description: int = 100) -> dict[str, Any]:
+    return {
+        "registry": "metrics", "name": name, "description": "d" * description,
+        "options": {f"o{k}": {"type": "number", "description": "e" * 90} for k in range(options)},
+    }  # fmt: skip
+
+
+def test_options_without_room_say_what_is_left_out() -> None:
+    """Descriptions dropped without a word read as options that have none."""
+    from apex.services.tools import _fitting
+
+    # Alone it would fit; beside the first plugin its options lose their descriptions.
+    first, second = _plugin_row("first", 0, 5000), _plugin_row("second", 30)
+    kept, dropped = _fitting([first, second], 7900)
+    assert not dropped
+    assert kept[0] == first
+    assert kept[1]["options"]["o0"] == {"type": "number"}
+    note = "descriptions are left out: ask for this plugin alone, with registry='metrics'"
+    assert note in kept[1]["options_note"]
+    # Too long even alone: asking again would not help, and it is not advised.
+    [row], _ = _fitting([_plugin_row("long", 100)], 7900)
+    assert row["options"]["o0"] == {"type": "number"}
+    assert "too long for an answer" in row["options_note"]
+    # Beside another it keeps only names, yet alone its types and defaults would show.
+    _, row = _fitting([_plugin_row("first", 0, 5000), _plugin_row("long", 100)], 7900)[0]
+    assert row["options"][:2] == ["o0", "o1"]
+    assert "alone, with registry='metrics', to see the types and defaults" in row["options_note"]
+    [row], _ = _fitting([_plugin_row("longer", 400)], 7900)
+    assert row["options"][:2] == ["o0", "o1"]
+    assert "types, defaults and descriptions" in row["options_note"]
+    [row], _ = _fitting([_plugin_row("short", 3)], 7900)
+    assert "options_note" not in row
+
+
+def test_an_answer_has_room_for_all_it_leaves_out() -> None:
+    """All that is left out is named, within the limit, and nothing is cut."""
+    from apex.services.tools import _fitting, _left_out
+
+    for description in range(100, 6000, 230):
+        rows = [_plugin_row(f"{k}{'n' * 80}", 12, description) for k in range(8)]
+        kept, dropped = _fitting(rows, 7900)
+        assert len(kept) + len(dropped) == 8
+        answer = {"plugins": kept, "missing": [_left_out(row) for row in dropped]}
+        assert len(json.dumps(answer)) <= 8000
+
+
+def test_asking_alone_as_an_answer_says_shows_what_it_promised(tmp_path: Path) -> None:
+    """Every note's advice, followed on the real plugins, gives what the note says; a name in
+    two registries is told apart, and unknown names are told in the same answer."""
+    from apex.services.plugins import REGISTRIES, plugin_info
+
+    session = _session(tmp_path)
+    for registry, entries in REGISTRIES.items():
+        names = sorted(entries.names(), key=lambda n: -len(str(plugin_info(registry, n).options)))
+        if not names:  # filled by other packages
+            continue
+        arguments = {"registry": registry, "names": [*names[:7], "no_such"], "details": True}
+        result = call("list_plugins", arguments, session)["result"]
+        assert "truncated" not in result, registry
+        assert result["missing"][0].startswith("no plugin 'no_such'")
+        told = {row["name"]: row.get("options_note", "") for row in result["plugins"]}
+        for name in names[:7]:
+            left = [m for m in result["missing"] if m.startswith(f"{name!r} left out")]
+            note = told.get(name, "".join(left))
+            assert name in told or f"alone, with registry={registry!r}" in note
+            if "alone" not in note:
+                continue
+            alone = {"registry": registry, "names": [name], "details": True}
+            [row] = call("list_plugins", alone, session)["result"]["plugins"]
+            if "to see them" in note:
+                assert "options_note" not in row, name
+            elif "to see the types" in note:
+                assert isinstance(row["options"], dict), name
+
+
+def test_public_plugins_descriptions_hold_no_internal_notes() -> None:
+    """Guests read them through the assistant, to whom "the user" is the guest."""
+    import re
+
+    from apex.services.plugins import REGISTRIES, is_private, plugin_description, plugin_info
+
+    notes = re.compile(
+        r"\bthe user(?:'s (?:decision|choice|rule|option)|[,;] )|release-tester|numerics review"
+    )
+    found = [
+        f"{registry}:{name}: {match.group()}"
+        for registry, entries in REGISTRIES.items()
+        for name in entries.names()
+        if not is_private(registry, name)
+        and (
+            match := notes.search(
+                plugin_description(registry, name)
+                + json.dumps(plugin_info(registry, name).options, ensure_ascii=False)
+            )
+        )
+    ]
+    assert not found
+
+
+def test_every_score_says_which_way_is_better() -> None:
+    """A metric's description gives its direction, or that it has none."""
+    from apex.services.plugins import REGISTRIES, plugin_description
+
+    said = ("lower is", "higher is", "best near")
+    for registry in ("metrics", "forecast_scores"):
+        for name in REGISTRIES[registry].names():
+            text = plugin_description(registry, name).lower()
+            assert any(words in text for words in said), f"{registry}:{name}"
+
+
 SECRET = "sk-FAKE-1234567890"
 
 

@@ -14,7 +14,15 @@ import type { Route } from "../router";
 import { follow } from "../sse";
 import { href } from "../router";
 import { visibleAgents } from "../agents";
-import { armRunsOf, assumptionsOf, launchKind, unmatchedOf, warningsOf } from "../proposals";
+import {
+  armRunsOf,
+  assumptionsOf,
+  changesCards,
+  closedBecause,
+  launchKind,
+  unmatchedOf,
+  warningsOf,
+} from "../proposals";
 import { ErrorBox, Time, useApi, useCan, usePaths } from "./common";
 import { withoutAdr } from "../text";
 
@@ -161,6 +169,8 @@ export function ChatPanel({ route, focus = false, onClose }: { route: Route; foc
   const [chats, setChats] = useState<Chat[]>([]);
   const [current, setCurrent] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  // Numbers the reads of the cards: only the latest one is shown.
+  const cardsRead = useRef(0);
   // A chat's proposals, with the chat they belong to: only the open chat's cards are shown.
   const [proposals, setProposals] = useState<ChatProposals>({ chat: null, list: [] });
   // The chat last asked for: a reply for another (the user moved on meanwhile) is dropped.
@@ -205,6 +215,7 @@ export function ChatPanel({ route, focus = false, onClose }: { route: Route; foc
       setCurrent(id);
       setSteps([]);
       setDraft(""); // another chat's streamed answer is not this one's
+      const request = ++cardsRead.current;
       try {
         const chat = await api.chat(id);
         if (asked.current !== id) return;
@@ -214,7 +225,7 @@ export function ChatPanel({ route, focus = false, onClose }: { route: Route; foc
           loaded.current = id;
           setOpening({ id, at: started });
         }
-        setProposals({ chat: id, list: chat.proposals });
+        if (cardsRead.current === request) setProposals({ chat: id, list: chat.proposals });
         setRevisions((r) => r + 1);
         setBusy(chat.busy);
       } catch (err) {
@@ -251,6 +262,20 @@ export function ChatPanel({ route, focus = false, onClose }: { route: Route; foc
     end.current?.scrollIntoView?.({ block: "end" });
   }, [messages, steps]);
 
+  const refreshCards = useCallback(
+    async (id: string) => {
+      const request = ++cardsRead.current;
+      try {
+        const chat = await api.chat(id);
+        // A slower, earlier answer must not bring a closed card back.
+        if (asked.current === id && cardsRead.current === request) setProposals({ chat: id, list: chat.proposals });
+      } catch {
+        // The turn's end reloads the chat, and a launch checks its card again.
+      }
+    },
+    [api],
+  );
+
   // While a turn runs, follow its events; reload the messages when it ends.
   useEffect(() => {
     if (!current || !busy) return;
@@ -269,6 +294,8 @@ export function ChatPanel({ route, focus = false, onClose }: { route: Route; foc
             const step = stepText(event);
             if (step) setSteps((old) => [...old, step].slice(-8));
             if (event.kind === "draft_revised") setRevisions((r) => r + 1);
+            // A draft written again closes its card, a proposal opens one: shown at once.
+            if (changesCards(event)) void refreshCards(current);
           },
           abort.signal,
         );
@@ -285,7 +312,7 @@ export function ChatPanel({ route, focus = false, onClose }: { route: Route; foc
       }
     })();
     return () => abort.abort();
-  }, [api, busy, current, open, loadChats]);
+  }, [api, busy, current, open, loadChats, refreshCards]);
 
   const send = async () => {
     const message = text.trim();
@@ -463,6 +490,11 @@ export function ChatPanel({ route, focus = false, onClose }: { route: Route; foc
                 onDone={() => {
                   if (asked.current === current) void open(current);
                 }}
+                onClosed={(why) => {
+                  if (asked.current !== current) return;
+                  setError(new Error(why));
+                  void refreshCards(current);
+                }}
               />
             ))}
         {busy && draft && (
@@ -530,12 +562,15 @@ function ProposalCard({
   proposal,
   version,
   onDone,
+  onClosed,
 }: {
   chat: string;
   proposal: Proposal;
   /** Changes when the draft may have changed: the card reads it again. */
   version: string;
   onDone: () => void;
+  /** The card was closed meanwhile (`why`): nothing was submitted. */
+  onClosed: (why: string) => void;
 }) {
   const api = useApi();
   const paths = usePaths();
@@ -566,6 +601,12 @@ function ProposalCard({
     setBusy(true);
     setError(undefined);
     try {
+      // The draft may have changed since this page read the card: it would launch the new one.
+      const closed = closedBecause((await api.chat(chat)).proposals, proposal.n);
+      if (closed) {
+        onClosed(closed);
+        return;
+      }
       const file = paths.toServer(proposal.draft);
       const handle =
         what === "run"

@@ -297,23 +297,23 @@ class DampingSchedule:
     ``lambda_min`` (``minimum``) and ``data_misfit_tol`` (``data_mismatch_tolerance``).
     ``reduction`` is the MATLAB RLM-MAC's ``lambda_reduction_factor``
     (``RLM_average_cost.m``, with ``factor`` as its ``lambda_increment_factor``), default 0.9
-    since 2026-10-13 (the user). ``None`` divides by ``factor``,
-    PET-fork's rule and the default before; runs started before then resume with it.
+    ``None`` divides by
+    ``factor``, PET-fork's rule and the earlier default; runs started under it resume with it.
     ``0.5`` with ``factor = 2`` is the same rule (a power of two, so bit for bit), the way a
     configuration file gives it.
 
     ``converge_on_rejection`` is PET-fork's ``check_convergence``. A worse trial is a
     rejection: stopping there ended runs after one rejected trial that barely moved (a
-    starved localized update, 5Spots_snesim 2026-10-04), whereas the MATLAB RLM-MAC tests
+    starved localized update, seen on a facies case), whereas the MATLAB RLM-MAC tests
     the reduction on accepted steps only and raises the damping. ``max_stalled_rejections``
     exists because the damping only shortens a step that barely moves, so more trials would
-    spend forecasts without changing the iterate (the numerics review of 2026-10-04).
+    spend forecasts without changing the iterate.
 
-    ``confirm_convergence``: why False here and True in the ``lm`` scheme (the user,
-    2026-10-20): the ``lm`` scheme starts at PET's ``lambda = 100`` on an absolute scale,
+    ``confirm_convergence``: why False here and True in the ``lm`` scheme:
+    the ``lm`` scheme starts at PET's ``lambda = 100`` on an absolute scale,
     where a step can be ``1/(1 + lambda)``, about 1 %, of a Gauss-Newton step, so its first
     trial improves by less than the 1 % tolerance however far the minimum is
-    (release-tester finding 34: LM-EnRML stopped at its prior). Here the damping starts at 1
+    (LM-EnRML would stop at its prior). Here the damping starts at 1
     and an accepted trial lowers it. With RLM-MAC's relative damping (``gamma = lambda *
     mean(s^2)``) the leading directions, which carry most of the data mismatch reduction,
     then take a large fraction of a Gauss-Newton step; with an absolute strategy

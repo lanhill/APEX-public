@@ -87,8 +87,10 @@ from pydantic import (
     BaseModel,
     BeforeValidator,
     ConfigDict,
+    Discriminator,
     Field,
     GetJsonSchemaHandler,
+    Tag,
     ValidationError,
     field_validator,
     model_validator,
@@ -693,12 +695,18 @@ class AVOOptions(_Strict):
     )
     # Plain unions: each member has a required field the other lacks, so a Ricker needs
     # no name (a discriminator would require one).
-    wavelet: RickerWaveletSection | FileWaveletSection
-    overburden: ConstantOverburdenSection | LayeredOverburdenSection
+    wavelet: RickerWaveletSection | FileWaveletSection = Field(
+        description="The seismic wavelet: a Ricker, or one sampled in a file."
+    )
+    overburden: ConstantOverburdenSection | LayeredOverburdenSection = Field(
+        description="The medium above the reservoir: uniform, or in horizontal layers."
+    )
     underburden: ConstantOverburdenSection | None = Field(
         default=None, description="Below the reservoir; default the overburden's medium there."
     )
-    times: TimeAxisSection
+    times: TimeAxisSection = Field(
+        description="The output times: start, end and step (s, two-way)."
+    )
     time_window: tuple[float, float] | None = Field(
         default=None,
         description="[start, end] (s) of the samples a map attribute reduces, or a trace keeps; "
@@ -837,7 +845,7 @@ class RegularStationsSection(_Strict):
 class StationFileSection(_Strict):
     """Survey stations from a file: an .npy/.npz ``(n, 3)`` array of x, y, depth (m)."""
 
-    file: Path
+    file: Path = Field(description="The .npy or .npz file.")
     key: str | None = Field(default=None, description="Array name in an .npz; default its first.")
 
 
@@ -860,7 +868,9 @@ class GravityOptions(_Strict):
     """
 
     baseline: str = Field(description="ISO date of the baseline survey (needs a restart).")
-    stations: RegularStationsSection | StationFileSection
+    stations: RegularStationsSection | StationFileSection = Field(
+        description="The survey's stations: a regular grid (spacing, ...) or a file of positions."
+    )
     model: Literal["point_mass", "prism"] = Field(
         default="point_mass",
         description="'point_mass' (the reference's) or 'prism' (each cell a uniform "
@@ -892,7 +902,9 @@ class DisplacementOptions(_Strict):
     """
 
     baseline: str = Field(description="ISO date of the baseline survey (needs a restart).")
-    stations: RegularStationsSection | StationFileSection
+    stations: RegularStationsSection | StationFileSection = Field(
+        description="The survey's stations: a regular grid (spacing, ...) or a file of positions."
+    )
     kernel: NamedPlugin = Field(
         default_factory=lambda: PluginSection(name="geertsma"),
         description="A plugin of `displacement_kernels`: `geertsma` (a half space, the "
@@ -903,12 +915,16 @@ class DisplacementOptions(_Strict):
         description="'pressure': c_m V ΔP; 'pore_volume': the change of RPORV.",
     )
     compressibility: float | None = Field(
-        default=None, gt=0, description="c_m (1/Pa), the uniaxial compaction coefficient."
+        default=None,
+        gt=0,
+        description="c_m (1/Pa), the uniaxial compaction coefficient: required with "
+        "volume_change = 'pressure' (the default), refused with 'pore_volume'.",
     )
     volume: Literal["bulk", "pore"] = Field(
         default="bulk",
         description="V in c_m V ΔP: the cell's bulk volume (Geertsma's; non-net rock "
-        "included), or its pore volume at the baseline (the reference's).",
+        "included), or its pore volume at the baseline (the reference's); with "
+        "volume_change = 'pressure' only.",
     )
 
     _baseline = field_validator("baseline")(_baseline_date)
@@ -929,11 +945,38 @@ class DisplacementOptions(_Strict):
         return self
 
 
+#: Core's kinds of geophysical data and their options; any other kind is a plugin of the
+#: ``geophysical_surveys`` registry, whose options table the plugin validates.
+_SURVEY_OPTIONS: dict[str, type[BaseModel]] = {
+    "avo": AVOOptions, "gravity": GravityOptions, "seafloor_displacement": DisplacementOptions,
+}  # fmt: skip
+
+
+def survey_options(kind: str) -> type[BaseModel] | None:
+    """Return the typed options of one of core's survey kinds; ``None`` for a plugin's kind."""
+    return _SURVEY_OPTIONS.get(kind)
+
+
+def _survey_options_tag(value: object) -> str | None:
+    """Tell a datum's options apart by their type: core's kinds' models, or a plugin's table.
+
+    The kind's own model is chosen before (``_options_of_the_kind``), so a table left a
+    table is a plugin kind's (a table that happens to fit a core model stays the plugin's).
+    """
+    for kind, model in _SURVEY_OPTIONS.items():
+        if isinstance(value, model):
+            return kind
+    return "plugin" if isinstance(value, dict) else None
+
+
 class GeophysicsDataSection(_Strict):
     """``[[geophysics.data]]``: one kind of geophysical data, at its vintages."""
 
-    kind: Literal["avo", "gravity", "seafloor_displacement"] = Field(
-        description="'avo', 'gravity' or 'seafloor_displacement' (onshore too)."
+    kind: str = Field(
+        min_length=1,
+        pattern=r"^[A-Za-z][A-Za-z0-9_]*$",
+        description="'avo', 'gravity' or 'seafloor_displacement' (onshore too), or a kind a "
+        "package registers (`geophysical_surveys`).",
     )
     datatype: str = Field(
         min_length=1,
@@ -944,19 +987,28 @@ class GeophysicsDataSection(_Strict):
     vintages: list[str] = Field(
         min_length=1, description="ISO dates of the surveys; each needs a restart."
     )
-    options: AVOOptions | GravityOptions | DisplacementOptions
+    options: Annotated[
+        Annotated[AVOOptions, Tag("avo")]
+        | Annotated[GravityOptions, Tag("gravity")]
+        | Annotated[DisplacementOptions, Tag("seafloor_displacement")]
+        | Annotated[dict[str, Any], Tag("plugin")],
+        Discriminator(_survey_options_tag),
+    ] = Field(description="The kind's options; a registered kind's are its plugin's.")
 
     @model_validator(mode="before")
     @classmethod
     def _options_of_the_kind(cls, data: object) -> object:
+        options = data.get("options") if isinstance(data, dict) else None
+        if options is not None and not isinstance(options, dict | BaseModel):
+            # Said here: the discriminator's own error names only its function.
+            raise ValueError(
+                f"options must be a table ([geophysics.data.options] or options = {{ ... }}), "
+                f"not {type(options).__name__}"
+            )
         # Each kind's options, so that their errors name the kind's own fields.
         if isinstance(data, dict) and isinstance(data.get("options"), dict):
-            kinds: dict[str, type[BaseModel]] = {
-                "avo": AVOOptions, "gravity": GravityOptions,
-                "seafloor_displacement": DisplacementOptions,
-            }  # fmt: skip
             kind = str(data.get("kind"))
-            model = kinds.get(kind)
+            model = _SURVEY_OPTIONS.get(kind)
             if model is not None:
                 try:
                     options = model.model_validate(data["options"])
@@ -983,8 +1035,17 @@ class GeophysicsDataSection(_Strict):
         return value
 
     def baseline(self) -> str | None:
-        """Return the baseline's ISO date: an AVO difference's, gravity's, displacement's."""
+        """Return the baseline's ISO date: an AVO difference's, gravity's, displacement's.
+
+        ``None`` for a registered kind: its options are its plugin's.
+        """
+        if isinstance(self.options, dict):
+            return None
         return self.options.baseline
+
+    def plugin_options(self) -> dict[str, Any] | None:
+        """Return a registered kind's options table; ``None`` for core's kinds (typed)."""
+        return self.options if isinstance(self.options, dict) else None
 
     def avo(self) -> AVOOptions:
         """Return the options of an AVO datum.
@@ -1024,9 +1085,14 @@ class GeophysicsDataSection(_Strict):
 
     @model_validator(mode="after")
     def _after_the_baseline(self) -> Self:
-        kinds = {"avo": AVOOptions, "gravity": GravityOptions,
-                 "seafloor_displacement": DisplacementOptions}  # fmt: skip
-        if not isinstance(self.options, kinds[self.kind]):
+        model = _SURVEY_OPTIONS.get(self.kind)
+        if model is None:
+            # A registered kind (checked against the registry by the composition): its
+            # options are its plugin's to validate.
+            if not isinstance(self.options, dict):
+                raise ValueError(f"options are not those of kind {self.kind!r}")
+            return self
+        if not isinstance(self.options, model):
             raise ValueError(f"options are not those of kind {self.kind!r}")
         baseline = self.options.baseline
         early = [
@@ -1095,14 +1161,48 @@ class GeophysicsSection(_Strict):
         "data transform: beyond it each field needs one (e.g. wavelet), as whole traces "
         "would fill the checkpoints and memory.",
     )
+    # Left out when empty: configurations without it keep their bytes, so their identities.
+    static_from_state: dict[str, str] = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+        description="With `[surrogate]`, when the data are computed from its predicted "
+        "fields: the static (INIT) arrays each member's state gives, "
+        '`{ PORO = "poro" }`: the array, then the variable the deck writes it from, '
+        "unchanged (after any `[[parameterizations]]`). The other static arrays are those "
+        "the surrogate's deck runs shared. Runs of the deck do not read it.",
+    )
+
+    @field_validator("static_from_state")
+    @classmethod
+    def _named_statics(cls, value: dict[str, str]) -> dict[str, str]:
+        if any(not k.strip() or not v.strip() for k, v in value.items()):
+            raise ValueError("static_from_state names a static array and its state variable")
+        named = {k.strip().upper(): v.strip() for k, v in value.items()}
+        if len(named) != len(value):
+            raise ValueError("static_from_state repeats an array (INIT names ignore case)")
+        return named
 
     @model_validator(mode="after")
     def _distinct_datatypes(self) -> Self:
         avo = any(d.kind == "avo" for d in self.data)
+        # A registered survey kind (not core's) may read the petro-elastic model too; whether it
+        # needs one is its plugin's check, so the section refuses an unused PEM only when every
+        # datum is one of core's kinds.
+        registered = any(d.plugin_options() is not None for d in self.data)
         if avo and (self.pem is None or self.overburden_pressure is None):
             raise ValueError("AVO data need [geophysics] pem and overburden_pressure")
-        if not avo and (self.pem is not None or self.overburden_pressure is not None):
+        if (
+            not avo
+            and not registered
+            and (self.pem is not None or self.overburden_pressure is not None)
+        ):
             raise ValueError("pem and overburden_pressure are used only by AVO data; remove them")
+        if (self.pem is None) != (self.overburden_pressure is None):
+            # The elastic properties need both, whichever kind reads them.
+            raise ValueError(
+                "[geophysics] pem and overburden_pressure go together: the elastic properties "
+                "need both; give both or neither"
+            )
         names = [d for section in self.data for d in section.datatypes()]
         repeated = sorted({n for n in names if names.count(n) > 1})
         if repeated:

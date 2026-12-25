@@ -35,6 +35,8 @@ class FilePrior:
     #: from the prior is refused for it, its held-out runs would repeat the
     #: training runs).
     stored = True
+    #: Reading it is all it does (``PriorGenerator``).
+    drawn_in_validation = True
 
     def __init__(self, ensemble_file: InputFile, key: Text | None = None) -> None:
         self.path = Path(ensemble_file)

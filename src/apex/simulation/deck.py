@@ -1059,7 +1059,7 @@ def schedule_summary(template_path: Path, case_dir: Path | None = None) -> dict[
 
     Reads ``START``, ``DATES`` (report dates, in order), ``WELSPECS`` (each well's preferred
     phase) and the well controls ``WCONHIST``/``WCONPROD`` (producers, with their largest
-    oil, water and liquid rates, and ``WCONPROD``'s reservoir-volume rate) and
+    oil, water, liquid and gas rates, and ``WCONPROD``'s reservoir-volume rate) and
     ``WCONINJE``/``WCONINJH`` (injectors, their type and
     largest rate), from the template and the files it includes (``${case_dir}`` as in
     :func:`deck_layout`). Nothing is rendered.
@@ -1069,10 +1069,12 @@ def schedule_summary(template_path: Path, case_dir: Path | None = None) -> dict[
     dict
         ``start``: the ``START`` date or ``None``; ``dates``: the ``DATES`` in order;
         ``producers``/``injectors``: well to ``{"phase", "max_oil_rate", "max_water_rate",
-        "max_liquid_rate", "max_reservoir_rate"}`` (surface rates; ``max_reservoir_rate``:
+        "max_liquid_rate", "max_gas_rate", "max_reservoir_rate"}`` (surface rates;
+        ``max_reservoir_rate``:
         ``WCONPROD``'s ``RESV`` item, in reservoir volumes) or ``{"type", "max_rate"}``;
         ``shut``: wells last set ``SHUT`` or never producing or injecting (a producer with
-        only a ``RESV`` target produces);
+        only a ``RESV`` target, or only a gas rate, produces; a rate given only as a limit
+        counts too);
         ``tstep``: whether ``TSTEP`` is used (its steps are not dates);
         ``unreadable``: wells whose control records hold template expressions (``${...}``,
         Mako lines), so their rates cannot be read; ``unread``: the included files not read
@@ -1128,6 +1130,7 @@ def schedule_summary(template_path: Path, case_dir: Path | None = None) -> dict[
                                   number(fields[4]) if len(fields) > 4 else 0.0)  # fmt: skip
                     best = producers.setdefault(name, {"max_oil_rate": 0.0, "max_water_rate": 0.0,
                                                        "max_liquid_rate": 0.0,
+                                                       "max_gas_rate": 0.0,
                                                        "max_reservoir_rate": 0.0})  # fmt: skip
                     best["max_oil_rate"] = max(best["max_oil_rate"], oil)
                     best["max_water_rate"] = max(best["max_water_rate"], water)
@@ -1135,6 +1138,9 @@ def schedule_summary(template_path: Path, case_dir: Path | None = None) -> dict[
                     # synthetic cases) produces with no oil or water rate given.
                     liquid = number(fields[6]) if keyword == "WCONPROD" and len(fields) > 6 else 0.0
                     best["max_liquid_rate"] = max(best["max_liquid_rate"], oil + water, liquid)
+                    # GRAT (item 6 of both): a gas producer produces with no liquid rate.
+                    gas = number(fields[5]) if len(fields) > 5 else 0.0
+                    best["max_gas_rate"] = max(best["max_gas_rate"], gas)
                     # WCONPROD's RESV (item 8): a producer on a reservoir-volume target produces
                     # with no surface rate given. Kept apart, in reservoir volumes: WCONHIST has
                     # no such item (its RESV mode reads the observed surface rates above).
@@ -1165,7 +1171,8 @@ def schedule_summary(template_path: Path, case_dir: Path | None = None) -> dict[
     # COMPDAT, which the history's OPEN rows do not override).
     idle = {
         n for n, i in producers.items()
-        if i["max_liquid_rate"] <= 0.0 and i["max_reservoir_rate"] <= 0.0 and n not in on_pressure
+        if max(i["max_liquid_rate"], i["max_gas_rate"], i["max_reservoir_rate"]) <= 0.0
+        and n not in on_pressure
     }  # fmt: skip
     idle |= {n for n, i in injectors.items() if float(cast(float, i["max_rate"])) <= 0.0}
     shut = sorted({n for n, s in status.items() if s == "SHUT"} | idle)
@@ -1695,6 +1702,13 @@ class DeckContents:
         GRID's ``INIT``, which asks for the INIT file (the deck simulators write
         it only then): ``None`` when the text cannot tell (``INIT`` only inside a
         Mako block, or a part of the deck unread).
+    restart_mnemonics
+        The mnemonics the literal ``RPTRST`` records name (upper case, ``BASIC`` too),
+        for data that need other restart arrays than ``DEN`` and ``RPORV``: one listed is
+        asked for; one not listed may still be (a templated record, another keyword).
+    units
+        RUNSPEC's unit system (``"METRIC"``, ``"FIELD"``, ``"LAB"``, ``"PVT-M"``), or
+        ``None`` when RUNSPEC is templated.
     """
 
     phases: frozenset[str] | None
@@ -1712,6 +1726,8 @@ class DeckContents:
     init: bool | None = None
     compositional: bool | None = False
     gaswat: bool | None = False
+    restart_mnemonics: frozenset[str] = frozenset()
+    units: str | None = None
 
 
 #: An ``INIT`` line in any case, with or without a record's ``/`` (keywords are read in
@@ -1949,7 +1965,8 @@ def deck_contents(template_path: Path, case_dir: Path | None = None) -> DeckCont
     # OPM takes the depth table's when both are given (measured), whatever their order.
     rtemp: dict[str, float | None] = {"RTEMP": None, "RTEMPVD": None}
     templated_temperature = {"RTEMP": False, "RTEMPVD": False}
-    field_units = co2store = thermal = lab_units = False
+    field_units = co2store = thermal = lab_units = pvt_m = False
+    mnemonics: set[str] = set()
     init = init_templated = compositional = gaswat = False
     # The last RTEMPVD/TEMPVD's tables in the deck's units, or None when one is unreadable.
     raw_tables: list[list[tuple[float, float]]] | None = None
@@ -1992,6 +2009,7 @@ def deck_contents(template_path: Path, case_dir: Path | None = None) -> DeckCont
         if section == "RUNSPEC":
             field_units = field_units or keyword == "FIELD"
             lab_units = lab_units or keyword == "LAB"
+            pvt_m = pvt_m or keyword == "PVT-M"
             co2store = co2store or keyword == "CO2STORE"
             compositional = compositional or keyword == "COMPS"
             gaswat = gaswat or keyword == "GASWAT"
@@ -2012,6 +2030,11 @@ def deck_contents(template_path: Path, case_dir: Path | None = None) -> DeckCont
                 if fields[0] != "*":
                     basics.add(int(fields[0]))
             else:
+                mnemonics.update(
+                    f.split("=", 1)[0].upper()
+                    for f in fields
+                    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(=\S*)?", f)
+                )
                 den = den or re.search(r"\bDEN\b", record, re.IGNORECASE) is not None
                 porv = porv or re.search(r"\bRPORV\b", record, re.IGNORECASE) is not None
                 # ALLPROPS asks for every property, the densities among them in Eclipse;
@@ -2072,6 +2095,16 @@ def deck_contents(template_path: Path, case_dir: Path | None = None) -> DeckCont
         ),
         compositional=None if templated else compositional,
         gaswat=None if templated else gaswat,
+        restart_mnemonics=frozenset(mnemonics),
+        units=None
+        if templated
+        else "FIELD"
+        if field_units
+        else "LAB"
+        if lab_units
+        else "PVT-M"
+        if pvt_m
+        else "METRIC",
     )
 
 

@@ -660,6 +660,10 @@ def rules(facts: PlanFacts, goal: str, thresholds: PlannerSection | None = None)
         # Every arm at both sizes, with paired replicates, or the case's size alone: some
         # arms at one size only answer neither question (a reported issue, #246).
         variants += small
+    # Never more arms than a plan may have (the last localizations go first), or the
+    # rules' own plan is refused where the owner lowered the limit (#318).
+    left_out = [v.name for v in variants[facts.max_variants :]]
+    variants = variants[: facts.max_variants]
     cells = facts.max_cells if facts.max_cells is not None else len(variants)
     if facts.max_cells is not None and len(variants) > 2 and cells < 2 * len(variants):
         # Paired replicates before breadth: drop the later localizations first (with an
@@ -674,7 +678,12 @@ def rules(facts: PlanFacts, goal: str, thresholds: PlannerSection | None = None)
         metrics.append("cv_normalized_data_mismatch:all")
     return StudyProposal(
         name=f"{facts.case}_plan",
-        hypothesis=_rules_hypothesis(facts.case, variants, facts.localization),
+        hypothesis=_rules_hypothesis(
+            facts.case,
+            variants,
+            facts.localization,
+            limited=bool(left_out) and (facts.max_cells is None or cells > 1),
+        ),
         variants=variants,
         replicates=replicates,
         metrics=metrics,
@@ -683,12 +692,22 @@ def rules(facts: PlanFacts, goal: str, thresholds: PlannerSection | None = None)
             f"{' at two ensemble sizes' if any(_SMALL in v.name for v in variants) else ''}, "
             f"with {replicates} paired replicate(s) within the budget of "
             f"{facts.budget_simulator_runs} simulator runs ({facts.runs_per_cell} per run)"
+            + (
+                f"; left out by [agents.planner] max_variants = {facts.max_variants}: "
+                + ", ".join(left_out)
+                if left_out
+                else ""
+            )
         ),
     )
 
 
 def _rules_hypothesis(
-    case: str, variants: Sequence[VariantProposal], localization: str | None
+    case: str,
+    variants: Sequence[VariantProposal],
+    localization: str | None,
+    *,
+    limited: bool = False,
 ) -> str:
     """Say what the rules' study of variants compares (never the goal's question: H32).
 
@@ -701,6 +720,8 @@ def _rules_hypothesis(
         why = (
             f"it already has localization ({localization}), so the rules have no variant to compare"
             if localization is not None
+            else "[agents.planner] max_variants allows no second variant"
+            if limited
             else "not even one replicate of a second variant fits the budget"
         )
         return f"The case {case} as configured, {variants[0].name} alone: {why}"

@@ -74,7 +74,6 @@ def test_the_defaults_and_the_shorthands() -> None:
         ({"options": {"times": {"start": 2.0, "end": 1.0, "step": 0.001}}}, "end must be after"),
         ({"overburden_pressure": {"gradient": -1.0}}, "greater than 0"),
         ({"overburden_pressure": {"file": "ob.npz", "unit": "atm"}}, "unit"),
-        ({"datum": {"kind": "magnetic"}}, "kind"),
         ({"datum": {"kind": "gravity"}}, "stations"),
         ({"datum": {"datatype": "avo 10"}}, "pattern"),
     ],
@@ -84,6 +83,20 @@ def test_settings_that_hold_for_no_member_are_refused(
 ) -> None:
     with pytest.raises(ValidationError, match=message):
         GeophysicsSection.model_validate(_section(**changes))
+
+
+def test_a_kind_outside_core_is_left_to_its_plugin() -> None:
+    """Since the survey kinds became a registry the section cannot know
+    every kind: an unknown one passes here, keeps its options table and may keep the PEM, and is
+    refused by `apex validate` and the composition (tests/unit/simulation/
+    test_geophysics_survey_protocol.py)."""
+    raw = _section(datum={"kind": "magnetic"}, options={"line_spacing": 50.0})
+    section = GeophysicsSection.model_validate(raw)
+    assert section.data[0].kind == "magnetic"
+    options = section.data[0].plugin_options()
+    assert options is not None
+    assert options["line_spacing"] == 50.0
+    assert section.pem is not None
 
 
 def test_two_data_may_not_give_the_same_field() -> None:

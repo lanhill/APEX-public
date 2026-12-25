@@ -10,7 +10,7 @@ worker processes.
 """
 
 import fnmatch
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol, runtime_checkable
@@ -183,12 +183,16 @@ class MemberFailure:
 
     ``transient`` says whether its last failure was a transient one (retried until the
     executor's retries ran out), and ``attempts`` how many runs it took.
+    ``member_refused``: the simulator refused the member's own inputs
+    (:class:`~apex.core.errors.MemberRefusal`); on a surrogate's path only such a failure
+    drops a member.
     """
 
     member_id: int
     message: str
     transient: bool = False
     attempts: int = 1
+    member_refused: bool = False
 
 
 class Simulator(Protocol):
@@ -1071,6 +1075,75 @@ class FieldOperator(Protocol):
 
 
 @runtime_checkable
+class GeophysicalForwardModel(Protocol):
+    """Geophysical data computed from a field surrogate's predicted fields.
+
+    What a surrogate simulator (``apex.simulation.surrogate.SurrogateSimulator``) gives the
+    keys it :meth:`owns`: for each member it predicts the fields :meth:`field_names` at the
+    times :meth:`field_times`, once for every derived datum, and hands them to
+    :meth:`forecast`, which reads them as the member's case (its petro-elastic parameters
+    first set from the member's state). The composition gives it, with no plugin of its own.
+
+    Fields are ``{name: (n_x * n_y * n_z, n_times)}``: whole structured grid, Eclipse (F)
+    order, one column per time.
+    """
+
+    def owns(self, key: DataKey) -> bool:
+        """Return whether ``key`` is one of the model's data."""
+        ...
+
+    def state_variables(self) -> tuple[str, ...]:
+        """Return the state variables the model reads itself (kept from the surrogate)."""
+        ...
+
+    def field_times(self, keys: Sequence[DataKey]) -> tuple[str, ...]:
+        """Return the ISO dates whose predicted fields ``keys`` need, in order.
+
+        Raises
+        ------
+        ConfigError
+            If a key's time is not one of its datum's dates.
+        """
+        ...
+
+    def field_names(self, keys: Sequence[DataKey], predicted: Collection[str]) -> tuple[str, ...]:
+        """Return the fields ``keys`` need, of those the surrogate ``predicted``.
+
+        Raises
+        ------
+        ConfigError
+            If the surrogate does not predict a field the data need.
+        """
+        ...
+
+    def forecast(
+        self,
+        member_id: int,
+        state: Mapping[str, ArrayLike],
+        fields: Mapping[str, NDArray[np.float64]],
+        times: Sequence[str],
+        keys: Sequence[DataKey],
+    ) -> NDArray[np.float64]:
+        """Return the values at ``keys`` (all owned) for one member, ``(len(keys),)``.
+
+        ``state`` is the member's whole state, ``fields`` its predicted fields at ``times``
+        (the labels of the surrogate's field times).
+
+        Raises
+        ------
+        SurrogateFieldError
+            If the predicted fields give a state the forward model refuses: the run stops
+            (a surrogate's artefact never drops a member).
+        ConfigError
+            If what every member would lack is missing.
+        SimulationError
+            If the member's own state (its petro-elastic parameters) is refused, as with a
+            deck simulator.
+        """
+        ...
+
+
+@runtime_checkable
 class PriorGenerator(Protocol):
     """Draws the initial ensemble of one state variable."""
 
@@ -1083,6 +1156,12 @@ class PriorGenerator(Protocol):
         size (e.g. a stored ensemble); others raise ``ValueError``. State bounds are
         applied by the caller, not here, unless the generator sets a class attribute
         ``clip = False`` (used as is, e.g. a stored ensemble).
+
+        A generator whose draw only computes in this thread (no program, no file written, no
+        process-wide state, such as NumPy's global generator) and takes about a second for a
+        few thousand values of a hundred members may say so with a class attribute
+        ``drawn_in_validation = True``: then a validation that needs the prior draws it. One
+        that does not say so is drawn by a run or a build only.
         """
         ...
 

@@ -57,6 +57,7 @@ from apex.domain.cell_graph import cell_graph_arrays
 from apex.domain.observations import DataKey
 from apex.domain.surrogate import field_time_position
 from apex.simulation.geophysics import GeophysicsSimulator
+from apex.simulation.reference_pack import record_run
 
 __all__ = [
     "CellGraphRecorder",
@@ -348,6 +349,11 @@ class StateFieldModel:
         Where the runs' active cells are recorded, a file per distinct set of them
         (:func:`read_activity`), so that operators chosen later can be checked against runs
         made before; ``None``: not recorded.
+    pack_dir
+        Where each run is recorded for the surrogate's reference pack
+        (``apex.simulation.reference_pack``); ``None``: not recorded.
+    pack_required
+        Whether a run that gives no such record stops the build.
 
     Raises
     ------
@@ -367,6 +373,8 @@ class StateFieldModel:
         connectivity_file: Path | None = None,
         operators: Mapping[str, FieldOperator] | None = None,
         activity_dir: Path | None = None,
+        pack_dir: Path | None = None,
+        pack_required: bool = False,
     ) -> None:
         if not names:
             raise ConfigError("state fields: name at least one restart array")
@@ -379,6 +387,8 @@ class StateFieldModel:
         self.connectivity_file = None if connectivity_file is None else Path(connectivity_file)
         self.operators = dict(operators or {})
         self.activity_dir = None if activity_dir is None else Path(activity_dir)
+        self.pack_dir = None if pack_dir is None else Path(pack_dir)
+        self.pack_required = pack_required
         try:
             parsed = parse_state_times(self.times)
         except ValueError as error:
@@ -434,6 +444,8 @@ class StateFieldModel:
         times = sorted({k.time for k in keys})
         fields = read_states(reader, mesh, self.names, {t: self._times[t] for t in times}, region,
                              wanted={(k.time, k.datatype) for k in keys})  # fmt: skip
+        if self.pack_dir is not None:  # last: a run whose states cannot be read is no run
+            record_run(reader, self.pack_dir, fields, required=self.pack_required)
         return np.array([fields[k.time, k.datatype][int(k.index or 0)] for k in keys])
 
     def _record_connectivity(self, reader: CaseStateReader) -> None:

@@ -401,6 +401,23 @@ def test_a_robust_optimization_gives_each_design_member_a_realization(tmp_path: 
     assert result["objective"] == pytest.approx(result["surrogate_objective"], rel=1e-10)
 
 
+def test_an_optimizations_model_never_records_a_constant_input(tmp_path: Path) -> None:
+    """One realization is one value in every run; earlier code must still read the model.
+    A history match finds it in the build's snapshots."""
+    np.savez(tmp_path / "perm.npz", perm=np.array([[1.0]]))
+    _case(tmp_path, "case", extra='[model]\nrealizations_file = "perm.npz"')
+    model = _build(tmp_path)
+    manifest = surrogates.load_surrogate(model).manifest
+    assert "constant_inputs" not in model.read_text()
+    assert manifest.input_sizes is not None
+    assert "perm" in manifest.input_sizes
+    assert not manifest.records_constants()
+    found = surrogates._recorded_inputs(model, manifest)
+    assert found is not None
+    assert found.constant is not None
+    np.testing.assert_array_equal(found.constant["perm"], [1.0])
+
+
 class _StateOnlyFeatures(_Features):
     """The same map, declared a model of the state alone."""
 

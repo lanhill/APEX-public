@@ -619,6 +619,26 @@ def _validated_prediction(
     return service.validate_prediction(source, base)
 
 
+def _prediction_check(who: Guard) -> "Callable[[object], None] | None":
+    """Return what holds a study's predictions to a web-UI user's access before they are read.
+
+    As :func:`_ui_prediction` holds a prediction of its own: its names and files, then the
+    configuration it runs, plugins included. ``None`` for others.
+    """
+    if not who.ui:
+        return None
+
+    def check(item: object) -> None:
+        if isinstance(item, HistoryMatchConfig):
+            who.config(item)
+        elif isinstance(item, PredictionConfig):
+            who.names(item)
+            # As at its submission, and before the folder is looked in for a finished one.
+            _own_output(who, who.own_folder(create=False), item)
+
+    return check
+
+
 def _ui_prediction(who: Guard, loaded: PredictionConfig, *, run_must_exist: bool = True) -> None:
     """Refuse a web-UI user's prediction they may not run, as its submission does.
 
@@ -851,6 +871,10 @@ def create_app(
         # A run is judged as its submission would be: placed in the web UI's folder for a
         # web-UI request, its folder holding another run an error (Submit agrees).
         as_submitted = _as_submitted(who)
+        # A study's predictions of runs it would reuse: this user's, held to what they may use.
+        mine: dict[str, Any] = {
+            "annotations": who.annotations({}), "check": _prediction_check(who),
+        }  # fmt: skip
         if body.config_text is not None:
             if not body.base_dir:
                 raise _Problem(422, "Missing base_dir", "config_text needs base_dir")
@@ -866,7 +890,9 @@ def create_app(
                 ))  # fmt: skip
             if document is not None:
                 _check_cases(who, service, document, base_dir)
-            text_validation = service.validate_text(body.config_text, base_dir, **as_submitted)
+            text_validation = service.validate_text(
+                body.config_text, base_dir, **as_submitted, check=mine["check"]
+            )
             if document is not None and "study" in document and is_optimization_study(document):
                 if not text_validation.valid:
                     return _scrubbed(who, service, text_validation)
@@ -901,10 +927,10 @@ def create_app(
                 found = service.checked_optimization_study(source)
                 if found is not None:
                     return _scrubbed(who, service, _checked_optimizations(
-                        who, service, service.validate_study(source), found
+                        who, service, service.validate_study(source, **mine), found
                     ))  # fmt: skip
             validation = (
-                service.validate_study(source) if _kind(source) == "study"
+                service.validate_study(source, **mine) if _kind(source) == "study"
                 else service.validate(source, **as_submitted)
             )  # fmt: skip
             return _scrubbed(
@@ -916,7 +942,7 @@ def create_app(
             if _kind(source) == "prediction":
                 return service.validate_prediction(source)
             if _kind(source) == "study":
-                return service.validate_study(source)
+                return service.validate_study(source, **mine)
             if _kind(source) == "optimization":
                 return service.validate_optimization(source)
             if _kind(source) == "surrogate":
@@ -931,7 +957,7 @@ def create_app(
                 )
             except ValidationError as error:
                 raise _Problem(422, "Invalid study", validation_problems(error)) from error
-            return service.validate_study(given, base_dir=base)
+            return service.validate_study(given, base_dir=base, **mine)
         if "optimization" in source and "optimizer" in source:
             return service.validate_optimization(source, base_dir=base)
         if "surrogate" in source and "design" in source:

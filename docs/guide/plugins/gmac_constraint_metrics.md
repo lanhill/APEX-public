@@ -2,6 +2,7 @@
 audience: public
 items:
   - cli:apex plugins
+  - cli:apex resume
   - cli:apex run
   - cli:apex schema
   - config:history_match:method
@@ -22,31 +23,32 @@ items:
 
 ## Goal
 
-The `gmac_constraint_metrics` registry holds four plugins: `quadratic`, `l1sq`, `log_barrier` and `log_channel`. Each defines a function `D(x)` that scores how far a constraint residual `x` is from being satisfied. After this lesson you will know what each plugin computes, which options it takes, which one fits which kind of constraint, and how to put one in a configuration and run it.
+The `gmac_constraint_metrics` registry holds four plugins: `quadratic`, `l1sq`, `log_barrier` and `log_channel`. Each defines a function `D(x)` of a constraint residual `x`, used by the `gmac` update strategy for its soft constraints. After this lesson you will know what each plugin computes, which options it takes, when to choose it, and how to put it in a configuration and run it.
 
 The metrics are C-GIES's: X. Luo and W. C. Cruz (2022). Data assimilation with soft constraints (DASC) through a generalized iterative ensemble smoother. *Computational Geosciences* 26(3), 571–594. [doi:10.1007/s10596-022-10137-7](https://doi.org/10.1007/s10596-022-10137-7)
 
-| Plugin | `D(x)` | Meant for |
+| Plugin | `D(x)` | Choose it for |
 |---|---|---|
-| `quadratic` | `1/2 ||x||^2` | a quantity treated as exactly known (a "perfect measurement": the residual should be zero, with nothing else to trade off) |
-| `l1sq` | `||x||_1^2` | a squared L1 norm |
-| `log_barrier` | `-sum log(x + a)` | inequalities, with `x = -h >= 0` |
-| `log_channel` | `sum log(|x| + b)` | equalities |
+| `log_barrier` | `-sum log(x + a)` | inequalities (the default for them) |
+| `log_channel` | `sum log(\|x\| + b)` | equalities (the default for them) |
+| `quadratic` | `1/2 \|\|x\|\|^2` | a "perfect measurement": an equality scored by least squares, like data with an exact value |
+| `l1sq` | `\|\|x\|\|_1^2` | an equality scored by the total absolute mismatch |
 
-A similarly named `l1sq` also exists in the `gmac_norms` registry, and `objectives` has its own `quadratic`. They are different plugins. This page covers only `gmac_constraint_metrics`.
+Two other registries reuse these names: `gmac_norms` has its own `l1sq`, and `objectives` has its own `quadratic`. This page covers only `gmac_constraint_metrics`.
 
 ## Prerequisites
 
-- You know what a constraint residual is. A constraint is written as a function `h` of the state. The residual `x` is the vector the metric scores:
-  - **Equality** (`h = 0`): `x = h`. For the `histogram` constraint, `h` is `counts(x) - counts_ref`, so `x` is the difference between your histogram and the reference one. `x = 0` means the constraint holds.
-  - **Inequality** (`h <= 0`): `x = -h`, and `x >= 0` means the constraint holds. For the `box` constraint, `h = [lower - x; x - upper]`. With `lower = 100`, `upper = 15000` and a value of `500`, `h = (-400, -14500)` and the residual is `x = (400, 14500)`.
-- You can run `apex` from the APEX folder with `uv run`. To list the plugins and their options:
+- A constraint is written as a function `h` of the state. The residual `x` is the vector the metric scores:
+  - **Equality** (`h = 0`): `x = h`. For the `histogram` constraint, `h` is `counts(x) - counts_ref`, the difference between your histogram and the reference one. `x = 0` means the constraint holds.
+  - **Inequality** (`h <= 0`): `x = -h`, and `x >= 0` means the constraint holds. For the `box` constraint, `h = [lower - x; x - upper]`. With `lower = 100`, `upper = 15000` and a value of `500`, `h = (-400, -14500)` and the residual is `(400, 14500)`.
+- A history-match case you can run. The snippets below contain only its `[method]` section.
+- You run `apex` from the APEX folder with `uv run`. To list the plugins and their options:
 
 ```bash
 uv run apex plugins
 ```
 
-For full descriptions as JSON, add `--json`:
+For full descriptions as JSON:
 
 ```bash
 uv run apex plugins --json
@@ -54,71 +56,50 @@ uv run apex plugins --json
 
 ## Steps
 
-### 1. Pick the plugin for your constraint
+### 1. Pick the plugin
 
-- **Inequality constraints:** use `log_barrier`. It is defined on `x = -h >= 0`.
-- **Equality constraints:** use `log_channel`.
-- **A perfect measurement:** use `quadratic`. This means a quantity you treat as exactly known, so that the plain squared distance `1/2 ||x||^2` is the score. Its gradient is `x` and its Hessian is the identity. For an ordinary equality such as a histogram match, use `log_channel` instead.
-- **Squared L1 norm:** use `l1sq`.
+If you leave out `metric` on a constraint, an inequality gets `log_barrier` and an equality gets `log_channel`, with their default option values. Set `metric` only to choose another plugin or change an option.
 
-You can also skip this choice. Without a `metric` on a constraint, an inequality gets `log_barrier` and an equality gets `log_channel`, both with their default option values. Set `metric` only to pick a different plugin or to change an option.
+`quadratic`, `l1sq` and `log_channel` are all aimed at equalities. They differ in how hard they pull on a residual entry, which is the size of the gradient:
 
-### 2. Know what each plugin gives you
+- **`log_channel`, the ordinary choice** (for example, a histogram match). Its gradient is `sgn(x) / (|x| + b)`, so the pull is strongest on entries already near zero. With `b = 0.1`, an entry of `10` has a gradient of about `0.099`, and an entry of `0.1` has `5`.
+- **`quadratic`, a perfect measurement.** Its gradient is `x`, so an entry of `10` is pulled 100 times harder than an entry of `0.1`. Use it when the target is an exact value and you want large misses corrected first, as in least-squares data fitting. For example, you have exact target counts per bin and a bin that is 10 cells off should weigh far more than one that is 1 cell off.
+- **`l1sq`, total absolute mismatch.** Its gradient is `2 ||x||_1 sgn(x)`: every nonzero entry is pulled equally hard, whatever its size, and the pull grows with the total mismatch. For example, in a histogram match, use it when a bin off by 1 should be pushed as hard as a bin off by 20. Its Hessian `2 sgn(x) sgn(x)^T` has rank one, so it describes curvature along one direction only.
 
-Below, every operation acts entry by entry on `x`. The gradient and the Hessian (the matrix of second derivatives) are what the update uses to shape its step.
+For inequalities use `log_barrier`. `quadratic` and `l1sq` are smallest at `x = 0`, so on an inequality they would also penalize values that satisfy it with room to spare.
 
-- `quadratic`: gradient `x`, Hessian `I`. No options.
-- `l1sq`: gradient `2 ||x||_1 sgn(x)`, Hessian `2 sgn(x) sgn(x)^T`. No options.
-- `log_barrier`: `D(x) = -sum log(x + a)`, with gradient `-1 / (x + a)`. One option, `a`.
-- `log_channel`: `D(x) = sum log(|x| + b)`, with gradient `sgn(x) / (|x| + b)` and, away from `x = 0`, a diagonal Hessian with entries `-1 / (|x| + b)^2`. These entries are negative, which is why the `curvature` option exists: it decides how that Hessian becomes the metric. Options `b`, `epsilon` and `curvature`.
+### 2. Set the options
 
-### 3. Set the options (only where there are any)
+`quadratic` and `l1sq` have no options. The others have these:
 
-| Plugin | Option | Type | Default | Allowed values |
+| Plugin | Option | Type | Default | Values |
 |---|---|---|---|---|
-| `log_barrier` | `a` | number | `0.1` | a positive number |
-| `log_channel` | `b` | number | `0.1` | a positive number |
-| `log_channel` | `epsilon` | number | `0.001` | a number; used only when `curvature = "paper"` |
+| `log_barrier` | `a` | number | `0.1` | keep it positive |
+| `log_channel` | `b` | number | `0.1` | keep it positive |
+| `log_channel` | `epsilon` | number | `0.001` | used by `curvature = "paper"` |
 | `log_channel` | `curvature` | string | `absolute_hessian` | `absolute_hessian`, `absolute_trace`, `paper` |
 
-What they control:
+**`a`** is the offset in `log_barrier` (the paper uses `0.1`). The logarithm is defined only for `x > -a`. An inequality violated by `a` or more falls outside that range, where `D(x)` has no value. Avoid this by starting from an ensemble that satisfies the constraint, or by choosing `a` larger than the largest violation you expect.
 
-- `a` is the offset in `log_barrier`. The paper uses `0.1`. The logarithm needs `x + a > 0`, so keep `a` positive; with the default, the term is `-log(0.1) ≈ 2.303` at the boundary `x = 0`, and a smaller `a` makes it larger. A residual `x <= -a` (an inequality violated by at least `a`) lies outside the logarithm's domain.
-- `b` is the offset of `log_channel`. The paper's scripts use `0.1` and `0.001`. Because the term is `log(|x| + b)`, a positive `b` keeps the argument above zero, including at `x = 0`. A smaller `b` makes the score fall more steeply as entries approach `0`.
-- `epsilon` is the second offset the paper's scripts use. It matters only with `curvature = "paper"`; with the other two values it has no effect.
-- `curvature` selects the metric built from the Hessian. The metric is a matrix that scales the step, multiplied by a weight; the weight's sign matters, because a negative weight times a negative Hessian gives a positive matrix:
-  - `absolute_hessian` (default): the Hessian's absolute value with a positive weight. The result is positive by construction, so this is the safe choice.
-  - `absolute_trace`: the negative Hessian with a positive weight. The result may become indefinite (not all curvature directions positive).
-  - `paper`: the negative Hessian with the paper's negative trace weight. Choose it to follow the paper; it is the only value that uses `epsilon`.
+**`b` and `epsilon`** are the offsets of `log_channel` (the paper's scripts use `0.1` and `0.001`). A positive `b` keeps the logarithm's argument above zero at `x = 0`.
 
-  Keep the default unless you are reproducing the paper or deliberately want the other behaviour.
+**`curvature`** selects how the Hessian (the matrix of second derivatives of `D`) becomes the metric, the matrix that shapes the step. The metric enters the update multiplied by a weight. The constraint's `weight` key (step 3) sets how strongly the constraint counts. `curvature` is a separate setting that decides which form of the Hessian is used and the sign of that multiplier:
 
-No plugin accepts options other than those listed. `quadratic` and `l1sq` accept none.
+- `absolute_hessian` (default): the Hessian's absolute value with a positive weight.
+- `absolute_trace`: the negative Hessian with a positive weight. The result may become indefinite (not all curvature directions positive).
+- `paper`: the negative Hessian with the paper's negative trace weight, that is, a weight from the trace rule taken with a minus sign.
 
-### 4. Put the metric in the configuration
+Keep the default unless you are reproducing the paper or want one of the other behaviours.
 
-A metric is chosen per constraint, as the `metric` of an entry of the `gmac` strategy's `constraints`. The surrounding keys are not specific to the metric:
+### 3. Put the metric in the configuration
 
-- `function` is the constraint itself (here `histogram` or `box`).
-- `weight` is the weight of the constraint's term in the update. It is either `{ rule = "trace", w = ... }` or `{ rule = "fixed", value = ... }`. The examples use `{ rule = "trace", w = 0.5 }`.
-- The strategy is `gmac`, run by the `gies` method.
+A metric is chosen per constraint, as the `metric` of an entry in the `gmac` strategy's `constraints`:
 
-See [GMAC and C-GIES](../../gmac.md) for them. You do not negate anything yourself: for an inequality, the metric is defined on `x = -h`, and the constraint supplies it.
+- `function` is the constraint itself, such as `histogram` or `box`.
+- `weight` is either `{ rule = "trace", w = ... }` or `{ rule = "fixed", value = ... }`.
+- The method, set in the `[method]` section (`history_match:method`), is `gies` here. The `gmac` strategy also works with `lm_enrml`.
 
-An equality with `log_channel`, every option written out at its default. The `reference_file` must exist: `truth.npz` here is an `.npz` holding the `permx` array, whose histogram is the target.
-
-```toml
-[method]
-name = "gies"
-
-[method.strategy]
-name = "gmac"
-
-[[method.strategy.options.constraints]]
-function = { name = "histogram", options = { variable = "permx", range = [100.0, 15000.0], bins = 50, reference_file = "truth.npz" } }
-metric = { name = "log_channel", options = { b = 0.1, epsilon = 0.001, curvature = "absolute_hessian" } }
-weight = { rule = "trace", w = 0.5 }
-```
+You do not negate anything yourself: for an inequality, the metric receives `x = -h`.
 
 An inequality with `log_barrier`:
 
@@ -135,28 +116,81 @@ metric = { name = "log_barrier", options = { a = 0.1 } }
 weight = { rule = "trace", w = 0.5 }
 ```
 
-These are the `[method]` part of a history-match configuration; put it in your own configuration file next to the other sections of your case (see [GMAC and C-GIES](../../gmac.md)). To see what the `[method]` section accepts, print its schema:
+An equality with `log_channel`, its options written out at their defaults:
+
+```toml
+[method]
+name = "gies"
+
+[method.strategy]
+name = "gmac"
+
+[[method.strategy.options.constraints]]
+function = { name = "histogram", options = { variable = "permx", range = [100.0, 15000.0], bins = 50, reference_file = "truth.npz" } }
+metric = { name = "log_channel", options = { b = 0.1, epsilon = 0.001, curvature = "absolute_hessian" } }
+weight = { rule = "trace", w = 0.5 }
+```
+
+`truth.npz` is a NumPy archive holding an array named after the variable, here `permx`. Its histogram is the target. You can write one with NumPy, for example `numpy.savez("truth.npz", permx=values)`, where `values` is your reference permeability array.
+
+A perfect measurement with `quadratic`. This one gives the target `counts` directly, so it needs no file. Give one count per bin, and replace these numbers with counts that fit your grid:
+
+```toml
+[method]
+name = "gies"
+
+[method.strategy]
+name = "gmac"
+
+[[method.strategy.options.constraints]]
+function = { name = "histogram", options = { variable = "permx", range = [100.0, 15000.0], bins = 5, counts = [10, 20, 40, 20, 10] } }
+metric = { name = "quadratic" }
+weight = { rule = "trace", w = 0.5 }
+```
+
+To score the same mismatch with `l1sq`:
+
+```toml
+[method]
+name = "gies"
+
+[method.strategy]
+name = "gmac"
+
+[[method.strategy.options.constraints]]
+function = { name = "histogram", options = { variable = "permx", range = [100.0, 15000.0], bins = 5, counts = [10, 20, 40, 20, 10] } }
+metric = { name = "l1sq" }
+weight = { rule = "trace", w = 0.5 }
+```
+
+### 4. Run it
+
+Copy one `[method]` block into your case's configuration file, in place of its `[method]` section. To see what a history-match file accepts, print its schema:
 
 ```bash
 uv run apex schema history_match
 ```
 
-To try the metric, run your configuration for one analysis step and look at the progress on standard error:
+Then run one analysis step:
 
 ```bash
 uv run apex run my_config.toml --max-steps 1
 ```
 
-Continue later with `apex resume`, or rerun without `--max-steps`. Add `--no-progress` to turn the progress display off. A configuration with a misspelled option or plugin name is rejected before the run starts.
+Progress appears on standard error, as bars on a terminal and timestamped lines otherwise. Add `--no-progress` to turn it off. To continue the run, give `apex resume` the run's directory (replace `my_run_dir`):
+
+```bash
+uv run apex resume my_run_dir
+```
+
+The `apex run` command is unrelated to the plugin called `run` in the `surrogate_designs` registry.
 
 ## Worked example
 
-**`l1sq`.** Take `x = (1, -2, 0)`.
+**`quadratic` and `l1sq`.** Take `x = (1, -2, 0)`.
 
-1. `||x||_1 = 1 + 2 + 0 = 3`, so `D(x) = 3^2 = 9`.
-2. `sgn(x) = (1, -1, 0)`.
-3. The gradient is `2 * 3 * sgn(x) = (6, -6, 0)`.
-4. The Hessian is `2 sgn(x) sgn(x)^T`:
+- `quadratic`: `D(x) = (1 + 4 + 0) / 2 = 2.5`, and the gradient is `(1, -2, 0)`.
+- `l1sq`: `||x||_1 = 3`, so `D(x) = 9`. With `sgn(x) = (1, -1, 0)`, the gradient is `(6, -6, 0)` and the Hessian is:
 
 ```
 [[ 2, -2, 0],
@@ -164,36 +198,31 @@ Continue later with `apex resume`, or rerun without `--max-steps`. Add `--no-pro
  [ 0,  0, 0]]
 ```
 
-**`log_barrier`.** With the default `a = 0.1`, one entry contributes `-log(x + 0.1)`:
+**`log_barrier`.** With `a = 0.1`, one entry contributes `-log(x + 0.1)`, with gradient `-1 / (x + 0.1)`:
 
-- `x = 0.9`: `-log(1) = 0`.
-- `x = 0` (the boundary): `-log(0.1) ≈ 2.303`.
-- With `a = 0.01`, the same boundary gives `-log(0.01) ≈ 4.605`.
+| `x` | `a` | value | gradient |
+|---|---|---|---|
+| `0.9` | `0.1` | `0` | `-1` |
+| `0` (the boundary) | `0.1` | about `2.303` | `-10` |
+| `0` (the boundary) | `0.01` | about `4.605` | `-100` |
 
-So the term grows as `x` approaches `0`, and a smaller `a` makes the wall at the boundary higher.
+A smaller `a` makes the barrier higher and steeper at the boundary.
 
-**`log_channel`.** With the defaults `b = 0.1` and `x = (0.9, -0.1, 0)`, the entries contribute `log(|x| + 0.1)`:
-
-- `log(1.0) = 0`
-- `log(0.2) ≈ -1.609`
-- `log(0.1) ≈ -2.303`
-
-The sum is `D(x) ≈ -3.912`. The score falls as entries approach `0`, which is where an equality is satisfied.
-
-The Hessian entries `-1 / (|x| + 0.1)^2` for the first two entries are `-1` and `-25`. With `absolute_hessian` the metric uses their absolute values (`1` and `25`) with a positive weight, so the entry closer to satisfying the equality gets the larger curvature.
+**`log_channel`.** With `b = 0.1` and `x = (0.9, -0.1, 0)`, the entries contribute `log(1.0) = 0`, `log(0.2) ≈ -1.609` and `log(0.1) ≈ -2.303`. The sum is `D(x) ≈ -3.912`. The score falls as entries approach `0`, where the equality holds.
 
 ## Pitfalls
 
-- **Using `log_barrier` on an equality, or `log_channel` on an inequality.** `log_barrier` is defined on `x = -h >= 0` and `log_channel` on `|x|`. Leave `metric` out to get the right default for each.
-- **Setting options on `quadratic` or `l1sq`.** These plugins have no options, and unknown options are not accepted.
-- **Mixing up `a` and `b`.** `a` belongs to `log_barrier`, which shifts `x`. `b` belongs to `log_channel`, which shifts `|x|`. Keep both positive.
-- **Setting `epsilon` and expecting an effect.** It is used only with `curvature = "paper"`.
-- **Misspelling `curvature`.** Only `absolute_hessian`, `absolute_trace` and `paper` are valid. Note that `absolute_trace` may become indefinite.
-- **Expecting `l1sq` to be smooth at zero.** Its gradient and Hessian use `sgn(x)`, which is `0` where an entry is `0`, as in the worked example.
-- **A missing `reference_file`.** The `histogram` example reads `truth.npz`; point it to a file that exists.
-- **Writing `metric` when you do not need to.** The defaults already give `log_barrier` for inequalities and `log_channel` for equalities.
+- **Using `log_barrier` on an equality, or `log_channel` on an inequality.** `log_barrier` is for `x = -h >= 0`, and `log_channel` scores `|x|`. Leave `metric` out to get the right one.
+- **Starting outside the barrier's range.** `log_barrier` has no value for `x <= -a`.
+- **Setting options on `quadratic` or `l1sq`.** They have none.
+- **Mixing up `a` and `b`.** `a` belongs to `log_barrier` and shifts `x`. `b` belongs to `log_channel` and shifts `|x|`.
+- **Changing `epsilon` with another curvature.** It is for `curvature = "paper"`.
+- **Expecting `l1sq` to be smooth at zero.** It uses `sgn(x)`, which is `0` where an entry is `0`.
+- **A missing `reference_file`.** Point it to a file that exists, or give `counts`.
 
 ## What to read next
 
-- [GMAC and C-GIES](../../gmac.md): how the `gmac` strategy uses `constraints`, `function` and `weight`. To practise, add the `box` example above to a small history-match case, run it with `uv run apex run my_config.toml --max-steps 1`, then change `a` to `0.01` and compare.
-- `uv run apex plugins` shows every plugin with its options, and `uv run apex schema history_match` shows what the TOML file accepts.
+- [GMAC and C-GIES](../../gmac.md): how the `gmac` strategy uses `constraints`, `function` and `weight`.
+- [Update strategies](../../update_strategies.md): the `gmac` strategy among the others.
+
+To practise, run the `box` example with `a = 0.1`, then run it again with `a = 0.01`. In each run's results, count the `permx` values outside `[100, 15000]` after the step, and look at those close to the bounds. The smaller `a` gives a steeper barrier at the boundary. How far that moves your values also depends on the data and on `weight`.

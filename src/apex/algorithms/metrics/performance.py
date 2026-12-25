@@ -46,7 +46,8 @@ class NormalizedDataMismatch:
     """Normalized data mismatch ``mean(((d_obs - y_j) / sigma)^2)`` against the observed values.
 
     The observations are the unperturbed ones, in the analysis data space. Labels: ``all``
-    and each data type. 1 means a fit at the noise level.
+    and each data type. Lower is a closer fit; 1 means a fit at the noise level, and values
+    far below 1 suggest that the noise is fitted.
     """
 
     requires_truth = False
@@ -120,6 +121,8 @@ class _TruthMetric:
 class ModelRMSE(_TruthMetric):
     """RMSE of each member's parameters against the true model.
 
+    Lower is better; 0 is the truth itself.
+
     Parameters
     ----------
     variables
@@ -161,6 +164,7 @@ class FaciesMismatch(_TruthMetric):
 
     Facies are integer codes, as a parameterization produces them (``pgs_truncation``'s
     ``facies``); values are rounded to the nearest code before comparing.
+    Lower is better.
 
     Parameters
     ----------
@@ -336,6 +340,8 @@ class FaciesLogScore(_FaciesScore):
 class ModelChange:
     """Change of each member's parameters since the ensemble it was updated from.
 
+    The size of the last update, not a score: neither higher nor lower is better.
+
     Parameters
     ----------
     variables
@@ -416,6 +422,8 @@ def _member_l2(old: NDArray[np.float64], new: NDArray[np.float64]) -> NDArray[np
 @metrics.register("ssim")
 class ModelSSIM(_TruthMetric):
     """Structural similarity of each member's fields to the true model's.
+
+    At most 1, reached only by fields identical to the truth's: higher is better.
 
     Parameters
     ----------

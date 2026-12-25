@@ -432,10 +432,9 @@ class LogChannel:
     It decreases toward 0, but is concave on each side: gradient ``sgn(x)/(|x| + b)``,
     Hessian ``-diag(1/(|x| + b)^2)`` (the scripts: ``1/(x + b sgn(x) + epsilon)`` and
     ``-diag(1/(x + b sgn(x) + epsilon)^2)``, used for ``paper``). ``curvature`` chooses
-    the metric (the user's decision):
+    the metric:
 
-    - ``absolute_hessian`` (default; the user's choice after the facies study 1
-      follow-up, 2026-10-06): ``|Hessian|`` with a positive weight;
+    - ``absolute_hessian`` (default): ``|Hessian|`` with a positive weight;
     - ``absolute_trace``: the negative Hessian, a positive weight (``|tr|`` in the trace
       rule); the metric may become indefinite;
     - ``paper``: the negative Hessian and the paper's (negative) trace weight.

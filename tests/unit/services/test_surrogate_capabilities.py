@@ -119,14 +119,14 @@ def test_a_prediction_with_a_scenario_refuses_a_model_of_the_state_alone(
     assert surrogates.prediction_refusal(cast(Any, section), scenarios=True) is None
 
 
-def test_validating_a_scenario_turns_a_models_loading_error_into_a_config_error(
+def test_validation_turns_a_models_loading_error_into_a_config_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """``check_prediction`` reads the model only with a scenario, and reports a plugin's
-    loading error as a ``ConfigError`` (the review)."""
+    """``check_prediction`` reads the model, with a scenario or without, and reports a
+    plugin's loading error as a ``ConfigError``."""
     from apex.services import composition, prediction
 
-    def broken(path: object) -> None:
+    def broken(path: object, identity: object = None) -> None:
         raise ValueError("bad arrays")
 
     monkeypatch.setattr(surrogates, "load_surrogate", broken)
@@ -139,14 +139,16 @@ def test_validating_a_scenario_turns_a_models_loading_error_into_a_config_error(
     run_dir = Path(__file__).parent  # any folder holding config.json is a run here
     monkeypatch.setattr(Path, "is_file", lambda self: True)
     config = SimpleNamespace(
-        prediction=SimpleNamespace(run_dir=run_dir),
+        prediction=SimpleNamespace(
+            run_dir=run_dir, ensembles=["posterior"], output_dir=run_dir / "none"
+        ),
         surrogate=SimpleNamespace(model_file="model.json"),
         controls=None,
     )
-    prediction.check_prediction(cast(Any, config))  # no scenario: the model is not read
-    config.controls = SimpleNamespace()
-    with pytest.raises(ConfigError, match="invalid prediction \\[surrogate\\]: bad arrays"):
-        prediction.check_prediction(cast(Any, config))
+    for controls in (None, SimpleNamespace()):
+        config.controls = controls
+        with pytest.raises(ConfigError, match="invalid prediction \\[surrogate\\]: bad arrays"):
+            prediction.check_prediction(cast(Any, config))
 
 
 def test_an_optimization_refuses_an_early_start_model(monkeypatch: pytest.MonkeyPatch) -> None:

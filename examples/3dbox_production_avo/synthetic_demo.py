@@ -26,8 +26,8 @@ Run it (needs OPM Flow on PATH and the ``plots`` and ``reservoir`` extras)::
     uv run python examples/3dbox_production_avo/synthetic_demo.py --plots-only
     uv run python examples/3dbox_production_avo/synthetic_demo.py --only esmda gies
 
-The four runs make about 3,200 simulations of 100 members each forecast, a few hours on
-10 cores. The notebook ``synthetic_demo.ipynb`` runs the same steps one by one.
+The four runs make about 3,200 simulations of 100 members each forecast, about 5
+hours in a test. The notebook ``synthetic_demo.ipynb`` runs the same steps one by one.
 """
 
 import argparse

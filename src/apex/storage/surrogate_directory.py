@@ -17,10 +17,13 @@
                            (``apex.domain.cell_graph.cell_graph_arrays``)
       active_cells/        the active cells of the runs whose state fields were read, a file
                            per distinct set of them
+      reference_pack/      what the runs whose state fields were read shared, for the model's
+                           reference pack (``simulation.reference_pack``)
       simulations/member_<id>/   the simulator's work directories ([output] keep_simulations)
       coarse/              the coarse stack's runs ([coarse]; the coarse-only members too),
                            laid out as members/, snapshots.jsonl, simulations/
       model/surrogate.json, model/surrogate.npz   the fitted surrogate (storage/surrogate_files)
+      model/surrogate.reference_pack.npz   its reference pack, when the runs gave one
       gate.json            the gate's verdict on the held-out runs (validated by folds: the
                            pooled verdict on every run's out-of-fold prediction)
       folds/fold_<k>.npz   validated by folds: fold k's out-of-fold
@@ -57,7 +60,12 @@ from apex.domain.case_state import CaseMesh
 from apex.domain.cell_graph import CellGraph, cell_graph_from_arrays
 from apex.domain.observations import DataKey
 from apex.domain.state import StateLayout, StateVariable
-from apex.domain.surrogate import SnapshotProvenance, SnapshotSet, key_document
+from apex.domain.surrogate import (
+    SnapshotProvenance,
+    SnapshotSet,
+    key_document,
+    one_value_each,
+)
 
 MODEL = Path("model") / "surrogate.json"
 SNAPSHOTS = "snapshots.npz"
@@ -69,6 +77,8 @@ CHECK = "check.json"
 FIELDS_CONNECTIVITY = "fields_connectivity.npz"
 #: The active cells of the runs whose fields were read (``simulation.state_fields``).
 ACTIVE_CELLS = "active_cells"
+#: The record of those runs for the model's reference pack (``simulation.reference_pack``).
+PACK_RECORD = "reference_pack"
 FAILED_MARKER = "APEX_FAILED"
 #: A build validated by folds: each fold's out-of-fold predictions
 #: (``folds/fold_<k>.npz``, a resume reads them) and the folds' record (``folds.json``).
@@ -705,6 +715,63 @@ def read_snapshot_inputs(
             f"cannot read the snapshots {path}: {type(error).__name__}: {error}"
         ) from error
     return runs, own
+
+
+#: Values of an input compared at a time (:func:`constant_snapshot_inputs`).
+_CONSTANT_BLOCK = 1 << 20
+
+
+def constant_snapshot_inputs(path: Path) -> dict[str, NDArray[np.float64]]:
+    """Return the inputs with one value in every run of the file: ``{variable: (size,)}``.
+
+    An input of several values is constant when each of them is, but for round-off
+    (:func:`~apex.domain.surrogate.one_value_each`). Read a block of rows at a
+    time, up to the first row that varies, so that a large varying input costs little.
+
+    Raises
+    ------
+    ConfigError
+        If the file is not one.
+    """
+    found: dict[str, NDArray[np.float64]] = {}
+    try:
+        with np.load(path, allow_pickle=False) as data, zipfile.ZipFile(path) as archive:
+            for i, variable in enumerate(json.loads(str(data["layout"]))):
+                values = _constant_rows(archive, f"input_{i}")
+                if values is not None:
+                    found[str(variable["name"])] = values
+    except _UNREADABLE as error:
+        raise ConfigError(
+            f"cannot read the snapshots {path}: {type(error).__name__}: {error}"
+        ) from error
+    return found
+
+
+def _constant_rows(archive: zipfile.ZipFile, name: str) -> NDArray[np.float64] | None:
+    """Return the ``(n,)`` rows' values of an ``(n, runs)`` array, ``None`` if a row varies."""
+    with archive.open(f"{name}.npy") as stream:
+        version = np.lib.format.read_magic(stream)
+        read = (
+            np.lib.format.read_array_header_1_0
+            if version == (1, 0)
+            else np.lib.format.read_array_header_2_0
+        )
+        (n_rows, n_runs), fortran, dtype = read(stream)
+        if n_runs == 0:
+            raise ValueError(f"{name} holds no run")
+        if fortran and n_runs > 1 and n_rows > 1:  # column by column: read whole
+            whole = np.frombuffer(stream.read(), dtype=dtype).reshape(n_runs, n_rows).T
+            return whole[:, 0].astype(np.float64) if one_value_each(whole) else None
+        firsts = []
+        step = max(1, _CONSTANT_BLOCK // max(n_runs, 1))
+        for start in range(0, n_rows, step):
+            rows = min(step, n_rows - start)
+            size = rows * n_runs * dtype.itemsize
+            block = np.frombuffer(stream.read(size), dtype=dtype).reshape(rows, n_runs)
+            if not one_value_each(block):
+                return None
+            firsts.append(block[:, 0].astype(np.float64))
+    return np.concatenate(firsts) if firsts else None
 
 
 def load_snapshots(path: Path) -> SnapshotSet:

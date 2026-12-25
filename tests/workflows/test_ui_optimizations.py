@@ -378,6 +378,39 @@ def test_the_assistants_design_of_an_optimization_study_is_kept_and_revisable(
                                     methods={"smc": smcopt}))  # fmt: skip
 
 
+def test_a_planned_optimization_study_records_the_advice_on_its_limits(
+    svc: Service, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The review of #318: with the limits passed in, the decision named no advice."""
+    from pydantic import BaseModel
+
+    import apex.core.advice as advice
+    from apex.agents.chat import ChatAssistant
+    from apex.storage.chat_store import ChatStore
+
+    class Fake:
+        def prompt(self, agent: str, system: str, root: Path) -> tuple[str, list[int]]:
+            return system, []
+
+        def thresholds[S: BaseModel](
+            self, section_name: str, section: S, root: Path
+        ) -> tuple[S, list[int]]:
+            if section_name != "agents.planner":
+                return section, []
+            return section.model_copy(update={"max_replicates": 2}), [7]
+
+    monkeypatch.setattr(advice, "advisors", lambda: (("fake", Fake()),))
+    _setup(svc)
+    store = ChatStore(svc.root)
+    assistant = ChatAssistant(svc.service, store, None)
+    tools = assistant.planning_tools(store.create("plan").id, None)
+    plan = {t.name: t for t in tools}["plan_study"]
+    assert "the rules choose at most 2," in plan.description
+    plan.handler(plan.arguments(case="alpha/opt.toml", goal="which optimizer", budget=400))
+    (decision,) = (svc.root / "agents").glob("planner-*-decision.json")
+    assert json.loads(decision.read_text())["advice"] == ["fake:7"]
+
+
 def test_validating_an_optimization_file_applies_the_guests_list(svc: Service) -> None:
     """Review of 2026-10-05: validation said "valid" and the submission then answered 403."""
     _setup(svc, optimizers='"smcopt"')

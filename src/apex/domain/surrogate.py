@@ -1120,15 +1120,24 @@ class SurrogateManifest(_Frozen):
     )
     input_sizes: dict[str, int] | None = Field(
         default=None,
-        description="An optimization's surrogate: the model's inputs and their sizes (the "
-        "controls and realizations after the case's parameterizations; "
-        "decision 6), which a prediction's scenario is checked against.",
+        description="The model's inputs and their sizes (what the deck reads after the case's "
+        "parameterizations). An optimization's surrogate: the controls and realizations, which "
+        "a prediction's scenario is checked against (decision 6). A history "
+        "match's: since 2026-12-23 (revision 13), without control_inputs. Absent: an older "
+        "model or a run's refit, whose reference pack or snapshots hold them.",
     )
     control_inputs: dict[str, tuple[list[float], list[float]]] | None = Field(
         default=None,
         description="An optimization's surrogate: each input that is not a realization (the "
         "controls after their parameterizations), its entrywise range over the design's runs: "
         "the space the model saw, which a prediction's scenario must lie within.",
+    )
+    constant_inputs: dict[str, float | list[float] | None] | None = Field(
+        default=None,
+        description="Those of ``input_sizes`` with one value in every run of the build, with that "
+        "value (a number when all its entries are equal; null for many that differ, which the "
+        "reference pack or the snapshots hold): the model learnt nothing of them. Absent when "
+        "there is none, so that earlier code still reads the model (records_constants).",
     )
     validation: FoldValidation | None = Field(
         default=None,
@@ -1137,13 +1146,19 @@ class SurrogateManifest(_Frozen):
         "and the model itself, fitted on every run, was not gated. Absent: gated on held-out "
         "runs.",
     )
+    reference_pack: ArraysReference | None = Field(
+        default=None,
+        description="A field surrogate's reference pack: what its deck "
+        "runs shared, which [geophysics] data computed from its fields need. Absent: none.",
+    )
 
     @model_serializer(mode="wrap")
     def _without_absent_coarse(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         # Absent before coarse stacks and control boxes
         # existed: manifests without them keep their bytes, so their identities do not change.
         document: dict[str, Any] = handler(self)
-        for name in ("coarse", "control_box", "input_sizes", "control_inputs", "validation"):
+        for name in ("coarse", "control_box", "input_sizes", "control_inputs",
+                     "constant_inputs", "validation", "reference_pack"):  # fmt: skip
             if document.get(name) is None:
                 document.pop(name, None)
         return document
@@ -1151,6 +1166,38 @@ class SurrogateManifest(_Frozen):
     def data_keys(self) -> tuple[DataKey, ...]:
         """Return the keys the surrogate answers."""
         return tuple(DataKey(t, d, i) for t, d, i in self.keys)
+
+    @model_validator(mode="after")
+    def _constants_are_inputs(self) -> Self:
+        sizes = self.input_sizes or {}
+        for name, value in (self.constant_inputs or {}).items():
+            if name not in sizes or (isinstance(value, list) and len(value) != sizes[name]):
+                raise ValueError(
+                    f"constant_inputs[{name!r}] is no input of input_sizes, or has another size: "
+                    "the manifest is damaged; rebuild the model"
+                )
+        return self
+
+    def records_constants(self) -> bool:
+        """Whether the manifest tells which inputs had one value in every run, none included.
+
+        ``constant_inputs`` is written only when there is one. Without it, ``input_sizes``
+        without ``control_inputs`` is a history match's build since 2026-12-23, which had none:
+        an optimization's build has both, and never records its constant inputs.
+        """
+        return self.constant_inputs is not None or (
+            self.input_sizes is not None and self.control_inputs is None
+        )
+
+    def constant_values(self) -> dict[str, NDArray[np.float64] | None]:
+        """Return ``constant_inputs`` as ``{name: (size,)}``, ``None`` for values not in here."""
+        sizes = self.input_sizes or {}
+        return {
+            name: None
+            if v is None
+            else np.array(np.broadcast_to(np.asarray(v, dtype=np.float64), (sizes[name],)))
+            for name, v in (self.constant_inputs or {}).items()
+        }
 
     def training_domain(self) -> TrainingDomain:
         """Return the validated domain."""
@@ -1249,6 +1296,14 @@ class SurrogateCaseSection(_Frozen):
         "gives them: for a simulator that answers field keys itself, or one whose case-state "
         "reader has no deck template (an unstructured mesh's cells, say).",
     )
+    reference_pack: bool | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="With `fields`: whether the model keeps what its deck runs share (the "
+        "grid, units, static arrays and initial state), so that a history match can compute "
+        "its `[geophysics]` data from the predicted fields. By default kept when the runs "
+        "give it; `true` refuses a build that cannot keep it, `false` leaves it out.",
+    )
 
     @field_validator("field_times", mode="before")
     @classmethod
@@ -1272,6 +1327,8 @@ class SurrogateCaseSection(_Frozen):
             raise ValueError("[case] field_times without fields")
         if self.field_region is not None and not self.fields:
             raise ValueError("[case] field_region without fields")
+        if self.reference_pack and not self.fields:
+            raise ValueError("[case] reference_pack without fields (state fields need it)")
         try:
             parse_state_times(self.field_times)
         except ValueError as error:
@@ -1891,3 +1948,28 @@ class SurrogateCheckSummary(_Frozen):
 
 # The manifest names the coarse stack, defined with the build's sections.
 SurrogateManifest.model_rebuild()
+
+
+#: The relative differences taken for round-off: twice single precision's spacing, as an
+#: ensemble may have been stored so (ASSUMED: a property varied on purpose varies by more).
+ROUND_OFF = 2.4e-7
+
+
+def one_value_each(values: NDArray[np.float64]) -> bool:
+    """Whether each row of ``(n, runs)`` holds one value over the runs, but for round-off.
+
+    Within :data:`ROUND_OFF` of the first run's, relative to it; around exactly zero every
+    other value counts, since no scale is known. Not with a NaN.
+    """
+    rows = max(1, (1 << 20) // max(1, values.shape[1]))
+    for start in range(0, values.shape[0], rows):  # stops at the first block that varies
+        block = values[start : start + rows]
+        first = block[:, :1]
+        same = block == first
+        if not np.all(same):
+            with np.errstate(invalid="ignore"):
+                near = np.abs(block - first) <= ROUND_OFF * np.abs(first)
+            # An infinite first value would make anything near.
+            if not np.all(same | (near & np.isfinite(first))):
+                return False
+    return True

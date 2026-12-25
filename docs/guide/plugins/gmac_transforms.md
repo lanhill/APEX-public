@@ -2,8 +2,11 @@
 audience: public
 items:
   - cli:apex plugins
+  - cli:apex resume
   - cli:apex run
+  - cli:apex stop
   - config:history_match:method
+  - plugin:damping_schemes:rlmmac
   - plugin:gmac_constraint_metrics:l1sq
   - plugin:gmac_constraints:tv
   - plugin:gmac_norms:l1sq
@@ -12,92 +15,124 @@ items:
   - plugin:gmac_transforms:identity
   - plugin:gmac_transforms:state
   - plugin:gmac_transforms:tv
+  - plugin:methods:chop
   - plugin:methods:es
   - plugin:methods:esmda
   - plugin:methods:gies
   - plugin:methods:gn_enrml
   - plugin:methods:lm_enrml
+  - plugin:methods:multilevel_esmda
   - plugin:surrogate_designs:run
   - plugin:update_strategies:gmac
 ---
 
 # Gmac transforms
 
-The `gmac_transforms` registry holds four plugins: `state`, `identity`, `tv` and `histogram_entropy`. Each one turns the ensemble state into a different quantity. The `gmac` update strategy uses that quantity to build its step metric.
+The `gmac` update strategy builds its step metric from terms. A step metric is a matrix that sets how strongly the analysis step is held back in each direction. Each term takes a quantity from the ensemble state (the **transform**), measures it (the **norm**) and gives it a **weight**. The `gmac_transforms` registry holds the four transforms: `state`, `identity`, `tv` and `histogram_entropy`.
 
 ## Goal
 
-By the end of this page you will know what each of the four transforms does, which options each accepts, and how to put one into a `gmac` term in a configuration.
+By the end of this page you will know what each transform computes, how to choose a norm and a weight for it, and how to run a configuration that uses them.
 
 ## Prerequisites
 
-- A working APEX installation and a TOML run configuration to edit.
-- The `gmac` strategy used with the `gies` or `lm_enrml` method. The methods `es`, `esmda` and `gn_enrml` do not support it. See [GMAC and C-GIES](../../gmac.md) and [update strategies](update_strategies.md).
-- The names of the state variables you want to transform. The example below uses `PORO` and `PERMX` as placeholders. Replace them with the variables in your own state.
+- A working APEX installation.
+- A TOML run configuration that already runs. You will change only its `[method]` part (the `history_match:method` section) and keep every other section.
+- The `gies` or `lm_enrml` method. See [which methods work](#which-methods-work).
+- The names of the state variables you want to transform. The example uses `PORO` and `PERMX`; replace them with your own.
 - For `tv`: variables that live on a grid.
 
 ## The four transforms
 
 | Plugin | What it produces | Options |
 |---|---|---|
-| `state` | The raw state, or some of its variables. It only selects variables and passes them through. The norm that is applied to them comes from the term's `norm` entry. (It corresponds to the l₁² term on `m` in the MATLAB routine `RLM_MAC_L1`.) | `variables` |
-| `identity` | The "I term" of the GMAC metric: the ensemble-whitened state. | none |
-| `tv` | First differences along each grid axis, per variable, stacked (called `S_V`; it follows the MATLAB routine `getTV2D`). | `variables`, `scale_per_variable` |
-| `histogram_entropy` | A histogram's count-weighted entropy per bin, per variable (called `S_H`; it follows the MATLAB routine `getHistEntropy`). | `variables`, `bins`, `ranges` |
+| `state` | The raw state, or some of its variables | `variables` |
+| `identity` | The "I term": the ensemble-whitened state | none |
+| `tv` | First differences along each grid axis, per variable, stacked | `variables`, `scale_per_variable` |
+| `histogram_entropy` | A histogram's count-weighted entropy in each bin, per variable | `variables`, `bins`, `ranges` |
 
-Every plugin rejects options it does not define. `identity` takes no options at all, so giving it one is an error.
+**`state`** only selects variables. The term's norm does the penalizing. With the `l1sq` norm it corresponds to the l₁² term on `m` in the MATLAB routine `RLM_MAC_L1`.
 
-### What "whitened" and the I term mean
+**`identity`** gives the whitened state, explained in the next section.
 
-"Whitened" means rescaled by the ensemble's own spread, so that the members' deviations become uncorrelated and of unit size. For `identity` this is stated as `S_Sᵀ S_S = I_N`, where `S_S` is the transformed ensemble matrix and `I_N` is the identity matrix with one row and column per ensemble member.
+**`tv`** describes spatial change: how values differ along each grid axis. Its output holds the differences for all axes and variables in one stack, so it is not one value per cell.
 
-The I term is the part of the metric that does not depend on the particular state values. Choose `identity` when you want that term in your metric. When you give neither `terms` nor `code`, the `gmac` strategy uses exactly one `identity` term with the `l2sq` norm (`code = "100"`). That is the `rlmmac` metric. Add the other transforms when you also want to penalize the raw state, spatial roughness or histogram entropy.
+**`histogram_entropy`** describes the distribution of values rather than their positions. It sorts each variable's values into `bins` intervals and gives one entropy number per interval, weighted by the count in it. The output therefore has `bins` numbers per variable: two variables with 50 bins give 100 numbers for each member. The bins are the same for every member and for the ensemble mean, so their differences compare like with like.
+
+## What "whitened" and the I term mean
+
+State variables can differ widely in size and spread, and they can vary together across the ensemble. **Whitening** expresses the members' deviations relative to the ensemble's own spread, so that the transformed directions are on an equal footing. In symbols, `S_Sᵀ S_S = I_N`, where `S_S` is the transformed ensemble matrix, `N` is the number of members and `I_N` is the `N` by `N` identity matrix.
+
+The **I term** is the paper's name for the term built on this whitened state. In `gmac` it is the `identity` transform, which has no options.
+
+You can describe the terms in two ways: with a list, `terms`, or with `code`, which is the paper's shorthand string (for example `"10100"`) used instead of `terms`. [GMAC and C-GIES](../../gmac.md) explains the shorthand. If you give neither, `gmac` uses one `identity` term with the `l2sq` norm, written `code = "100"`. This is the `rlmmac` metric.
+
+## Transform option defaults
+
+| Option | Transforms | Type | Default |
+|---|---|---|---|
+| `variables` | `state`, `histogram_entropy` | list of strings | all state variables |
+| `variables` | `tv` | list of strings | every variable with a grid |
+| `scale_per_variable` | `tv` | boolean | `false` |
+| `bins` | `histogram_entropy` | integer | `100` |
+| `ranges` | `histogram_entropy` | table of `[low, high]` per variable | range of the ensemble and its mean at each update |
+
+With `scale_per_variable = true`, each variable's differences are divided by their ensemble RMS, so that no variable dominates because of its units. In `ranges`, the keys are variable names. With a fixed range, values outside it fall in the first or last bin.
+
+## Choosing a norm
+
+The norm turns a transform's output into a part of the metric. Its Hessian (the matrix of second derivatives) determines which directions that part holds back. Both norms come from the `gmac_norms` registry.
+
+| Norm | What it measures | Effect on the metric | When to pick it |
+|---|---|---|---|
+| `l2sq` | Sum of squares, ‖x‖₂² | Hessian `2I`: every component counts alike, and the metric is the same for every member | Start here. It is what the default metric uses |
+| `l1sq` | Square of the sum of absolute values, ‖x‖₁² | Built from the signs of each member's values, so it differs between members and has a single direction (rank one) per member | When you want the l₁² penalty, as in `RLM_MAC_L1` |
+
+## Choosing a weight
+
+The weight says how much a term counts compared with the data. You choose one of two rules:
+
+- `{ rule = "fixed", value = ... }`: you give the weight as a number.
+- `{ rule = "trace", alpha = ... }`: you give the coefficient `alpha` of the trace rule.
+
+The numbers in the example below only show the syntax; they are not tuned recommendations. For the trace formula, and so for what a given `alpha` means, see [GMAC and C-GIES](../../gmac.md).
+
+## Which methods work
+
+Use `gmac` with `gies` or `lm_enrml`. It needs a forecast at the mean state, which these methods make.
+
+- `es` and `esmda` do not support it.
+- `gn_enrml` does not support it, because it runs at zero damping, which would leave the step unregularised.
+- `chop` needs the `rlmmac` strategy, and `multilevel_esmda` runs the hybrid strategy only.
 
 ## Steps
 
-1. Decide which quantity you need: raw (`state`), whitened (`identity`), spatial differences (`tv`) or histogram entropy (`histogram_entropy`).
-2. In the `gmac` strategy's options, add an entry to `terms` (a `[[method.strategy.options.terms]]` table). Each term has three parts:
-   - `transform`: `{ name = "<plugin>", options = { ... } }`, which is the transform you chose.
-   - `norm`: `{ name = "<norm>" }`, a plugin of the `gmac_norms` registry. `l2sq` is the squared 2-norm, whose Hessian is `2I`, so its metric is the same for every member. `l1sq` is the squared 1-norm, whose Hessian `2 sgn(x) sgn(x)ᵀ` has rank one.
-   - `weight`: how strongly the term counts in the metric. Use `{ rule = "fixed", value = ... }` to give the weight directly as `value`. Use `{ rule = "trace", alpha = ... }` to choose the `trace` rule, with `alpha` as its coefficient. The values in the example below only show the syntax. [GMAC and C-GIES](../../gmac.md) covers how the weights enter the metric.
-3. Set only the transform options you need. Anything you leave out keeps its default.
-4. To restrict a transform to some variables, list them in `variables`. When `variables` is omitted (default `null`), `state` and `histogram_entropy` use all state variables, and `tv` uses every variable that has a grid.
-5. To check the options your installation accepts, list the plugins:
+1. Pick the quantity: raw (`state`), whitened (`identity`), spatial differences (`tv`) or value distribution (`histogram_entropy`).
+2. Add one `[[method.strategy.options.terms]]` table per term, with `transform`, `norm` and `weight`.
+3. Set only the transform options you need.
+4. Check the options your installation accepts with `apex plugins`:
 
 ```bash
 uv run apex plugins
 ```
 
-Add `--json` for the full descriptions as JSON.
+For the full descriptions as JSON:
 
-### Option reference
+```bash
+uv run apex plugins --json
+```
 
-`state`
-
-- `variables`: list of strings or `null`. Default `null` (all state variables).
-
-`identity`
-
-- No options.
-
-`tv`
-
-- `variables`: list of strings or `null`. Default `null` (every variable with a grid).
-- `scale_per_variable`: boolean. Default `false`. When `true`, each variable's differences are divided by their ensemble RMS, so no variable dominates because of its units. When `false`, the variables are stacked unscaled.
-
-`histogram_entropy`
-
-- `variables`: list of strings or `null`. Default `null` (all state variables).
-- `bins`: integer. Default `100`. The number of bins per variable.
-- `ranges`: a table that maps a variable name to `[low, high]`, or `null`. Default `null`. With `null`, `low` and `high` are the smallest and largest values found over the ensemble members and the ensemble mean, recomputed at each update. With a fixed range, values outside it fall in the first and last bins. Either way the bins are the same for every member and for the mean, so the entropy of each member can be compared with the entropy of the mean on the same bins.
+5. Replace the `[method]` part of your configuration and do a one-step trial run (below).
 
 ## Worked example
 
-This configuration uses all four transforms in one `gmac` strategy. `identity` takes no options. `state` and `tv` are restricted to two variables, and `tv` scales each variable. `histogram_entropy` uses 50 bins and a fixed range per variable. Every term has a `norm` and a `weight`.
+This `[method]` part uses all four transforms. It runs `gies` for up to 10 iterations with the `rlmmac` damping scheme, which is the GIES default.
 
 ```toml
 [method]
 name = "gies"
+max_iterations = 10
+damping = "rlmmac"
 
 [method.strategy]
 name = "gmac"
@@ -123,32 +158,64 @@ norm = { name = "l2sq" }
 weight = { rule = "fixed", value = 0.5 }
 ```
 
-This is the `[method]` part of a run configuration. Put it into your own configuration file, next to the other sections your run needs, and start the run:
+In the commands below, `config.toml` stands for your own configuration file with this `[method]` part in it. First use `apex run` to stop after one analysis step:
+
+```bash
+uv run apex run config.toml --max-steps 1
+```
+
+Progress is shown on standard error by default: bars on a terminal, timestamped lines otherwise. Check that the run gets through the analysis step without a configuration or plugin error.
+
+Continue the stopped run with `apex resume`, replacing `path/to/run_dir` with the run's directory:
+
+```bash
+uv run apex resume path/to/run_dir
+```
+
+To run without a step limit from the start:
 
 ```bash
 uv run apex run config.toml
 ```
 
-How to read the example:
+To ask a running run to stop at its next checkpoint, use `apex stop` from another terminal. `apex resume` continues it later.
 
-- `identity` returns the whitened ensemble state, scored with `l2sq`.
-- `state` passes the two named variables through unchanged. The `l1sq` norm of the term is what penalizes them.
-- `tv` takes first differences along each grid axis for each variable and stacks them. With `scale_per_variable = true`, each variable's differences are divided by their ensemble RMS.
-- `histogram_entropy` builds a 50-bin histogram per variable over the given range and returns the count-weighted entropy per bin.
+```bash
+uv run apex stop path/to/run_dir
+```
+
+## If the run stops too early
+
+The `rlmmac` damping scheme stops at the first small improvement by default. With `confirm_convergence = true`, a small improvement stops the run only when the damping is at its `minimum` or the previous accepted trial was small too.
+
+To set it, replace the line `damping = "rlmmac"` with a `[method.damping]` table:
+
+```toml
+[method]
+name = "gies"
+max_iterations = 10
+
+[method.damping]
+name = "rlmmac"
+options = { confirm_convergence = true }
+
+[method.strategy]
+name = "gmac"
+```
+
+This short example leaves out `terms`, so it uses the default metric. Keep your own `[[method.strategy.options.terms]]` tables when you make the change.
 
 ## Pitfalls
 
-- **Passing options to `identity`.** It defines none, so any option you add is rejected.
-- **Misspelled option names.** Unknown options are rejected rather than ignored, so a typo such as `bin` instead of `bins` raises an error.
-- **Wrong types.** `variables` must be a list of strings, `bins` an integer and `scale_per_variable` a boolean. Write `bins = 50`, not `bins = "50"`.
-- **`ranges` that do not match `variables`.** Use the names of the variables the transform works on as keys, and give a range for every variable the transform uses. When `variables` is omitted, that means all state variables.
-- **Using `tv` on a variable without a grid.** `tv` works on gridded variables only.
-- **Reading `tv` as one value per cell.** It returns first differences along every grid axis, stacked, so its output is larger than a single field.
-- **Expecting `state` to apply a norm.** It only selects variables. Choose the norm in the term's `norm` entry.
-- **Forgetting the method.** `gmac` works with `gies` or `lm_enrml`; `es`, `esmda` and `gn_enrml` do not support it.
-- **Confusing similarly named plugins.** The `tv` constraint in `gmac_constraints` (total variation equal to zero) is a different plugin from the `tv` transform. The `l1sq` metric in `gmac_constraint_metrics` is not the `l1sq` norm in `gmac_norms`. The `run` plugin in `surrogate_designs` is unrelated to `apex run`.
+- **Passing options to `identity`.** It defines none, so any option is rejected.
+- **Misspelled option names.** Unknown options are rejected, for example `bin` instead of `bins`.
+- **Wrong types.** Write `bins = 50`, not `bins = "50"`, and give `variables` as a list.
+- **Using `tv` on a variable without a grid.** It works on gridded variables only.
+- **Setting `variables` in the wrong place.** With `terms`, set it in each transform's options. The strategy's own `variables` option is for the TV and histogram terms of the `code` shorthand.
+- **Dropping the `identity` term.** The default of the strategy's `metric_energy` option then changes from off to 0.99, so that the smallest eigenvalues do not dominate the step.
+- **Confusing similar names.** The `tv` constraint in `gmac_constraints` (total variation equal to zero) is not the `tv` transform. The `l1sq` metric in `gmac_constraint_metrics` is not the `l1sq` norm. The `run` plugin in `surrogate_designs` is unrelated to `apex run`.
 
 ## What to read next
 
-- [GMAC and C-GIES](../../gmac.md), for the terms' norms and weights, the `code` shorthand and the constraints.
-- [Update strategies](update_strategies.md), for the `gmac` strategy's other options (`energy`, `form`, `metric_floor`, `metric_energy`, `constraints`, `localize_constraints`) and the methods it works with.
+- [GMAC and C-GIES](../../gmac.md), for the weights, the `code` shorthand and the constraints.
+- [Update strategies](update_strategies.md), for the other `gmac` options: `energy`, `form`, `metric_floor`, `metric_energy`, `constraints` and `localize_constraints`.

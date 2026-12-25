@@ -216,6 +216,22 @@ collapse_spread_ratio = 0.05
 max_failed_fraction = 0.2
 ```
 
+## Settings of one machine (`machine.toml`)
+
+`machine.toml` is optional and holds what is true of one computer. It goes in the folder `apex` of your configuration folder (`$XDG_CONFIG_HOME`, by default `.config` in your home folder). APEX reads it at the start of every command, service and worker:
+
+```toml
+[numpy]
+huge_pages = false   # NumPy no longer asks Linux for 2 MB memory pages
+```
+
+Use `huge_pages = false` only on a computer whose free memory is fragmented. There, NumPy's requests for 2 MB pages stop the process while the kernel looks for one in vain, which shows as memory pressure even with much memory free. `grep compact_ /proc/vmstat` tells: `compact_fail` close to `compact_stall`, both in the thousands and growing. Elsewhere, leave it out: ensemble updates were measured 10 to 30 % slower with it. The results are identical either way.
+
+- It sets `NUMPY_MADVISE_HUGEPAGE=0`, unless you have set that variable yourself.
+- A running service and its running jobs keep what they started with: restart the service after a change.
+- It applies to the computer the file is on. Members run on other hosts follow those hosts' own files. Remote members on this computer read the file in its default place only (`.config` in your home folder).
+- In a script of your own, import `apex` before `numpy`, or set the variable yourself: NumPy reads it only once.
+
 ## The catalogue
 
 ```bash

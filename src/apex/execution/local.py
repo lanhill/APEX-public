@@ -18,7 +18,7 @@ from types import MappingProxyType
 import numpy as np
 from numpy.typing import NDArray
 
-from apex.core.errors import SimulationError, TransientSimulationError
+from apex.core.errors import MemberRefusal, SimulationError, TransientSimulationError
 from apex.core.plugins import executors
 from apex.core.resources import ResourcePools
 from apex.core.simulation import (
@@ -113,7 +113,10 @@ def run_one(
             )  # fmt: skip
             time.sleep(wait)  # outside the token hold: another member may use the licence
         except SimulationError as error:
-            return MemberFailure(member.member_id, str(error), attempts=attempt)
+            return MemberFailure(
+                member.member_id, str(error), attempts=attempt,
+                member_refused=isinstance(error, MemberRefusal),
+            )  # fmt: skip
     prediction = np.asarray(prediction, dtype=np.float64)
     # A simulator may return more than one value per key (a sensitivity run).
     output_size = getattr(simulator, "output_size", None)

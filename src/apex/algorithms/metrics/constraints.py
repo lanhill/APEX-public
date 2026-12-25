@@ -33,6 +33,11 @@ from apex.core.plugins import metrics
 class ConstraintCost:
     """Each member's ``D(0 - c(m_j))`` and violated inequality rows.
 
+    Read ``violations`` first: lower is better, 0 is feasible. ``cost`` is lower the closer
+    an equality is to being met. For inequalities with the barrier it falls as the member
+    moves inside its bounds and is ``inf`` where undefined, so that wide margins in some rows
+    can outweigh a violated one: a lower cost does not mean feasible. It can be negative.
+
     Parameters
     ----------
     function

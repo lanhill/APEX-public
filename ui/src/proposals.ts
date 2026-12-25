@@ -1,7 +1,22 @@
 // The assistant's proposals: what a card offers to launch, and
 // the assumptions an optimization draft was written under. Display only.
 
-import type { Proposal } from "./api";
+import type { ChatEvent, Proposal } from "./api";
+
+/** Why card `n` can no longer be launched, by the service's own state; null while it can. */
+export function closedBecause(proposals: Pick<Proposal, "n" | "state">[], n: number): string | null {
+  const state = proposals.find((p) => p.n === n)?.state;
+  if (state === "pending") return null;
+  if (state === "launched") return "Nothing more was launched: this card was launched already.";
+  if (state === "discarded") return "Nothing was launched: this card was discarded.";
+  return "Nothing was launched: this card was closed because its draft changed. Launch from the draft's newer card, or ask the assistant for one.";
+}
+
+/** Whether a chat's event may open or close a card: a draft written, a card proposed, or a
+ * tool's end (a refused revision opens its card again). */
+export function changesCards(event: Pick<ChatEvent, "kind">): boolean {
+  return ["draft", "draft_revised", "proposal", "tool_result"].includes(event.kind);
+}
 
 /** What a proposal launches: a run (a revised run's draft), an optimization or a study. */
 export function launchKind(proposal: Pick<Proposal, "kind">): "run" | "optimization" | "study" {

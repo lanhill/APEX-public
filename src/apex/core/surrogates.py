@@ -20,6 +20,11 @@ What a plugin does, and what core does instead:
 Optional capabilities, read with ``getattr`` as the simulators' are:
 
 - ``predict_fields`` (:class:`FieldSurrogate`): state fields at given times;
+- ``limited_fields``, ``field_limits_setting`` and ``field_corrections``
+  (:class:`LimitedFields`): limits the model holds its predicted fields to, how to set
+  them, and what they changed;
+- ``refuses_workflow`` (:class:`WorkflowRefuser`): why a model cannot serve a workflow that
+  its capabilities allow;
 - ``predict_std`` (:class:`UncertainSurrogate`): a predictive standard deviation, e.g. a
   Gaussian process's;
 - ``predict_corrected`` (:class:`CoarseCorrectedSurrogate`): a correction of a coarse
@@ -28,6 +33,9 @@ Optional capabilities, read with ``getattr`` as the simulators' are:
   ``[coarse]`` stack's runs in training only (``SnapshotSet.coarse_outputs`` and the
   coarse-only members decision 13; e.g. pretraining on them) and predicts without
   a coarse forecast, so history matching runs no coarse stack for it;
+- ``refits_without_fields``, a ``bool`` (``False`` by default): a plugin fitted on state
+  fields can be fitted again on snapshots without them, as a history match's refit does (its
+  checks save no fields), giving the outputs alone; without it such a refit is refused;
 - ``uses_calibration_runs``, a ``bool`` of the instance (``False`` by default): the plugin
   calibrates its spread on runs of their own (``SnapshotSet.calibration_runs()``, ``[design]
   calibration``, drawn automatically when unset), e.g. a Laplace posterior's two scales, and
@@ -77,7 +85,7 @@ import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
-from typing import Literal, Protocol, Self, runtime_checkable
+from typing import Literal, Protocol, Self, TypeGuard, runtime_checkable
 
 import numpy as np
 from numpy.typing import NDArray
@@ -207,6 +215,91 @@ class FieldSurrogate(Protocol):
         self, inputs: SurrogateInputs, names: Sequence[str], times: Sequence[str]
     ) -> dict[str, NDArray[np.float64]]:
         """Return ``{name: (n_cells, len(times), n_members)}``; deterministic."""
+        ...
+
+
+@dataclass(frozen=True)
+class FieldCorrection:
+    """What a model's own limits changed in one predicted field.
+
+    Attributes
+    ----------
+    cells
+        ``(n_members,)``: the values moved onto a limit, over the cells and times asked.
+    largest
+        ``(n_members,)``: the largest such change, in the field's unit (0 without any).
+    counts
+        More about the same prediction, by names of the model's own: ``(n_members,)`` whole
+        numbers, which a run adds up over its members. For example how many values had an
+        input outside the range the model was fitted on, which the limits hide. Default: none.
+    extremes
+        The same for finite values ``(n_members,)``, of which a run keeps the largest.
+    """
+
+    cells: NDArray[np.int64]
+    largest: NDArray[np.float64]
+    counts: Mapping[str, NDArray[np.int64]] = field(default_factory=dict)
+    extremes: Mapping[str, NDArray[np.float64]] = field(default_factory=dict)
+
+
+@runtime_checkable
+class LimitedFields(Protocol):
+    """A field surrogate that can hold its fields within limits (optional capability).
+
+    A saturation predicted outside 0 to 1, for example. The limits are the plugin's options,
+    fixed when the model is built. They hide the model's error, so the user must be able to
+    see it: a run states what they changed (``surrogate.field_corrections`` in its summary),
+    and one stopped by a value out of range says how to turn them on.
+    """
+
+    def limited_fields(self) -> tuple[str, ...]:
+        """Return the fields this model holds within limits (none: ``()``)."""
+        ...
+
+    def field_limits_setting(self, limits: Mapping[str, tuple[float, float]]) -> str:
+        """Return the model option to set for ``limits`` ``{field: (low, high)}``, as TOML.
+
+        The whole setting, any limits the model has included; ``""`` when it holds these
+        fields within these limits already.
+        """
+        ...
+
+    def field_corrections(
+        self, inputs: SurrogateInputs, names: Sequence[str], times: Sequence[str]
+    ) -> dict[str, FieldCorrection]:
+        """Return what the limits change in ``predict_fields(inputs, names, times)``.
+
+        One entry per field of ``names`` with limits. Deterministic, and without effect on
+        any prediction.
+        """
+        ...
+
+
+@runtime_checkable
+class WorkflowRefuser(Protocol):
+    """A surrogate that cannot serve every workflow its capabilities allow (optional).
+
+    :class:`SurrogateCapabilities` say what kind of input a model takes; this says what a
+    fitted model cannot do with it, a model that can forecast only the members it was built
+    on, for example. A workflow asks before any run, so that it is refused with the reason
+    and not stopped at its first forecast: a history match and an optimization in
+    validation too, a prediction at its start (in validation too with control scenarios), a
+    check on new runs at its start.
+    """
+
+    def refuses_workflow(self, workflow: str, fields: tuple[str, ...]) -> str | None:
+        """Return why the model cannot serve ``workflow``, or ``None`` if it can.
+
+        ``workflow`` is a key of :data:`SURROGATE_REQUIREMENTS`, or ``"check"``: a gate on new
+        full runs of members the model was not built on; a name the model does not
+        know is not refused. ``fields`` are the state fields the workflow will ask
+        ``predict_fields`` for, empty when it asks for responses only or when they are not
+        known yet: a workflow asks again once they are. The reason completes "the plugin
+        cannot serve the workflow: ..." and says what to use instead.
+
+        A build for an optimization asks before the fit: a model not fitted yet returns
+        ``None`` for what it cannot tell, and never raises.
+        """
         ...
 
 
@@ -675,7 +768,11 @@ def capabilities_of(model: object) -> SurrogateCapabilities:
     is an :class:`EarlyStartSurrogate` or a :class:`CoarseCorrectedSurrogate` (an instance
     whose declared inputs would then be empty takes the ``state``). The workflows call
     those methods, so a declaration can neither claim nor hide them (several plugins set
-    ``predict_std`` per instance, from their options).
+    ``predict_std`` per instance, from their options). One exception: an instance whose own
+    declaration (set on the instance, not its class's) leaves out ``fields`` predicts none,
+    though its class has a ``predict_fields``: a plugin whose options choose its outputs
+    says so there (one that sets its own must list ``fields`` when it predicts them). Ask
+    :func:`predicts_fields`, not ``isinstance(model, FieldSurrogate)``.
 
     A plugin that declares none (one written before declarations: the interface stays
     stable) gets one derived from its methods: ``inputs`` ``{state, controls}``, plus
@@ -704,10 +801,21 @@ def capabilities_of(model: object) -> SurrogateCapabilities:
     # An instance: every structural word from the instance itself (every model predicts at
     # keys, so it gives responses), the declaration adding only what structure cannot tell.
     inputs = (declared.inputs - {"early_responses", "coarse_responses"}) | extra
-    outputs = {"responses"} | ({"fields"} if _has(model, "predict_fields") else set())
+    own = getattr(model, "__dict__", {}).get("capabilities")
+    narrowed = isinstance(own, SurrogateCapabilities) and "fields" not in own.outputs
+    fields = _has(model, "predict_fields") and not narrowed
     return replace(
         declared,
         inputs=frozenset(inputs or {"state"}),
-        outputs=frozenset(outputs),
+        outputs=frozenset({"responses", "fields"} if fields else {"responses"}),
         uncertainty=_has(model, "predict_std"),
     )
+
+
+def predicts_fields(model: object) -> TypeGuard[FieldSurrogate]:
+    """Whether a model (an instance) predicts state fields, by :func:`capabilities_of`.
+
+    Not ``isinstance(model, FieldSurrogate)``: that sees the class's method even where the
+    instance's options leave the fields out.
+    """
+    return "fields" in capabilities_of(model).outputs

@@ -7,14 +7,17 @@ the checkpoints and the composition's wrappers as they would with OPM Flow.
 """
 
 import datetime as dt
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
+from typing import Annotated, Any
 
 import numpy as np
 import pytest
 from numpy.typing import NDArray
 
 from apex.core.errors import ConfigError
+from apex.core.geophysics import SurveyBase, SurveyContext, SurveyView
+from apex.core.options import INPUT, TEXT, InputFile, mapping
 from apex.core.plugins import case_state_readers, model_error_models, simulators
 from apex.core.simulation import MemberInput
 from apex.domain.config import (
@@ -1226,3 +1229,213 @@ def test_each_cell_takes_its_regions_table_at_its_depth_or_its_restart_temp() ->
         thermal.cells(_Case([0.0]), date)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="one of them"):
         CellTemperature()
+
+
+# --- registered survey kinds ----------------------------------------
+
+#: The contexts the toy kind was asked its restart arrays with.
+_CONTEXTS: list[SurveyContext] = []
+
+
+class _ToyTemperature(SurveyBase):
+    """A registered kind's survey: each cell's TEMP change since its baseline."""
+
+    def __init__(self, datatype: str, vintages: tuple[dt.date, ...], baseline: dt.date) -> None:
+        self.datatype, self.vintages, self.baseline = datatype, vintages, baseline
+
+    @property
+    def field_size(self) -> int:
+        return N_CELLS
+
+    @property
+    def extent(self) -> str:
+        return f"{N_CELLS} cells"
+
+    def datatypes(self) -> dict[str, int]:
+        return {self.datatype: 0}
+
+    def state_fields(self, context: SurveyContext) -> frozenset[str]:
+        _CONTEXTS.append(context)
+        return frozenset({"TEMP"})
+
+    def times_needed(self, vintage: dt.date) -> tuple[dt.date, ...]:
+        return (vintage, self.baseline)
+
+    def values(self, view: SurveyView, date: dt.date) -> NDArray[np.float64]:
+        return np.zeros((1, N_CELLS))
+
+
+def _toy_temperature(
+    datum: object,
+    context: object,
+    baseline: Annotated[str, TEXT],
+    table: Annotated[Sequence[Mapping[str, Any]], mapping(file=INPUT, label=TEXT)] = (),
+    grid_npy: InputFile | None = None,
+) -> _ToyTemperature:
+    """A toy registered survey kind (tests only)."""
+    from apex.domain.config import GeophysicsDataSection
+
+    assert isinstance(datum, GeophysicsDataSection)
+    vintages = tuple(dt.date.fromisoformat(v) for v in datum.vintages)
+    return _ToyTemperature(datum.datatype, vintages, dt.date.fromisoformat(baseline))
+
+
+@pytest.fixture
+def toy_temperature() -> Iterator[str]:
+    from apex.core.geophysics import geophysical_surveys
+
+    geophysical_surveys.add("test_temperature", _toy_temperature)
+    try:
+        yield "test_temperature"
+    finally:
+        geophysical_surveys.remove("test_temperature")
+
+
+def _with_toy(config: HistoryMatchConfig, **options: object) -> HistoryMatchConfig:
+    """``config`` with a registered kind's datum added beside its AVO data."""
+    from apex.domain.config import GeophysicsDataSection
+
+    assert config.geophysics is not None
+    datum = GeophysicsDataSection.model_validate(
+        {"kind": "test_temperature", "datatype": "dtemp", "vintages": ["2020-07-01"],
+         "options": {"baseline": "2020-01-01", **options}}
+    )  # fmt: skip
+    data = [*config.geophysics.data, datum]
+    return config.model_copy(
+        update={"geophysics": config.geophysics.model_copy(update={"data": data})}
+    )
+
+
+def test_a_registered_kinds_dates_are_checked_against_the_decks_restarts(
+    tmp_path: Path, toy_temperature: str
+) -> None:
+    """The dates come from the built surveys' times_needed: a registered kind's baseline
+    that is no report time is refused before the run, as core's vintages are."""
+    config = composition.load_config(_case(tmp_path))
+    core = composition.build_geophysics(config)
+    assert core is not None
+    schedule = "RPTRST\n BASIC=2 /\nDATES\n 1 JAN 2020 /\n 1 JUL 2020 /\n/"
+    ok = _with_deck(config, tmp_path, schedule)
+    # Core's kinds: the same dates (and so warnings) as from the configuration.
+    assert composition.geophysics_restart_warnings(ok, core) == []
+    assert composition.geophysics_restart_warnings(ok) == []
+
+    toy = _with_toy(config, baseline="2020-03-01")
+    model = composition.build_geophysics(toy)
+    assert model is not None
+    deck = _with_deck(toy, tmp_path, schedule)
+    with pytest.raises(ConfigError, match=r"2020-03-01 \(not a report time\)"):
+        composition.geophysics_restart_warnings(deck, model)
+    good = composition.build_geophysics(_with_toy(config))
+    assert good is not None
+    assert composition.geophysics_restart_warnings(deck, good) == []
+
+
+def test_a_registered_kinds_restart_arrays_are_confirmed_by_the_rptrst_text(
+    tmp_path: Path, toy_temperature: str
+) -> None:
+    config = _with_toy(composition.load_config(_case(tmp_path)))
+    model = composition.build_geophysics(config)
+    assert model is not None
+    assert model.restart_needs() == {"TEMP": "dtemp"}
+    nx, ny, nz = SHAPE
+    _CONTEXTS.clear()
+
+    def check(runspec: str, schedule: str) -> list[str]:
+        deck = _with_runspec(config, tmp_path, f"DIMENS\n {nx} {ny} {nz} /\n{runspec}", schedule)
+        return composition.geophysics_deck_warnings(deck, model)
+
+    assert check("OIL\nWATER\nFIELD", "RPTRST\n BASIC=2 TEMP /") == []
+    context = _CONTEXTS[-1]
+    assert getattr(context, "phases", None) == ("oil", "water")
+    assert getattr(getattr(context, "units", None), "name", None) == "FIELD"
+    # Not listed: left to the run's restarts (a restart array need not be a mnemonic).
+    (warning,) = check("OIL\nWATER", "RPTRST\n BASIC=2 /")
+    assert "dtemp needs TEMP in the restarts (RPTRST), which the deck's text cannot" in warning
+
+
+def test_validate_refuses_an_unknown_kind_naming_the_known_ones(tmp_path: Path) -> None:
+    from apex.services.validation import validate_history_match
+
+    path = _case(tmp_path)
+    raw = _raw(path.read_text())
+    geophysics = raw["geophysics"]
+    assert isinstance(geophysics, dict)
+    geophysics["data"].append(
+        {"kind": "magnetic", "datatype": "mag", "vintages": ["2020-07-01"],
+         "options": {"line_spacing": 50.0}}
+    )  # fmt: skip
+    validation = validate_history_match(raw, base_dir=tmp_path)
+    assert not validation.valid
+    assert any(
+        "unknown geophysical_surveys plugin 'magnetic'" in e
+        and "avo, gravity, seafloor_displacement" in e
+        for e in validation.errors
+    ), validation.errors
+
+
+def test_a_registered_kinds_files_are_resolved_listed_and_judged_by_declarations(
+    tmp_path: Path, toy_temperature: str
+) -> None:
+    from apex.services import policy
+
+    path = _case(tmp_path)
+    text = path.read_text() + (
+        '\n[[geophysics.data]]\nkind = "test_temperature"\ndatatype = "dtemp"\n'
+        'vintages = ["2020-07-01"]\noptions = { baseline = "2020-01-01", grid_npy = "g.npy", '
+        'table = [{ file = "t.npy", label = "a" }] }\n'
+    )
+    path.write_text(text)
+    config = composition.load_config(path)
+    assert config.geophysics is not None
+    options = config.geophysics.data[-1].plugin_options()
+    assert options is not None
+    assert options["grid_npy"] == str(tmp_path / "g.npy")
+    assert options["table"] == [{"file": str(tmp_path / "t.npy"), "label": "a"}]
+    assert options["baseline"] == "2020-01-01"
+    files = composition._input_files(config)
+    assert files["geophysics.dtemp.grid_npy"] == tmp_path / "g.npy"
+    assert files["geophysics.dtemp.table[0].file"] == tmp_path / "t.npy"
+    named = policy.named(config)
+    mine = [(k, v) for kind, k, v in named if "t.npy" in v or "g.npy" in v]
+    # Once each, by the declarations (not also by the field scan's names).
+    assert sorted(mine) == sorted([
+        ("geophysical_surveys.test_temperature: grid_npy", str(tmp_path / "g.npy")),
+        ("geophysical_surveys.test_temperature: table.file", str(tmp_path / "t.npy")),
+    ]), named  # fmt: skip
+    assert not [n for n in named if n[0] == "undeclared" and "test_temperature" in n[1]]
+
+
+def test_a_guest_needs_a_registered_kind_allowed_and_never_sees_a_private_one(
+    tmp_path: Path, toy_temperature: str
+) -> None:
+    from apex.services.access import Access, UIAccess
+    from apex.services.plugins import geophysics_sections, plugin_sections
+
+    config = _with_toy(composition.load_config(_case(tmp_path)))
+    assert ("geophysical_surveys", "test_temperature") in {
+        (r, s.name) for r, s in plugin_sections(config)
+    }
+    assert [(r, s.name) for r, s in geophysics_sections(config)][-1] == (
+        "geophysical_surveys",
+        "test_temperature",
+    )
+    allowed = {"methods": ["esmda"], "simulators": ["test_box_flow"], "executors": ["serial"],
+               "priors": ["gaussian"], "reflectivity": ["zoeppritz"],
+               "avo_attributes": ["rms"], "petro_elastic_models": ["standard"]}  # fmt: skip
+    rules = UIAccess.model_validate({"plugins": allowed})
+    assert Access(rules, [], "alice").hidden_plugins(config) == [
+        "geophysical_surveys:test_temperature"
+    ]
+    rules = UIAccess.model_validate(
+        {"plugins": {**allowed, "geophysical_surveys": ["test_temperature"]}}
+    )
+    assert Access(rules, [], "alice").hidden_plugins(config) == []
+    _toy_temperature.visibility = "private"  # type: ignore[attr-defined]
+    try:
+        rules = UIAccess.model_validate({"plugins": {**allowed, "geophysical_surveys": ["*"]}})
+        assert Access(rules, [], "alice").hidden_plugins(config) == [
+            "geophysical_surveys:test_temperature"
+        ]
+    finally:
+        del _toy_temperature.visibility  # type: ignore[attr-defined]

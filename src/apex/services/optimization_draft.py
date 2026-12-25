@@ -228,6 +228,14 @@ def draft_optimization(
         del active_injectors[name]
         assumptions.append(f"{name} ({injectors[name]['type']} injector, not priced) keeps its "
                            "last history control")  # fmt: skip
+    # A producer with a gas rate alone keeps its last history control: the drafted NPV prices
+    # gas only with ``wgp``, oil-rate bounds come from oil rates, and its bottom-hole pressure
+    # would be optimized against liquid prices alone.
+    for name in [n for n, i in active_producers.items()
+                 if max(float(i["max_liquid_rate"]), float(i.get("max_reservoir_rate", 0.0))) <= 0.0
+                 and float(i.get("max_gas_rate", 0.0)) > 0.0]:  # fmt: skip
+        del active_producers[name]
+        assumptions.append(f"{name} (gas producer) keeps its last history control")
     if not active_producers:
         raise DraftRefused("the deck has no active producer to control")
     ends = _period_ends(history_end, forecast_end, request.control_periods)

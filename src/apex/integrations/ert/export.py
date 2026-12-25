@@ -220,7 +220,7 @@ def export_case(
         f"-- Run, e.g.: ert {' '.join(run_arguments(config)[1:])} case.ert  (ERT 26.x)",
         "-- ERT rescales --weights so that the sum of 1/w is 1, as APEX's ES-MDA requires.",
         "-- ERT runs APEX_RENDER_DECK, so its environment needs APEX with the ert extra",
-        "-- (in APEX's folder: uv sync --locked --extra ert).",
+        "-- (in APEX's folder: uv sync --locked --inexact --extra ert).",
         "",
         f"NUM_REALIZATIONS {n_members}",
         f"MIN_REALIZATIONS {math.ceil(100 * config.failures.min_success_fraction)}%",

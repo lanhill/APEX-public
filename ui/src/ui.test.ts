@@ -41,7 +41,16 @@ import { href, parse } from "./router";
 import { SseParser } from "./sse";
 import { parse as parseMarkdown, inline } from "./markdown";
 import { makePaths } from "./paths";
-import { armRunsOf, assumptionsOf, launchesOptimization, launchKind, unmatchedOf, warningsOf } from "./proposals";
+import {
+  armRunsOf,
+  assumptionsOf,
+  changesCards,
+  closedBecause,
+  launchesOptimization,
+  launchKind,
+  unmatchedOf,
+  warningsOf,
+} from "./proposals";
 import { withoutAdr } from "./text";
 import {
   clearSession,
@@ -1448,6 +1457,17 @@ describe("the assistant's launch cards", () => {
     expect(pendingCards(old, "b")).toEqual([]);
     expect(pendingCards(old, null)).toEqual([]);
     expect(pendingCards({ chat: null, list: [proposal(3, "pending")] }, "b")).toEqual([]);
+  });
+
+  it("launches a card only while the service still has it open (#319)", () => {
+    const now = [proposal(1, "replaced"), proposal(2, "pending"), proposal(3, "launched"), proposal(4, "discarded")];
+    expect(closedBecause(now, 1)).toContain("its draft changed"); // since the page read it
+    expect(closedBecause(now, 2)).toBeNull();
+    expect(closedBecause(now, 3)).toContain("launched already"); // in another tab
+    expect(closedBecause(now, 4)).toContain("discarded");
+    expect(closedBecause(now, 5)).not.toBeNull();
+    expect(["draft", "draft_revised", "proposal"].every((kind) => changesCards({ kind }))).toBe(true);
+    expect(changesCards({ kind: "answer_delta" })).toBe(false);
   });
 });
 

@@ -7,6 +7,9 @@ it runs the petro-elastic model over the active cells, builds each trace's colum
 grid, and synthesizes and reduces the traces with the kernels of
 :mod:`apex.algorithms.geophysics`; for gravity and displacement it takes the active cells'
 change of fluid mass or volume since the baseline and its response at the stations.
+Each datum is a :class:`~apex.core.geophysics.Survey` of the registry
+``geophysical_surveys`` (core's kinds are registered here), read through a
+:class:`CaseView` of the case.
 
 Keys: an AVO datum ``[[geophysics.data]]`` with ``datatype = "avo"`` gives a field
 ``DataKey(vintage, "avo_<angle>", i)`` per angle and vintage (:func:`avo_datatype`).
@@ -60,7 +63,7 @@ import copy
 import dataclasses
 import datetime as dt
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
@@ -87,9 +90,17 @@ from apex.algorithms.geophysics import (
     regular_stations,
     time_window,
 )
-from apex.core.case_state import CaseStateReaderFactory
-from apex.core.errors import ConfigError, SimulationError
-from apex.domain.case_state import CornerGrid
+from apex.core.case_state import CaseStateReader, CaseStateReaderFactory
+from apex.core.errors import ConfigError, DatedRefusal, SimulationError, UnknownPluginError
+from apex.core.geophysics import (
+    Positions,
+    Survey,
+    SurveyBase,
+    SurveyContext,
+    SurveyView,
+    geophysical_surveys,
+)
+from apex.domain.case_state import CornerGrid, UnitSystem
 from apex.domain.config import (
     AVOOptions,
     ConstantOverburdenSection,
@@ -110,12 +121,14 @@ from apex.simulation.geophysics import CaseState, Grid, column_centres, grid_uni
 __all__ = [
     "PARAMETER_TRANSFORMS",
     "AVOSurvey",
+    "CaseView",
     "CellPressure",
     "DisplacementSurvey",
     "GeophysicsModel",
     "GravitySurvey",
     "LithostaticPressure",
     "PemParameter",
+    "SurveyBuild",
     "build_geophysics_model",
 ]
 
@@ -192,21 +205,31 @@ class CellPressure:
             If the case has active cells the file gives no value for (inactive in
             ``grid_file``).
         """
+        self.check_grid(state.grid, state.case)
         out: Array = self.pascal[state.grid.actnum.ravel(order="F")]
-        missing = int(np.isnan(out).sum())
+        return out
+
+    def check_grid(self, grid: CornerGrid, case: Path) -> None:
+        """Refuse a grid with active cells the file gives no value for.
+
+        Raises
+        ------
+        SimulationError
+            If it has some (inactive in ``grid_file``).
+        """
+        missing = int(np.isnan(self.pascal[grid.actnum.ravel(order="F")]).sum())
         if missing:
             raise SimulationError(
-                f"{state.case.name}: {missing} active cell(s) are inactive in grid_file, so "
+                f"{case.name}: {missing} active cell(s) are inactive in grid_file, so "
                 "the overburden file has no pressure for them"
             )
-        return out
 
 
 type OverburdenPressure = LithostaticPressure | CellPressure
 
 
 @dataclass(frozen=True)
-class AVOSurvey:
+class AVOSurvey(SurveyBase):
     """One ``[[geophysics.data]]`` AVO datum: its traces, synthesis and reduction.
 
     Attributes
@@ -258,11 +281,63 @@ class AVOSurvey:
         """What a field's values run over, for messages."""
         return f"{self.n_trace} traces"
 
-    def fields(self) -> dict[str, int]:
+    @property
+    def reference_cells(self) -> Literal["columns", "cells"]:
+        """The traces are the configured grid's active columns."""
+        return "columns"
+
+    def datatypes(self) -> dict[str, int]:
         """Return each field datatype and its angle's index."""
         return {avo_datatype(self.datatype, a): n for n, a in enumerate(self.model.angles_deg)}
 
-    def values(self, grid: CornerGrid, vp: Array, vs: Array, rho: Array) -> Array:
+    def state_fields(self, context: SurveyContext) -> frozenset[str]:
+        """Return none: what the elastic properties read is the petro-elastic model's."""
+        return frozenset()
+
+    def _reference(self, vintage: dt.date) -> dt.date | None:
+        """Return the date the vintage's values are taken from (``None``: none)."""
+        if self.baseline is None:
+            return None
+        # four_d = "differences" (or a time shift), from the fixed baseline, or with a
+        # rolling one from the vintage before (the config orders them).
+        k = self.vintages.index(vintage)
+        return self.vintages[k - 1] if self.rolling and k else self.baseline
+
+    def times_needed(self, vintage: dt.date) -> tuple[dt.date, ...]:
+        """Return the vintage, and the date its difference is taken from."""
+        reference = self._reference(vintage)
+        return (vintage,) if reference is None else (vintage, reference)
+
+    def values(self, view: SurveyView, date: dt.date) -> Array:
+        """Return the fields ``(n_angle, field_size)`` at the vintage ``date``.
+
+        With a baseline, the change from it (or from the vintage before, rolling); each
+        date's fields are computed once per view (a fixed baseline serves every vintage).
+        """
+        fields = self._fields_at(view, date)
+        reference = self._reference(date)
+        if reference is not None:
+            fields = fields - self._fields_at(view, reference)
+        return fields
+
+    def _fields_at(self, view: SurveyView, date: dt.date) -> Array:
+        """Return the fields at ``date``, without a difference, computed once per view."""
+
+        def compute() -> Array:
+            vp, vs, rho = view.elastic(date)
+            try:
+                return self.from_elastic(view.grid, vp, vs, rho)
+            except ValueError as error:
+                # GeophysicsModelError (an evanescent wave, a non-physical velocity) or the
+                # member's own geometry (an active cell with a negative thickness).
+                message = f"{view.case.name} at {date.isoformat()}: {error}"
+                raise DatedRefusal(message, date) from error
+
+        # Keyed by this survey object, which lives as long as the model: the configuration
+        # keeps the field names distinct, not the datatype, so two AVO data may share one.
+        return view.memo((id(self), date), compute)
+
+    def from_elastic(self, grid: CornerGrid, vp: Array, vs: Array, rho: Array) -> Array:
         """Return the fields ``(n_angle, field_size)`` from the grid's elastic properties.
 
         ``vp``, ``vs`` and ``rho`` are ``(n_x, n_y, n_z)``; inactive cells' values are
@@ -286,13 +361,54 @@ class AVOSurvey:
             # The time to the base, the same at every angle (vertical incidence); its
             # change from the baseline is the time shift.
             base = self.model.base_time(columns)
-            return np.ascontiguousarray(np.broadcast_to(base, (len(self.fields()), base.size)))
+            return np.ascontiguousarray(np.broadcast_to(base, (len(self.datatypes()), base.size)))
         traces = self.model.traces(columns)  # (n_trace, n_angle, n_time)
         if self.attribute.is_map:
             out: Array = self.attribute(traces, self.window).T  # (n_angle, n_trace)
             return np.ascontiguousarray(out)
         kept = traces[:, :, self.window]  # (n_trace, n_angle, n_kept)
-        return np.ascontiguousarray(np.moveaxis(kept, 1, 0).reshape(len(self.fields()), -1))
+        return np.ascontiguousarray(np.moveaxis(kept, 1, 0).reshape(len(self.datatypes()), -1))
+
+    def positions(self) -> Positions | None:
+        """Return a map's traced columns ``(i, j)``, 0-based; ``None`` for whole traces."""
+        if not self.attribute.is_map:
+            return None
+        return "columns", self.columns.astype(np.float64)
+
+    def column_steps(self) -> tuple[int, int]:
+        """Return the kept columns' spacing ``(step_x, step_y)``."""
+        return self.steps
+
+    def wavelet_layout(self, datatype: str) -> tuple[tuple[int, ...], NDArray[np.bool_]]:
+        """Return the grid and mask a wavelet transform of a field takes (order ``"F"``).
+
+        See :meth:`GeophysicsModel.wavelet_layout`.
+        """
+        steps = np.asarray(self.steps)
+        lattice = self.columns // steps  # monotone in each axis, so the F order holds
+        low = lattice.min(axis=0)
+        index = lattice - low
+        shape = tuple(int(n) for n in index.max(axis=0) + 1)
+        mask = np.zeros(shape, dtype=bool)
+        mask[index[:, 0], index[:, 1]] = True
+        if self.attribute.is_map:
+            return shape, mask
+        n_sample = int(self.window.sum())
+        return (n_sample, *shape), np.broadcast_to(mask, (n_sample, *shape)).copy()
+
+    def warnings(self) -> list[str]:
+        """Return an aliasing time step's warning (a time shift has no samples to alias)."""
+        if getattr(self.attribute, "uses_times", False):
+            return []
+        model = self.model
+        nyquist = model.wavelet.nyquist_interval()
+        if model.sampling == "interfaces" and model.time.dt > nyquist:
+            return [
+                f"[geophysics] {self.datatype}: times.step = {model.time.dt:g} s is above "
+                f"the wavelet's Nyquist interval ({nyquist:.3g} s), so the traces are "
+                "aliased; use a smaller step"
+            ]
+        return []
 
 
 class CaseQuantities:
@@ -343,14 +459,140 @@ class CaseQuantities:
         return self._pressure[date]
 
 
+class CaseView:
+    """A :class:`~apex.core.geophysics.SurveyView` of one member's case (its forecast).
+
+    Over the case's :class:`CaseState` and :class:`CaseQuantities`; the elastic properties
+    of each date are the forward model's (``elastic``), computed once per date and shared
+    by every AVO datum and angle.
+
+    Parameters
+    ----------
+    case
+        The case's path, for messages.
+    state
+        The opened case.
+    quantities
+        Its cell quantities over the configured grid's active cells.
+    elastic
+        Vp, Vs and density on the grid at a date (the forward model's petro-elastic model).
+    """
+
+    def __init__(
+        self,
+        case: Path,
+        state: CaseState,
+        quantities: CaseQuantities,
+        elastic: Callable[[dt.date], tuple[Array, Array, Array]] | None,
+    ) -> None:
+        self._case = case
+        self._state = state
+        self._quantities = quantities
+        self._elastic_of = elastic
+        self._elastic: dict[dt.date, tuple[Array, Array, Array]] = {}
+        self._memo: dict[Hashable, object] = {}
+        #: The survey whose values are being computed, for messages.
+        self._reading = "[geophysics]"
+
+    def reading(self, datatype: str) -> None:
+        """Name the survey whose values are computed next (for messages)."""
+        self._reading = datatype
+
+    @property
+    def case(self) -> Path:
+        """The case (for messages)."""
+        return self._case
+
+    @property
+    def grid(self) -> CornerGrid:
+        """The case's grid."""
+        return self._state.grid
+
+    @property
+    def phases(self) -> tuple[str, ...]:
+        """The deck's phases."""
+        return tuple(self._state.phases)
+
+    @property
+    def units(self) -> UnitSystem:
+        """The deck's unit system."""
+        return self._state.units
+
+    def static(self, name: str) -> Array:
+        """Return an INIT array over the active cells, as written.
+
+        The mnemonic is read in upper case, as :meth:`state`'s are.
+        """
+        return self._state.static(name.upper())
+
+    def state(self, date: dt.date, names: tuple[str, ...]) -> dict[str, Array]:
+        """Return the restart arrays ``names`` at ``date`` the case wrote, as written.
+
+        Mnemonics are read in upper case, as the deck check confirms them
+        (:meth:`GeophysicsModel.restart_needs`), and returned under the names asked for.
+        """
+        found = self._state.restart(date, [name.upper() for name in names])
+        return {name: found[name.upper()] for name in names if name.upper() in found}
+
+    def unit(self, name: str) -> str | None:
+        """Return an array's unit as the case's reader states it."""
+        return self._state.reader.unit(name)
+
+    def flow_state(
+        self, date: dt.date, densities: bool
+    ) -> tuple[Array, dict[str, Array], dict[str, Array]]:
+        """Return the pressure (Pa), saturations and densities (kg/m³) at ``date``."""
+        return self._state.flow_state(date, densities)
+
+    def pore_volume(self, date: dt.date) -> Array:
+        """Return each active cell's pore volume (m³), read once."""
+        return self._quantities.pore_volume(date)
+
+    def fluid_mass(self, date: dt.date) -> Array:
+        """Return each active cell's fluid mass (kg), computed once."""
+        return self._quantities.fluid_mass(date)
+
+    def pressure(self, date: dt.date) -> Array:
+        """Return each active cell's pressure (Pa), read once."""
+        return self._quantities.pressure(date)
+
+    def elastic(self, date: dt.date) -> tuple[Array, Array, Array]:
+        """Return Vp, Vs and density on the grid ``(n_x, n_y, n_z)``, computed once.
+
+        Raises
+        ------
+        ConfigError
+            If the forward model has no petro-elastic model and overburden pressure.
+        """
+        if self._elastic_of is None:
+            raise ConfigError(
+                f"[geophysics] {self._reading} reads the elastic properties, which need "
+                "[geophysics] pem and overburden_pressure"
+            )
+        if date not in self._elastic:
+            self._elastic[date] = self._elastic_of(date)
+        return self._elastic[date]
+
+    def memo[T](self, key: Hashable, compute: Callable[[], T]) -> T:
+        """Return ``compute()``, computed once for ``key``."""
+        if key not in self._memo:
+            self._memo[key] = compute()
+        return self._memo[key]  # type: ignore[return-value]
+
+
 @dataclass(frozen=True)
-class _StationSurvey:
+class _StationSurvey(SurveyBase):
     """A datum at stations: one field per vintage, the change since the baseline."""
 
     datatype: str
     vintages: tuple[dt.date, ...]
     baseline: dt.date
     stations: Array  # (n_station, 3)
+
+    @property
+    def reads_elastic_properties(self) -> bool:
+        """Never: gravity and displacement read densities, pore volumes and pressures only."""
+        return False
 
     @property
     def field_size(self) -> int:
@@ -362,9 +604,38 @@ class _StationSurvey:
         """What a field's values run over, for messages."""
         return f"{self.field_size} stations"
 
-    def fields(self) -> dict[str, int]:
+    def datatypes(self) -> dict[str, int]:
         """Return the one field datatype."""
         return {self.datatype: 0}
+
+    def times_needed(self, vintage: dt.date) -> tuple[dt.date, ...]:
+        """Return the vintage and the baseline its change is taken from."""
+        return (vintage, self.baseline)
+
+    def positions(self) -> Positions | None:
+        """Return the stations' ``(x, y)`` (m)."""
+        return "stations", np.asarray(self.stations[:, :2], dtype=np.float64)
+
+    def wavelet_layout(self, datatype: str) -> tuple[tuple[int, ...], NDArray[np.bool_]]:
+        """Refuse: station data have no grid.
+
+        Raises
+        ------
+        ConfigError
+            Always.
+        """
+        raise ConfigError(
+            f"{datatype}: gravity and displacement data sit at stations, not on a grid a "
+            "wavelet transform can take"
+        )
+
+    def values(self, view: SurveyView, date: dt.date) -> Array:
+        """Return the one field ``(1, n_station)`` at the vintage ``date``."""
+        return self.change(view, date)[np.newaxis, :]
+
+    def change(self, view: SurveyView, date: dt.date) -> Array:
+        """Return the change ``(n_station,)`` from the baseline to ``date``."""
+        raise NotImplementedError
 
 
 @dataclass(frozen=True)
@@ -388,10 +659,17 @@ class GravitySurvey(_StationSurvey):
     gravitational_constant: float
     #: The closest station-centre distance over that cell's diagonal, for point masses.
     closest: float = float("inf")
+    #: The active cells' total volume (m³), against which the prisms' is warned about; NaN
+    #: (a survey built without a grid) skips that warning.
+    cells_volume: float = float("nan")
 
-    def values(self, quantities: CaseQuantities, date: dt.date) -> Array:
+    def state_fields(self, context: SurveyContext) -> frozenset[str]:
+        """Return DEN and RPORV: the fluid mass's densities and pore volumes."""
+        return frozenset({"DEN", "RPORV"})
+
+    def change(self, view: SurveyView, date: dt.date) -> Array:
         """Return Δg ``(n_station,)`` (µGal) from the baseline to ``date``."""
-        dm = quantities.fluid_mass(date) - quantities.fluid_mass(self.baseline)
+        dm = view.fluid_mass(date) - view.fluid_mass(self.baseline)
         try:
             if self.bounds is None:
                 g = point_mass_gravity(self.stations, self.centres, dm, self.gravitational_constant)
@@ -403,6 +681,35 @@ class GravitySurvey(_StationSurvey):
         except ValueError as error:  # the stations and cells are every member's
             raise ConfigError(f"[geophysics] {self.datatype}: {error}") from error
         out: Array = g / _MICROGAL
+        return out
+
+    def warnings(self) -> list[str]:
+        """Return the cost, a point mass's nearness and the prisms' excess volume."""
+        out = []
+        pairs = self.field_size * self.centres.shape[0]
+        if pairs > _GRAVITY_NOTE:
+            out.append(
+                f"[geophysics] {self.datatype}: {pairs:.3g} station-cell pairs, "
+                "computed for every member at every vintage; fewer stations are "
+                "faster"
+            )
+        if self.closest < 1.0:
+            out.append(
+                f"[geophysics] {self.datatype}: a station is {self.closest:.2f} of "
+                "a cell's diagonal from its centre, where a point mass is far from "
+                "the cell's attraction; model = 'prism' is exact there"
+            )
+        if self.bounds is not None:
+            b = self.bounds
+            boxes = float(np.sum((b[:, 1] - b[:, 0]) * (b[:, 3] - b[:, 2]) * (b[:, 5] - b[:, 4])))
+            cells = self.cells_volume
+            if boxes > 1.01 * cells:
+                out.append(
+                    f"[geophysics] {self.datatype}: the cells' prisms (their corners' "
+                    f"horizontal extent) take {boxes / cells:.2f} times the cells' volume, "
+                    "as on a grid skewed or rotated against x and y; near the cells, "
+                    "point masses may be closer"
+                )
         return out
 
 
@@ -429,20 +736,37 @@ class DisplacementSurvey(_StationSurvey):
     compressibility: float | None
     bulk: Array | None
 
-    def values(self, quantities: CaseQuantities, date: dt.date) -> Array:
+    @property
+    def reads_flow_state(self) -> bool:
+        """Whether the volume change is the pressure's (``c_m V ΔP``), not RPORV's alone.
+
+        The pressure's route reads the whole flow state (:meth:`SurveyView.pressure` is
+        ``flow_state``'s), so the saturations are required and checked too, as on the deck
+        path.
+        """
+        return self.volume_change != "pore_volume"
+
+    def state_fields(self, context: SurveyContext) -> frozenset[str]:
+        """Return RPORV when the volume change or the volume is the pore volume's."""
+        if self.volume_change == "pore_volume" or self.bulk is None:
+            return frozenset({"RPORV"})
+        return frozenset()
+
+    def task_bytes(self) -> int:
+        """Return the kernel matrix's bytes."""
+        return int(self.matrix.nbytes)
+
+    def change(self, view: SurveyView, date: dt.date) -> Array:
         """Return u_z ``(n_station,)`` (cm) from the baseline to ``date``."""
         if self.volume_change == "pore_volume":
-            decrease = quantities.pore_volume(self.baseline) - quantities.pore_volume(date)
+            decrease = view.pore_volume(self.baseline) - view.pore_volume(date)
         else:
             assert self.compressibility is not None
-            volume = quantities.pore_volume(self.baseline) if self.bulk is None else self.bulk
-            drop = quantities.pressure(self.baseline) - quantities.pressure(date)
+            volume = view.pore_volume(self.baseline) if self.bulk is None else self.bulk
+            drop = view.pressure(self.baseline) - view.pressure(date)
             decrease = self.compressibility * volume * drop
         out: Array = self.matrix @ decrease / _CENTIMETRE
         return out
-
-
-type Survey = AVOSurvey | GravitySurvey | DisplacementSurvey
 
 
 #: How an uncertain petro-elastic parameter's state value becomes the option's value.
@@ -593,12 +917,23 @@ class GeophysicsModel:
     _fields: dict[str, tuple[int, int]] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
-        """Index the field datatypes."""
-        self._fields = {
-            name: (s, angle)
-            for s, survey in enumerate(self.surveys)
-            for name, angle in survey.fields().items()
-        }
+        """Index the field datatypes.
+
+        Raises
+        ------
+        ConfigError
+            If two surveys give the same field.
+        """
+        self._fields = {}
+        for s, survey in enumerate(self.surveys):
+            for name, angle in survey.datatypes().items():
+                if name in self._fields:
+                    other = self.surveys[self._fields[name][0]].datatype
+                    raise ConfigError(
+                        f"[geophysics] {survey.datatype} and {other} both give the field "
+                        f"{name}; rename one"
+                    )
+                self._fields[name] = (s, angle)
 
     @property
     def state_variables(self) -> tuple[str, ...]:
@@ -663,17 +998,13 @@ class GeophysicsModel:
         """
         if datatype not in self._fields:
             return None
-        survey = self.surveys[self._fields[datatype][0]]
-        if isinstance(survey, AVOSurvey):
-            if not survey.attribute.is_map:
-                return None
-            return "columns", survey.columns.astype(np.float64)
-        return "stations", np.asarray(survey.stations[:, :2], dtype=np.float64)
+        return self.surveys[self._fields[datatype][0]].positions()
 
     def column_steps(self, datatype: str) -> tuple[int, int]:
         """Return an AVO field's column spacing ``(step_x, step_y)`` ((1, 1) otherwise)."""
-        survey = self.surveys[self._fields[datatype][0]] if datatype in self._fields else None
-        return survey.steps if isinstance(survey, AVOSurvey) else (1, 1)
+        if datatype not in self._fields:
+            return (1, 1)
+        return self.surveys[self._fields[datatype][0]].column_steps()
 
     def wavelet_layout(self, datatype: str) -> tuple[tuple[int, ...], NDArray[np.bool_]]:
         """Return the grid and mask a wavelet transform of a field takes (order ``"F"``).
@@ -693,23 +1024,7 @@ class GeophysicsModel:
         """
         if datatype not in self._fields:
             raise ConfigError(f"{datatype} is not a field of [geophysics]")
-        survey = self.surveys[self._fields[datatype][0]]
-        if not isinstance(survey, AVOSurvey):
-            raise ConfigError(
-                f"{datatype}: gravity and displacement data sit at stations, not on a grid a "
-                "wavelet transform can take"
-            )
-        steps = np.asarray(survey.steps)
-        lattice = survey.columns // steps  # monotone in each axis, so the F order holds
-        low = lattice.min(axis=0)
-        index = lattice - low
-        shape = tuple(int(n) for n in index.max(axis=0) + 1)
-        mask = np.zeros(shape, dtype=bool)
-        mask[index[:, 0], index[:, 1]] = True
-        if survey.attribute.is_map:
-            return shape, mask
-        n_sample = int(survey.window.sum())
-        return (n_sample, *shape), np.broadcast_to(mask, (n_sample, *shape)).copy()
+        return self.surveys[self._fields[datatype][0]].wavelet_layout(datatype)
 
     def field_sizes(self) -> dict[str, int]:
         """Return each field datatype's number of values (at one vintage)."""
@@ -761,12 +1076,11 @@ class GeophysicsModel:
     def warnings(self) -> list[str]:
         """Return what may degrade the data without making them wrong (for the run plan)."""
         out = []
-        matrices = [s for s in self.surveys if isinstance(s, DisplacementSurvey)]
-        mb = sum(s.matrix.nbytes for s in matrices) / 1e6
+        mb = sum(s.task_bytes() for s in self.surveys) / 1e6
         if mb > _MATRIX_NOTE_MB:
             out.append(
-                f"[geophysics] the displacement kernels take {mb:.0f} MB, copied to every "
-                "member's task; fewer stations make them smaller"
+                f"[geophysics] the surveys' kernels (seafloor displacement's) take {mb:.0f} MB, "
+                "copied to every member's task; fewer stations make them smaller"
             )
         far = self._far_stations()
         if far:
@@ -776,82 +1090,75 @@ class GeophysicsModel:
                 "before MAPAXES), in m"
             )
         for survey in self.surveys:
-            if isinstance(survey, GravitySurvey):
-                pairs = survey.field_size * survey.centres.shape[0]
-                if pairs > _GRAVITY_NOTE:
-                    out.append(
-                        f"[geophysics] {survey.datatype}: {pairs:.3g} station-cell pairs, "
-                        "computed for every member at every vintage; fewer stations are "
-                        "faster"
-                    )
-                if survey.closest < 1.0:
-                    out.append(
-                        f"[geophysics] {survey.datatype}: a station is {survey.closest:.2f} of "
-                        "a cell's diagonal from its centre, where a point mass is far from "
-                        "the cell's attraction; model = 'prism' is exact there"
-                    )
-            if isinstance(survey, GravitySurvey) and survey.bounds is not None:
-                b = survey.bounds
-                boxes = float(
-                    np.sum((b[:, 1] - b[:, 0]) * (b[:, 3] - b[:, 2]) * (b[:, 5] - b[:, 4]))
-                )
-                cells = float(np.sum(self.reference.active(self.reference.volume)))
-                if boxes > 1.01 * cells:
-                    out.append(
-                        f"[geophysics] {survey.datatype}: the cells' prisms (their corners' "
-                        f"horizontal extent) take {boxes / cells:.2f} times the cells' volume, "
-                        "as on a grid skewed or rotated against x and y; near the cells, "
-                        "point masses may be closer"
-                    )
-            if not isinstance(survey, AVOSurvey) or getattr(survey.attribute, "uses_times", False):
-                continue  # a time shift has no samples to alias
-            model = survey.model
-            nyquist = model.wavelet.nyquist_interval()
-            if model.sampling == "interfaces" and model.time.dt > nyquist:
-                out.append(
-                    f"[geophysics] {survey.datatype}: times.step = {model.time.dt:g} s is above "
-                    f"the wavelet's Nyquist interval ({nyquist:.3g} s), so the traces are "
-                    "aliased; use a smaller step"
-                )
+            out += survey.warnings()
         return out
 
     def _far_stations(self) -> list[str]:
         """Return the station data none of whose stations is near the cells (a frame slip)."""
-        surveys = [s for s in self.surveys if not isinstance(s, AVOSurvey)]
-        if not surveys:
+        stations = [
+            (survey.datatype, p[1])
+            for survey in self.surveys
+            if (p := survey.positions()) is not None and p[0] == "stations"
+        ]
+        if not stations:
             return []
         centres = self.reference.active(self.reference.centres)
         low, high = centres[:, :2].min(axis=0), centres[:, :2].max(axis=0)
         reach = max(float(np.max(high - low)), 1.0)
         out = []
-        for survey in surveys:
-            xy = survey.stations[:, :2]
+        for datatype, xy in stations:
             gap = np.maximum(np.maximum(low - xy, xy - high), 0.0)  # (n_station, 2)
             if float(np.min(np.hypot(gap[:, 0], gap[:, 1]))) > reach:
-                out.append(survey.datatype)
+                out.append(datatype)
         return out
 
-    def restart_needs(self) -> dict[str, str]:
-        """Return the restart arrays (RPTRST mnemonics) the data need, and what needs them."""
+    def restart_needs(self, context: SurveyContext | None = None) -> dict[str, str]:
+        """Return the restart arrays (RPTRST mnemonics) the data need, and what needs them.
+
+        The petro-elastic model's (``pem``), read for every survey's elastic properties,
+        then each survey's own (:meth:`~apex.core.geophysics.Survey.state_fields`, in name
+        order). ``context``: what is known of the deck (nothing by default).
+        """
+        context = SurveyContext() if context is None else context
         needs: dict[str, list[str]] = {}
         if self.pem is not None and self.pem.requires_densities:
             needs.setdefault("DEN", []).append("pem")
         for survey in self.surveys:
-            if isinstance(survey, GravitySurvey):
-                needs.setdefault("DEN", []).append(survey.datatype)
-                needs.setdefault("RPORV", []).append(survey.datatype)
-            elif isinstance(survey, DisplacementSurvey) and (
-                survey.volume_change == "pore_volume" or survey.bulk is None
-            ):
-                needs.setdefault("RPORV", []).append(survey.datatype)
+            for mnemonic in sorted(m.upper() for m in survey.state_fields(context)):
+                needs.setdefault(mnemonic, []).append(survey.datatype)
         return {mnemonic: ", ".join(who) for mnemonic, who in needs.items()}
 
     def owns(self, key: DataKey) -> bool:
         """Return whether ``key`` is a component of one of the fields."""
         return key.index is not None and key.datatype in self._fields
 
+    def surveys_for(self, keys: Sequence[DataKey]) -> tuple[Survey, ...]:
+        """Return the surveys giving ``keys`` (all owned), in the model's order."""
+        found = {self._fields[key.datatype][0] for key in keys}
+        return tuple(self.surveys[s] for s in sorted(found))
+
+    def dates_needed(self, keys: Sequence[DataKey]) -> tuple[dt.date, ...]:
+        """Return the dates whose states ``keys`` (all owned) read, in order.
+
+        Each key's vintage and what its survey takes the change from
+        (:meth:`~apex.core.geophysics.Survey.times_needed`: a fixed or rolling baseline).
+
+        Raises
+        ------
+        ConfigError
+            If a key's time is not one of its survey's vintages.
+        """
+        dates: set[dt.date] = set()
+        for key in keys:
+            survey = self.surveys[self._fields[key.datatype][0]]
+            dates.update(survey.times_needed(_vintage(key, survey)))
+        return tuple(sorted(dates))
+
     def forecast(self, case: Path, keys: Sequence[DataKey]) -> Array:
         """Return the field values at ``keys`` from the case's files; see the module.
+
+        The case is opened with the model's ``reader`` (the Eclipse-format files without
+        one); the rest is :meth:`forecast_reader`'s.
 
         Raises
         ------
@@ -864,9 +1171,67 @@ class GeophysicsModel:
             an array at a vintage.
         """
         state = CaseState(case if self.reader is None else self.reader(case))
+        return self._forecast(state, case, keys)
+
+    def forecast_reader(self, reader: CaseStateReader, keys: Sequence[DataKey]) -> Array:
+        """Return the field values at ``keys`` from an opened case (:meth:`forecast`'s).
+
+        ``reader`` needs the corner-point capability
+        (:class:`~apex.core.case_state.CornerGeometryReader`); messages name its case.
+
+        Raises
+        ------
+        SimulationError, ConfigError
+            As :meth:`forecast`, and a ``ConfigError`` if a survey runs a program in the
+            member's folder (``needs_work_dir``), which an opened case has not.
+        """
+        self.refuse_work_dir()
+        return self._forecast(CaseState(reader), reader.case, keys)
+
+    def refuse_work_dir(self) -> None:
+        """Refuse a survey that runs a program in the member's folder (:meth:`forecast_reader`).
+
+        Raises
+        ------
+        ConfigError
+            If a survey does (``needs_work_dir``): a case read through a case-state reader
+            has no folder.
+        """
+        folder = [s.datatype for s in self.surveys if s.needs_work_dir]
+        if folder:
+            raise ConfigError(
+                f"[geophysics] {', '.join(folder)}: the survey runs a program in the member's "
+                "folder, which a case read through a case-state reader does not have"
+            )
+
+    def check_reference_grid(self, grid: CornerGrid, case: Path) -> None:
+        """Refuse a grid every member shares that is not grid_file's (as :meth:`forecast`).
+
+        The checks of a member's grid, for a grid that is every member's (a reference
+        pack's), so a difference is a configuration error, not one member's failure.
+
+        Raises
+        ------
+        ConfigError
+            If its shape, or its active columns or cells the surveys take, differ from
+            grid_file's.
+        """
+        try:
+            self._check_grid(grid, case)
+        except SimulationError as error:
+            raise ConfigError(str(error)) from error
+
+    def refuse_unknown_brine(self, phases: Sequence[str], case: Path) -> None:
+        """Refuse an oil-gas CO₂ case whose oil may be brine (``brine_as_oil`` unknown).
+
+        Raises
+        ------
+        ConfigError
+            If the deck's text does not say whether it is CO2STORE.
+        """
         if (
             self.brine_as_oil is None
-            and set(state.phases) == {"oil", "gas"}
+            and set(phases) == {"oil", "gas"}
             and getattr(self.pem, "gas", None) == "co2"
         ):
             raise ConfigError(
@@ -874,6 +1239,10 @@ class GeophysicsModel:
                 "templated RUNSPEC does not say whether it is CO2STORE (whose oil is brine); "
                 "write its phase keywords and CO2STORE as plain text"
             )
+
+    def _forecast(self, state: CaseState, case: Path, keys: Sequence[DataKey]) -> Array:
+        """Return the field values at ``keys`` of the opened case ``state`` (named ``case``)."""
+        self.refuse_unknown_brine(state.phases, case)
         self._check_phases(self._phases(state.phases))
         grid = state.grid
         self._check_grid(grid, case)
@@ -883,35 +1252,21 @@ class GeophysicsModel:
             date = _vintage(key, self.surveys[s])
             wanted.setdefault((s, date), []).append(n)
         out = np.empty(len(keys))
-        elastic: dict[dt.date, tuple[Array, Array, Array]] = {}
-        computed: dict[tuple[int, dt.date], Array] = {}
         quantities = CaseQuantities(state, int(self.reference.actnum.sum()))
-
-        def values(s: int, date: dt.date) -> Array:
-            survey = self.surveys[s]
-            if not isinstance(survey, AVOSurvey):
-                return survey.values(quantities, date)[np.newaxis, :]
-            if (s, date) not in computed:
-                if date not in elastic:
-                    elastic[date] = self._elastic(state, grid, date)
-                try:
-                    computed[s, date] = survey.values(grid, *elastic[date])
-                except ValueError as error:
-                    # GeophysicsModelError (an evanescent wave, a non-physical velocity)
-                    # or the member's own geometry (an active cell with a negative
-                    # thickness).
-                    raise SimulationError(f"{case.name} at {date.isoformat()}: {error}") from error
-            return computed[s, date]
-
+        elastic = None
+        if self.pem is not None and self.overburden is not None:
+            elastic = lambda date: self._elastic(state, grid, date)  # noqa: E731
+        view = CaseView(case, state, quantities, elastic)
         for (s, date), rows in wanted.items():
             survey = self.surveys[s]
-            fields = values(s, date)
-            if isinstance(survey, AVOSurvey) and survey.baseline is not None:
-                # four_d = "differences" (or a time shift), from the fixed baseline, or with
-                # a rolling one from the vintage before (the config orders them).
-                k = survey.vintages.index(date)
-                reference = survey.vintages[k - 1] if survey.rolling and k else survey.baseline
-                fields = fields - values(s, reference)
+            view.reading(survey.datatype)
+            fields = survey.values(view, date)
+            expected = (len(survey.datatypes()), survey.field_size)
+            if np.shape(fields) != expected:
+                raise ConfigError(
+                    f"[geophysics] {survey.datatype}: the survey gave values of shape "
+                    f"{np.shape(fields)}, not (its fields, its field size) = {expected}"
+                )
             for n in rows:
                 key = keys[n]
                 angle = self._fields[key.datatype][1]
@@ -979,7 +1334,7 @@ class GeophysicsModel:
                 f"{case.name}'s grid is {grid.shape}, grid_file's {self.reference.shape}"
             )
         differ = grid.active_columns != self.reference.active_columns
-        if differ.any() and any(isinstance(s, AVOSurvey) for s in self.surveys):
+        if differ.any() and any(s.reference_cells == "columns" for s in self.surveys):
             ij = [f"({i + 1}, {j + 1})" for i, j in np.argwhere(differ)[:5]]
             raise SimulationError(
                 f"{case.name}: {int(differ.sum())} column(s) are active in one of this "
@@ -987,7 +1342,7 @@ class GeophysicsModel:
                 "the traces must be the same for every member (an updated porosity under "
                 "MINPV can deactivate cells)"
             )
-        if any(not isinstance(s, AVOSurvey) for s in self.surveys):
+        if any(s.reference_cells == "cells" for s in self.surveys):
             cells = grid.actnum != self.reference.actnum
             if cells.any():
                 ijk = [f"({i + 1}, {j + 1}, {k + 1})" for i, j, k in np.argwhere(cells)[:5]]
@@ -1002,9 +1357,10 @@ class GeophysicsModel:
         self, state: CaseState, grid: CornerGrid, date: dt.date
     ) -> tuple[Array, Array, Array]:
         """Return Vp, Vs and density on the grid ``(n_x, n_y, n_z)`` at ``date``."""
-        # The configuration gives AVO data both.
-        assert self.pem is not None
-        assert self.overburden is not None
+        if self.pem is None or self.overburden is None:
+            raise ConfigError(
+                "[geophysics] the elastic properties need pem and overburden_pressure"
+            )
         pressure, saturations, densities = state.flow_state(date, self.pem.requires_densities)
         if self.brine_as_oil:
             # CO2STORE's oil-gas form: its "oil" is brine (no dead-oil fit for it).
@@ -1021,7 +1377,7 @@ class GeophysicsModel:
         try:
             props = self.pem.elastic(flow)
         except GeophysicsModelError as error:
-            raise SimulationError(f"{state.case.name} at {date.isoformat()}: {error}") from error
+            raise DatedRefusal(f"{state.case.name} at {date.isoformat()}: {error}", date) from error
         except ValueError as error:
             # The model's own settings or inputs every member shares (e.g. no densities); a
             # member's array of the wrong size would also land here, which the deck
@@ -1090,6 +1446,134 @@ def _overburden(section: GeophysicsSection, reference: Grid) -> OverburdenPressu
 
 def _medium(section: ConstantOverburdenSection) -> ConstantOverburden:
     return ConstantOverburden(section.vp, section.vs, section.density)
+
+
+@dataclass(frozen=True, eq=False)
+class SurveyBuild:
+    """What a ``geophysical_surveys`` factory is given besides its datum (its ``context``).
+
+    Attributes
+    ----------
+    reference
+        The configured grid (``grid_file``), every member's.
+    grid_file
+        Its path.
+    completions
+        The deck's wells' completed columns, 1-based ``(I, J)``, or ``None``.
+    pem
+        The petro-elastic model, or ``None``.
+    reflectivity, attribute, kernel
+        The datum's plugins the composition created (``None`` where its kind has none).
+    overburden
+        The overburden pressure, or ``None``: with ``pem``, what the view's elastic
+        properties need (:attr:`elastic_available`).
+    """
+
+    reference: Grid
+    grid_file: Path
+    completions: Mapping[str, Sequence[tuple[int, int]]] | None = None
+    pem: PetroElasticModel | None = None
+    reflectivity: PPReflectivity | None = None
+    attribute: AVOAttribute | None = None
+    kernel: DisplacementKernel | None = None
+    overburden: OverburdenPressure | None = None
+
+    @property
+    def elastic_available(self) -> bool:
+        """Whether the view gives elastic properties (a petro-elastic model and overburden)."""
+        return self.pem is not None and self.overburden is not None
+
+    def require_grid_unit(self) -> None:
+        """Refuse a grid file that states no length unit.
+
+        Raises
+        ------
+        ConfigError
+            If ``grid_file`` has no GRIDUNIT.
+        """
+        if not grid_unit_stated(self.grid_file):
+            # Without it, a FIELD grid's feet would be taken as metres: every station
+            # distance and bulk volume wrong, and no member's check would notice.
+            raise ConfigError(
+                "[geophysics] grid_file states no length unit (GRIDUNIT), which gravity and "
+                "displacement need; use an EGRID the simulator wrote"
+            )
+
+
+@geophysical_surveys.register("avo")
+def avo_survey(datum: GeophysicsDataSection, context: SurveyBuild) -> AVOSurvey:
+    """AVO maps or traces: a ``[[geophysics.data]]`` entry with ``kind = "avo"``.
+
+    The entry also needs ``datatype``, ``vintages`` and ``options``.
+    Its options are typed by the configuration (``AVOOptions``: angles, wavelet,
+    overburden, times, attribute, region, ...), not keywords of this factory. Builds the
+    traces over the region's kept columns.
+
+    Raises
+    ------
+    ConfigError
+        If a data file cannot be read, or no column is kept.
+    ValueError
+        If the datum lacks its plugins (a reflectivity and an attribute) or the model a
+        petro-elastic model.
+    """
+    r, a = context.reflectivity, context.attribute
+    if r is None or a is None:
+        raise ValueError(f"[geophysics] {datum.datatype}: an AVO datum needs its plugins")
+    options = datum.avo()
+    region = region_mask(
+        options.region, context.reference, context.grid_file, context.completions, datum.datatype
+    )
+    survey = _survey(datum.datatype, datum.vintages, options, r, a, context.reference, region)
+    if context.pem is None:
+        raise ValueError("[geophysics]: AVO data need a petro-elastic model")
+    return survey
+
+
+@geophysical_surveys.register("gravity")
+def gravity_survey(datum: GeophysicsDataSection, context: SurveyBuild) -> GravitySurvey:
+    """Gravity change Δg at stations: a ``[[geophysics.data]]`` entry, ``kind = "gravity"``.
+
+    The entry also needs ``datatype``, ``vintages`` and ``options``. The data are
+    changes in µGal, positive down; the deck's restarts need RPORV and the phases' densities
+    (``RPTRST BASIC=2 DEN RPORV``).
+    Its options are typed by the configuration (``GravityOptions``: baseline, stations,
+    model, ...), not keywords of this factory.
+
+    Raises
+    ------
+    ConfigError
+        If the grid file states no unit, a data file cannot be read, or the stations or
+        cells cannot take the model.
+    """
+    context.require_grid_unit()
+    survey = _station_survey(datum, context.reference, None)
+    assert isinstance(survey, GravitySurvey)
+    return survey
+
+
+@geophysical_surveys.register("seafloor_displacement")
+def displacement_survey(datum: GeophysicsDataSection, context: SurveyBuild) -> DisplacementSurvey:
+    """Seafloor u_z at stations: ``[[geophysics.data]]``, ``kind = "seafloor_displacement"``.
+
+    The entry also needs ``datatype``, ``vintages`` and ``options``. The data are vertical
+    displacements in cm, positive down (subsidence), on the seafloor or onshore.
+    Its options are typed by the configuration (``DisplacementOptions`` of ``kind =
+    "seafloor_displacement"``: baseline, stations, kernel, volume_change, ...), not keywords
+    of this factory.
+
+    Raises
+    ------
+    ConfigError
+        If the grid file states no unit, a data file cannot be read, or the kernel refuses
+        the stations and cells.
+    ValueError
+        If the datum lacks its kernel.
+    """
+    context.require_grid_unit()
+    survey = _station_survey(datum, context.reference, context.kernel)
+    assert isinstance(survey, DisplacementSurvey)
+    return survey
 
 
 def _survey(
@@ -1318,7 +1802,7 @@ def _station_survey(
     stations = _stations(datum, centres)
     where = f"[geophysics] {datum.datatype}"
     vintages = tuple(dt.date.fromisoformat(v) for v in datum.vintages)
-    baseline = dt.date.fromisoformat(datum.options.baseline or "")
+    baseline = dt.date.fromisoformat(datum.baseline() or "")
     if isinstance(datum.options, GravityOptions):
         bounds = None
         if datum.options.model == "prism":
@@ -1347,6 +1831,7 @@ def _station_survey(
         return GravitySurvey(
             datum.datatype, vintages, baseline, stations, centres, bounds,
             datum.options.gravitational_constant, closest,
+            float(np.sum(reference.active(reference.volume))),
         )  # fmt: skip
     options = datum.displacement()
     if kernel is None:
@@ -1388,13 +1873,15 @@ def build_geophysics_model(
     ``[[geophysics.data]]``, in order (``None`` where a kind has none), created by the
     composition root from the registries. ``completions`` are the deck's wells' completed
     columns, 1-based ``(I, J)``, for a region around them. ``reader`` is the simulator's
-    case-state reader, chosen by the composition root.
+    case-state reader, chosen by the composition root. Each datum's survey is
+    built by its kind's factory in ``geophysical_surveys`` (:class:`SurveyBuild`); a kind
+    core's configuration does not type gets its entry's options table as keywords.
 
     Raises
     ------
     ConfigError
-        If ``grid_file`` or a data file cannot be read, a datum keeps no trace, or a
-        kernel refuses the stations and cells.
+        If ``grid_file`` or a data file cannot be read, a datum keeps no trace, a kernel
+        refuses the stations and cells, or a datum's kind is not registered.
     ValueError
         If a kernel refuses its settings (e.g. a layered overburden's tables), or a datum
         lacks its plugins.
@@ -1412,26 +1899,33 @@ def build_geophysics_model(
         )
     if kernels is None:
         kernels = [None] * len(section.data)
-    if any(d.kind != "avo" for d in section.data) and not grid_unit_stated(section.grid_file):
-        # Without it, a FIELD grid's feet would be taken as metres: every station distance
-        # and bulk volume wrong, and no member's check would notice.
-        raise ConfigError(
-            "[geophysics] grid_file states no length unit (GRIDUNIT), which gravity and "
-            "displacement need; use an EGRID the simulator wrote"
-        )
+    overburden = _overburden(section, reference)
     surveys: list[Survey] = []
     for d, r, a, kernel in zip(section.data, reflectivities, attributes, kernels, strict=True):
-        if d.kind != "avo":
-            surveys.append(_station_survey(d, reference, kernel))
-            continue
-        if r is None or a is None:
-            raise ValueError(f"[geophysics] {d.datatype}: an AVO datum needs its plugins")
-        options = d.avo()
-        region = region_mask(options.region, reference, section.grid_file, completions, d.datatype)
-        surveys.append(_survey(d.datatype, d.vintages, options, r, a, reference, region))
-    if pem is None and any(isinstance(s, AVOSurvey) for s in surveys):
-        raise ValueError("[geophysics]: AVO data need a petro-elastic model")
+        context = SurveyBuild(
+            reference, section.grid_file, completions, pem, r, a, kernel, overburden
+        )
+        try:
+            factory = geophysical_surveys.factory(d.kind)
+        except UnknownPluginError as error:
+            raise ConfigError(f"[geophysics] {d.datatype}: kind {d.kind!r}: {error}") from error
+        options = d.plugin_options()
+        survey = factory(datum=d, context=context, **(options or {}))
+        if options is not None and set(survey.datatypes()) != {d.datatype}:
+            # The configuration knows a registered kind's datum as one field named by its
+            # datatype (wavelet layouts, study metrics, the duplicate check): until it has a
+            # hook for more, a survey giving other fields would be half seen.
+            raise ConfigError(
+                f"[geophysics] {d.datatype}: kind {d.kind!r} gives the fields "
+                f"{sorted(survey.datatypes())}; a registered survey kind must give one field "
+                f"named by its datatype ({d.datatype!r}) for now"
+            )
+        surveys.append(survey)
     return GeophysicsModel(
-        pem, _overburden(section, reference), tuple(surveys), reference, brine_as_oil,
+        pem, overburden, tuple(surveys), reference, brine_as_oil,
         tuple(parameters), temperature, reader,
     )  # fmt: skip
+
+
+#: Core's survey kinds, checked against the protocol by the type checker.
+_CORE_SURVEYS: tuple[type[Survey], ...] = (AVOSurvey, GravitySurvey, DisplacementSurvey)

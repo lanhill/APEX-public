@@ -7,6 +7,7 @@ items:
   - cli:apex run
   - cli:apex stop
   - config:history_match:method
+  - plugin:damping_schemes:lm
   - plugin:damping_schemes:rlmmac
   - plugin:gmac_constraint_metrics:log_barrier
   - plugin:gmac_constraint_metrics:log_channel
@@ -31,125 +32,132 @@ items:
 
 # Gmac constraints
 
-The `gmac_constraints` registry holds four constraint plugins: `box`, `histogram`, `linear` and `tv`. Each one states a condition that the variables should satisfy. The `gmac` update strategy takes them as entries of its `constraints` option (C-GIES's soft constraints).
+The `gmac_constraints` registry holds four constraint plugins: `box`, `histogram`, `linear` and `tv`. Each one states a condition that your variables should satisfy. The `gmac` update strategy takes them in its `constraints` option (C-GIES's soft constraints).
 
 ## Goal
 
-"Soft" means the condition is not imposed as a hard restriction. Each constraint adds a penalty term to the objective of the `gmac` update: the more the ensemble violates the condition, the larger the penalty. The constraint's `metric` shapes the penalty and its `weight` scales it, so a higher weight pulls the update harder towards satisfying the condition.
-
-An entry of `constraints` has three parts:
-
-- a `function`: one of the plugins on this page, as `{ name, options }`;
-- optionally a `metric`: `{ name, options }` from the `gmac_constraint_metrics` registry;
-- a `weight`: either `{ rule = "trace", w = ... }` or `{ rule = "fixed", value = ... }`.
+A soft constraint is not a hard restriction. It enters the `gmac` update as an extra term that pulls the ensemble towards the condition, so members can still violate it. The constraint's `metric` shapes that pull and its `weight` scales it.
 
 By the end of this lesson you will be able to:
 
-- pick the right constraint plugin for a condition you want to impose;
-- write the options for `box`, `histogram`, `linear` and `tv` in TOML;
-- check option names with `apex plugins` and start a run with `apex run`;
+- pick the constraint plugin for a condition you want to impose;
+- write the options of `box`, `histogram`, `linear` and `tv` in TOML;
+- combine constraints in one run;
+- check how well the conditions are met;
 - avoid the common mistakes.
-
-### The default metric
-
-If you leave out `metric`, APEX picks one from the kind of condition. Each plugin writes its condition as a function `h` of the variables, and an inequality means `h <= 0`. For `box`, `h = [lower - x; x - upper]`, so `h <= 0` is exactly `lower <= x <= upper`.
-
-- **Inequalities** (`box`, and `linear` with `kind = "inequality"`) use `log_barrier`. It is a barrier `D(x) = -sum log(x + a)` on `x = -h`, which is non-negative when the condition holds. Its only option is `a`, default `0.1`.
-- **Equalities** (`histogram`, `tv`, and `linear` with `kind = "equality"`) use `log_channel`. It is `D(x) = sum log(|x| + b)`. Its options are `b` (default `0.1`), `epsilon` (default `0.001`) and `curvature` (`absolute_hessian`, `absolute_trace` or `paper`; default `absolute_hessian`).
-
-The defaults are a sensible starting point for a first run. Override `metric` only when you have a reason; the metric options are explained in [GMAC and C-GIES](../../gmac.md), which also describes the `trace` and `fixed` weight rules and what `w` and `value` do.
 
 ## Prerequisites
 
-- You know the names of the variables you want to constrain: state variables, or properties that have a parameterization. They are the variables your problem defines in its run configuration.
-- You have a run configuration file in TOML, the file you pass to `apex run`. The blocks on this page go into it.
-- In that file, `[method] name` is `gies` or `lm_enrml`, and `[method.strategy] name` is `gmac`.
-- For `linear`, an `.npz` file holding the linear system (layout below). For `histogram`, a reference array in an `.npy` or `.npz` file, or target counts as a list of numbers.
+- You have a run configuration in TOML, the file you pass to `apex run`.
+- You know the names of the variables to constrain: state variables, or properties that have a parameterization.
+- Its `[method]` section (`history_match:method`) uses the method `gies` or `lm_enrml`. A method is the ensemble algorithm that drives the run.
+- Its update strategy, set in `[method.strategy]`, is `gmac`. A strategy is the way each update is computed.
+- For `linear`, you need an `.npz` file holding the linear system. For `histogram`, you need a reference array (`.npy` or `.npz`) or a list of target counts.
 
-## How constraints are written
+## How an entry is written
 
-Each plugin defines a condition on the variables `x`. For `box`, the condition applies to each variable separately. For `linear`, `x` is the named `variables` stacked in the order you list them. `histogram` looks at one variable, and `tv` at gridded variables, that is, variables defined on a grid.
+Each entry of `constraints` has these parts:
 
-- `box` gives `h = [lower - x; x - upper]` (the semicolon stacks the two parts into one vector). The condition is `lower <= x <= upper`.
-- `histogram` states `counts(x) - counts_ref = 0`. Here `counts(x)` is the histogram of the variable, with `bins` bins over `range`, and `counts_ref` is the target histogram.
-- `linear` states `A x - b`, where `A` is a matrix and `b` a vector. It is an equality (`= 0`) or an inequality (`<= 0`).
-- `tv` states `f = TV(x) = 0`. The total variation measures the differences between neighbouring grid cells, so it is zero only when the field has no such differences, that is, when it is constant. Use it to push gridded variables towards smooth, flat fields; with a weight that is not too large it acts as a smoothing term.
+- `function`: one of the four plugins, as `{ name, options }`;
+- `metric` (optional): `{ name, options }` from the `gmac_constraint_metrics` registry;
+- `weight`: how strongly the entry counts, written with one of two rules.
 
-| Plugin | Condition it expresses | Kind |
+| Plugin | Condition | Kind |
 | --- | --- | --- |
-| `box` | `lower <= x <= upper` per variable | inequality |
+| `box` | `lower <= x <= upper` for each variable | inequality |
 | `histogram` | the histogram of a variable equals a reference one | equality |
-| `linear` | a linear system `A x - b` | equality or inequality, set by `kind` |
+| `linear` | `A x - b` | equality or inequality, set by `kind` |
 | `tv` | the total variation of gridded variables vanishes | equality |
 
-All four plugins reject unknown options, so a misspelled option name is an error and is not silently ignored.
+### The weight
+
+| Rule | Written as | What the number does |
+| --- | --- | --- |
+| `trace` | `{ rule = "trace", w = 0.5 }` | `w` is a relative factor: the weight is scaled using the trace (the sum of the diagonal) of the matrices in the update |
+| `fixed` | `{ rule = "fixed", value = ... }` | `value` sets the weight directly |
+
+With the default metrics, a larger number gives a stronger pull. A reasonable way to start is the `trace` rule with `w = 0.5`, as in the worked example. This is a starting point to tune, not a default. Check the result, then raise `w` if the violation is too large, or lower it if the fit to the data suffers. With `fixed`, a suitable `value` depends on the scale of your problem. [GMAC and C-GIES](../../gmac.md) explains the weight rules.
+
+## The default metric
+
+If you leave out a constraint's `metric`, the default depends on the kind of condition:
+
+- **Inequalities** use `log_barrier`, the barrier `D(x) = -sum log(x + a)` with `x = -h >= 0`, where the condition is written `h <= 0`. Its option `a` defaults to `0.1`.
+- **Equalities** use `log_channel`, `D(x) = sum log(|x| + b)`. Its options are `b` (default `0.1`), `epsilon` (default `0.001`; used by the `paper` curvature) and `curvature` (`absolute_hessian`, the default, `absolute_trace` or `paper`).
+
+The `gmac` strategy also has a metric of its own, separate from the constraints. It is the regularisation: the part of the update that keeps each step from going too far. The options `terms` (a list of metric terms) and `code` (a shorthand for such a list) choose it. If you set neither, it is the identity, written `code = "100"`, which is the `rlmmac` update.
+
+For constraints you do not need to set `metric`, `terms` or `code`. Keep the defaults for a first run.
 
 ## Steps
 
-1. Decide which condition you need from the table above.
-2. Write the options for that plugin, using the tables below. Required options must be present.
-3. Run `apex plugins` to list every plugin with its options. Add `--json` for the full descriptions as JSON. Use it to check exact option names.
-4. Check that every variable name is one your problem defines: a state variable, or a property that has a parameterization.
-5. Put the entry in `constraints` of the `gmac` strategy, with a `weight`, and start the run with `apex run`.
+1. Choose the condition from the table above.
+2. List the plugins with their options to check the exact names. Add `--json` for the full descriptions as JSON.
 
 ```bash
 uv run apex plugins
 uv run apex plugins --json
 ```
 
+3. Write the plugin's options, using the tables below. The four plugins reject unknown options, so a misspelled option name is an error.
+4. Add the entry, with its `weight`, to the `constraints` of the `gmac` strategy.
+5. Start the run with `uv run apex run` followed by the path of your configuration file.
+6. Check how well the final ensemble meets each condition, and adjust the weight if needed.
+
 ### `box`
 
-| Option | Type | Default | Notes |
+| Option | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `bounds` | table mapping a variable name to `[lower, upper]` | none (required) | the bounds of each variable |
-
-Write each entry as `name = [lower, upper]`, e.g. `options = { bounds = { temperature = [250.0, 320.0] } }`.
+| `bounds` | table of `variable = [lower, upper]` | required | bounds of each variable |
 
 ### `histogram`
 
-| Option | Type | Default | Notes |
+| Option | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `variable` | string | none (required) | the variable whose histogram is constrained |
-| `range` | list of numbers | none (required) | `[low, high]` of the bins |
+| `variable` | string | required | the constrained variable |
+| `range` | list of numbers | required | `[low, high]` of the bins |
 | `bins` | integer | `50` | number of bins |
 | `reference_file` | path or null | `null` | an `.npy`, or an `.npz` with the variable's array (e.g. the truth), whose histogram is the target |
 | `counts` | list of numbers or null | `null` | or the target counts per bin |
 
-Give the target either as `reference_file` or as `counts`, one number per bin (so `bins` numbers). With a `reference_file`, the target is the histogram of the array stored in the file, for example the truth. If you give `counts` instead, they are the target counts per bin; take them from a histogram of a reference array made with the same `bins` and `range`.
+Give the target as `reference_file` or as `counts`. With `counts`, give one number per bin, made with the same `bins` and `range`.
 
 ### `linear`
 
-| Option | Type | Default | Notes |
+| Option | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `matrix_file` | path | none (required) | an `.npz` file holding the system |
+| `matrix_file` | path | required | an `.npz` file with the system |
 | `kind` | `"equality"` or `"inequality"` | `"equality"` | `A x - b = 0` or `A x - b <= 0` |
 | `variables` | list of strings or null | `null` | the variables `A` acts on, stacked in this order; default all |
 
-The `.npz` file holds an array named `matrix` of shape `(n_c, n)`, where `n_c` is the number of constraints and `n` the length of the stacked variables. It can also hold an array named `rhs` of shape `(n_c,)`, which is `b`. If `rhs` is absent it is zeros. The columns of `matrix` follow the variables in the order of `variables`. Listing `variables` explicitly makes that column order the one you wrote, instead of relying on the default of all variables.
+The file holds `matrix` of shape `(n_c, n)` and, optionally, `rhs` of shape `(n_c,)`, which is `b` (zeros if absent). Here `n_c` is the number of constraints and `n` the total number of values in the stacked variables.
 
-A small way to write such a file with NumPy, for a system with two constraints on a stacked vector of length 3:
+### `tv`
+
+| Option | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `variables` | list of strings or null | `null` | the gridded variables; default every one with a grid |
+
+## Worked example
+
+This example uses all four plugins. The variable names, bounds, counts and weights are placeholders, so replace them with your own.
+
+- `temperature` stays between 250 and 320 (`box`).
+- The histogram of `porosity` matches target counts in 10 bins (`histogram`). The counts add up to 100, which suits a variable with 100 values inside `range`.
+- A linear inequality limits `rate_a` (1 value) and `rate_b` (2 values) (`linear`).
+- The total variation of the gridded variable `field` is pushed towards zero (`tv`).
+
+For the linear part, the stacked vector is `x = [rate_a, rate_b[0], rate_b[1]]`, so `n = 3` and the matrix has three columns. The two rows below state `rate_a + rate_b[0] <= 10` and `rate_b[0] + rate_b[1] <= 12`. This Python code writes the file:
 
 ```python
 import numpy as np
 
-matrix = np.array([[1.0, 1.0, 0.0], [0.0, 1.0, 1.0]])  # shape (n_c, n) = (2, 3)
-rhs = np.array([10.0, 12.0])  # shape (n_c,) = (2,)
+matrix = np.array([[1.0, 1.0, 0.0], [0.0, 1.0, 1.0]])  # shape (2, 3)
+rhs = np.array([10.0, 12.0])  # shape (2,)
 np.savez("system.npz", matrix=matrix, rhs=rhs)
 ```
 
-### `tv`
-
-| Option | Type | Default | Notes |
-| --- | --- | --- | --- |
-| `variables` | list of strings or null | `null` | the gridded variables; default every one with a grid |
-
-`tv` has no required option. If you leave `variables` out, it applies to every variable that has a grid. Name the variables to restrict it to some of them.
-
-## Worked example
-
-The `weight` values below (`rule = "trace"`, `w = 0.5`) are placeholders to get a first run going; adjust them as described in [GMAC and C-GIES](../../gmac.md). The variable names (`temperature`, `pressure`, `field`), the counts and the file name are placeholders too; replace them with your own.
-
-Several constraints live in one file: write `[method]` and `[method.strategy]` once, then one `[[method.strategy.options.constraints]]` table per constraint. This block combines all four plugins. It keeps `temperature` between 250 and 320 and `pressure` between 0.5 and 2.0 (`box`), matches the `temperature` distribution to target counts (`histogram`, 20 bins and 20 counts), imposes the inequality `A x - b <= 0` from `system.npz` (`linear`), and makes `field` flat (`tv`):
+The TOML below is the method part of a run configuration. Put it into your own file, which also holds the rest of your problem.
 
 ```toml
 [method]
@@ -159,15 +167,15 @@ name = "gies"
 name = "gmac"
 
 [[method.strategy.options.constraints]]
-function = { name = "box", options = { bounds = { temperature = [250.0, 320.0], pressure = [0.5, 2.0] } } }
+function = { name = "box", options = { bounds = { temperature = [250.0, 320.0] } } }
 weight = { rule = "trace", w = 0.5 }
 
 [[method.strategy.options.constraints]]
-function = { name = "histogram", options = { variable = "temperature", range = [250.0, 320.0], bins = 20, counts = [1, 2, 4, 8, 12, 15, 16, 15, 12, 8, 6, 5, 4, 3, 2, 2, 1, 1, 1, 1] } }
+function = { name = "histogram", options = { variable = "porosity", range = [0.0, 0.4], bins = 10, counts = [2, 5, 10, 18, 25, 18, 10, 6, 4, 2] } }
 weight = { rule = "trace", w = 0.5 }
 
 [[method.strategy.options.constraints]]
-function = { name = "linear", options = { matrix_file = "system.npz", kind = "inequality", variables = ["temperature", "pressure"] } }
+function = { name = "linear", options = { matrix_file = "system.npz", kind = "inequality", variables = ["rate_a", "rate_b"] } }
 weight = { rule = "trace", w = 0.5 }
 
 [[method.strategy.options.constraints]]
@@ -175,34 +183,71 @@ function = { name = "tv", options = { variables = ["field"] } }
 weight = { rule = "trace", w = 0.5 }
 ```
 
-You rarely need all four at once; keep the entries you need. The block shows only the `[method]` part: a real run configuration also holds the other sections of your problem, and this block goes into it. When the file is complete, start the run with:
+Keep only the entries you need. If your run uses a localization, the constraint terms are tapered too; `localize_constraints = false` tapers only the data's terms.
 
-```bash
-uv run apex run config.toml
+### Run it and look at the results
+
+Start the run with `uv run apex run <config.toml>`, where `<config.toml>` is your file. Progress is shown on standard error; `--no-progress` turns it off, and `--max-steps` stops after that many analysis steps.
+
+The other run commands take `<run_dir>`, the directory of the run you started with `apex run`. Replace the placeholder with the path to that folder:
+
+- `uv run apex stop <run_dir>` (`apex stop`) asks a running run to stop at its next checkpoint.
+- `uv run apex resume <run_dir>` (`apex resume`) continues a stopped or interrupted run from its last checkpoint.
+- `uv run apex report <run_dir>` (`apex report`) prints the data mismatch history and performance metrics. `--plots` also writes figures.
+
+### Check the constraints
+
+`apex report` shows how well the run fits the data. To see how well it meets your conditions, take the final ensemble of each constrained variable from the run's results and measure the violation yourself. In the functions below, each array has one column per member (shape `(values, members)`).
+
+```python
+import numpy as np
+
+
+def box_violation(x, lower, upper):
+    # fraction of each member's values outside the bounds
+    return np.mean((x < lower) | (x > upper), axis=0)
+
+
+def histogram_violation(x, counts, value_range):
+    # total difference in counts per member; values outside the range are not counted
+    return np.array(
+        [
+            np.abs(np.histogram(m, bins=len(counts), range=value_range)[0] - counts).sum()
+            for m in x.T
+        ]
+    )
+
+
+def linear_violation(x, matrix, rhs):
+    # largest excess over A x <= b per member (0 means satisfied)
+    return np.maximum(matrix @ x - rhs[:, None], 0.0).max(axis=0)
 ```
 
-Progress is shown by default on standard error; pass `--no-progress` to turn it off, and `--max-steps` to stop after a number of analysis steps. If the run stops or is interrupted, continue it from its last checkpoint:
+For an equality `linear` constraint, look at `np.abs(matrix @ x - rhs[:, None])` instead. For `tv`, a simple measure on your grid is the sum of the absolute differences between neighbouring cells of each member.
 
-```bash
-uv run apex resume <run_dir>
-```
-
-Here `<run_dir>` is the folder of that run. To ask a running run to stop at its next checkpoint, use `uv run apex stop <run_dir>`. Once it has run, `uv run apex report <run_dir>` prints the data mismatch history and performance metrics, and `--plots` also writes figures.
-
-With `gies`, the damping scheme defaults to `rlmmac`; you do not need to set it for constraints to work.
+Compare these numbers with those of the prior ensemble, or of a run without the constraint. If a condition is still violated too much, raise that entry's `w` and run again. Then check in `apex report` that the data mismatch is still acceptable.
 
 ## Pitfalls
 
 - **Missing required options.** `box` needs `bounds`, `histogram` needs `variable` and `range`, and `linear` needs `matrix_file`.
-- **Forgetting the target for `histogram`.** Both `reference_file` and `counts` default to `null`. Set one of them.
-- **Wrong layout of the `linear` file.** It is an `.npz` with `matrix` of shape `(n_c, n)` and optionally `rhs` of shape `(n_c,)`. The columns follow the stacked `variables`.
-- **Putting `bounds` in the wrong place.** For `box`, the entries `name = [lower, upper]` belong in the function's `options.bounds`, not in the constraint entry itself.
-- **Wrong `kind` for `linear`.** The default is `"equality"`. Set `kind = "inequality"` if you mean `A x - b <= 0`.
-- **Typos in option names.** A stray key is an error. `uv run apex plugins` shows the exact names.
-- **Variable names that do not match your problem.** Check each name in `bounds`, `variable` and `variables`: they must be state variables, or properties with a parameterization.
-- **Using `gmac` with an unsupported method.** `gmac` works with the `gies` and `lm_enrml` methods. It is not supported with `es`, `esmda` or `gn_enrml`, and `chop` needs the `rlmmac` strategy. `multilevel_esmda` runs only the `hybrid` update, so leave out `[method.strategy]` there or name `hybrid`.
+- **No histogram target.** `reference_file` and `counts` both default to `null`, so set one.
+- **Wrong `kind`.** `linear` defaults to `"equality"`. Set `"inequality"` if you mean `A x - b <= 0`.
+- **Wrong column order.** The columns of `matrix` follow the stacked `variables`, so list them explicitly.
+- **Similar names.** The `linear` constraint is not the `linear` plugin of `simulators`. The `tv` constraint is not the `tv` plugin of `gmac_transforms`, which takes first differences along grid axes. The `run` plugin of `surrogate_designs` is not the command `apex run`.
+- **Two meanings of `rlmmac`.** As an update strategy, `rlmmac` is the alternative to `gmac` and is set in `[method.strategy]`. As a damping scheme, `rlmmac` controls how the damping of the update steps changes and is set as `damping` in `[method]`. It is already the default for `gies`, and `lm_enrml` defaults to `lm`. You do not need to set either for constraints.
+- **An unsupported method.** See the table below. To use constraints, set `[method] name` to `gies` or `lm_enrml`.
+
+| Method | What it is | With `gmac` |
+| --- | --- | --- |
+| `gies` | iterative smoother with damped updates | supported |
+| `lm_enrml` | iterative smoother with Levenberg-Marquardt damping | supported |
+| `es` | one update with all the data | not supported |
+| `esmda` | ES-MDA with a fixed inflation schedule | not supported |
+| `gn_enrml` | iterative smoother with Gauss-Newton steps | not supported |
+| `chop` | wraps a method and estimates localization and gain hyper-parameters | not supported: it needs the `rlmmac` strategy |
+| `multilevel_esmda` | ES-MDA on an ensemble split over fidelity levels | not supported: it runs only the `hybrid` strategy |
 
 ## What to read next
 
-- [GMAC and C-GIES](../../gmac.md), for `metric`, `weight` and how constraints enter the update.
-- The other plugin pages in the plugins section of this guide, to see how constraints fit with the rest of a run.
+- [GMAC and C-GIES](../../gmac.md), for metrics, weights and how constraints enter the update.
+- [Update strategies](../../update_strategies.md), for `gmac`, `rlmmac` and `hybrid`.

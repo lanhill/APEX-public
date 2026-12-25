@@ -3,7 +3,9 @@
 Option schemas come from each factory's typed signature (APEX is strict-mypy, so every
 option is annotated): the parameters become a strict pydantic model, whose JSON Schema
 clients read and against which a configuration's options are checked before a run.
-Parameters that APEX supplies itself (e.g. a method's state bounds) are listed apart.
+Parameters that APEX supplies itself (e.g. a method's state bounds) are listed apart. The
+options of core's geophysical surveys are typed by the configuration instead and listed from
+its models (:data:`_TYPED_OPTIONS`).
 
 Each option that can hold a string declares what it names (``core.options``);
 :func:`option_roles` returns those declarations for the service's ``[policy]``, with the
@@ -44,10 +46,11 @@ from apex.algorithms.optimization import objectives, optimizers, response_object
 from apex.core import plugins
 from apex.core.audience import audience
 from apex.core.errors import PluginError
+from apex.core.geophysics import geophysical_surveys
 from apex.core.options import INPUT, TEXT, Role, role_of
 from apex.core.registry import Registry
 from apex.core.surrogates import capabilities_of, serves
-from apex.domain.config import HistoryMatchConfig, PluginSection
+from apex.domain.config import HistoryMatchConfig, PluginSection, survey_options
 from apex.domain.optimization import OptimizationConfig
 from apex.domain.services import PluginInfo
 
@@ -85,6 +88,9 @@ REGISTRIES: dict[str, Registry[Any]] = {
     "avo_attributes": avo_attributes,
     # Phase 3: seafloor displacement's kernels.
     "displacement_kernels": displacement_kernels,
+    # The kinds of `[[geophysics.data]]` (core's avo, gravity, seafloor_displacement, and
+    # other packages' by entry points apex.geophysical_surveys).
+    "geophysical_surveys": geophysical_surveys,
     # CHOP's hyper-parameter components, `[method.options] components`.
     "chop_components": chop_components,
     # the case-converter's and the geomodeler's skills, and the variogram
@@ -143,7 +149,13 @@ WORKFLOWS: dict[str, str] = {
     "surrogate_designs": "simulation",
     "case_state_readers": "simulation",
     **dict.fromkeys(
-        ("petro_elastic_models", "reflectivity", "avo_attributes", "displacement_kernels"),
+        (
+            "petro_elastic_models",
+            "reflectivity",
+            "avo_attributes",
+            "displacement_kernels",
+            "geophysical_surveys",
+        ),
         "simulation",
     ),
     "figures": "reporting",
@@ -175,6 +187,9 @@ SUPPLIED: dict[str, frozenset[str]] = {
     "executors": frozenset({"pools"}),
     # A reader opens the case the services give it.
     "case_state_readers": frozenset({"case"}),
+    # A survey is built from its `[[geophysics.data]]` entry and what the composition built
+    # for it; core's kinds' options are typed by the configuration, a plugin's are its own.
+    "geophysical_surveys": frozenset({"datum", "context"}),
 }
 
 
@@ -235,6 +250,48 @@ def option_model(registry: str, name: str) -> type[BaseModel]:
     config = ConfigDict(extra="forbid", arbitrary_types_allowed=True)
     model: type[BaseModel] = create_model(f"{registry}.{name}", __config__=config, **fields)
     return model
+
+
+#: Registries of which some plugins' options are typed by the configuration, not named by the
+#: factory's signature: the model of a plugin's options, or ``None`` (the signature's).
+_TYPED_OPTIONS: dict[str, Callable[[str], type[BaseModel] | None]] = {
+    "geophysical_surveys": survey_options,
+}
+
+
+#: A citation of a decision record in a description: "".
+_DECISION = re.compile(r" \(ADR [^)]*\)")
+
+
+def _listed_options(registry: str, name: str) -> dict[str, Any]:
+    """Return the JSON Schema of the options a user may write for a plugin.
+
+    :func:`option_model`'s, but for a plugin whose options the configuration types: its
+    signature names none, so the list would say that it takes no options. Only the list
+    reads this: the checks and the policy keep to :func:`option_model`, since the
+    configuration has validated the typed ones.
+    """
+    typed_by = _TYPED_OPTIONS.get(registry)
+    typed = None if typed_by is None else typed_by(name)
+    if typed is None:
+        return _schema(option_model(registry, name))
+    schema = _schema(typed)
+    # The options first: a reader that cuts a long schema loses the nested types' ends, not
+    # an option. The classes' docstrings are for developers: a nested type's says what it is
+    # in its first sentence.
+    nested = {
+        key: {**each, "description": _DECISION.sub("", _prose(text).split(". ")[0].rstrip("."))
+              + "."} if (text := each.get("description")) else each
+        for key, each in schema.get("$defs", {}).items()
+    }  # fmt: skip
+    return {
+        "title": f"{registry}.{name}",
+        "type": "object",
+        "required": schema.get("required", []),
+        "properties": schema["properties"],
+        "additionalProperties": schema.get("additionalProperties", False),
+        **({"$defs": nested} if nested else {}),
+    }
 
 
 def _schema(model: type[BaseModel]) -> dict[str, Any]:
@@ -425,6 +482,11 @@ def _fill(schema: dict[str, Any], docs: dict[str, str]) -> None:
             prop["description"] = docs[option]
 
 
+def plugin_description(registry: str, name: str) -> str:
+    """Return a plugin's whole prose, of which ``plugin_info``'s summary is the first line."""
+    return _prose(inspect.getdoc(REGISTRIES[registry].factory(name)) or "")
+
+
 def plugin_info(registry: str, name: str) -> PluginInfo:
     """Describe one plugin."""
     entries = REGISTRIES[registry]
@@ -443,7 +505,7 @@ def plugin_info(registry: str, name: str) -> PluginInfo:
         workflow=PLUGIN_WORKFLOWS.get((registry, name), WORKFLOWS.get(registry)),  # type: ignore[arg-type]
         status=status if isinstance(status, str) else None,
         summary=summary,
-        options=_described(_schema(option_model(registry, name)), option_docs(factory), factory),
+        options=_described(_listed_options(registry, name), option_docs(factory), factory),
         supplied=sorted(
             p.name for p in _parameters(factory) if p.name in SUPPLIED.get(registry, frozenset())
         ),
@@ -613,6 +675,16 @@ def all_plugins() -> list[PluginInfo]:
     ]
 
 
+class SurveySection(PluginSection):
+    """A registered survey kind's datum as a plugin section.
+
+    ``origin`` is the ``[[geophysics.data]]`` entry whose ``options`` these are, so that a
+    ``[policy]`` judges them once, by their declarations, and not also by their names.
+    """
+
+    origin: Any = Field(default=None, exclude=True)
+
+
 def geophysics_sections(config: HistoryMatchConfig) -> list[tuple[str, PluginSection]]:
     """Return ``[geophysics]``'s plugin sections, each with its registry's name."""
     section = config.geophysics
@@ -636,6 +708,12 @@ def geophysics_sections(config: HistoryMatchConfig) -> list[tuple[str, PluginSec
             sections.append(("avo_attributes", PluginSection(name=attribute)))
         elif datum.kind == "seafloor_displacement":
             sections.append(("displacement_kernels", datum.displacement().kernel))
+        elif (table := datum.plugin_options()) is not None:
+            # A registered kind: its name is checked against the registry, its options
+            # against its factory's (core's kinds' options are typed by the configuration).
+            sections.append(
+                ("geophysical_surveys", SurveySection(name=datum.kind, options=table, origin=datum))
+            )
     return sections
 
 

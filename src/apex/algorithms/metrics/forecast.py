@@ -89,7 +89,7 @@ def crps(ensemble: NDArray[np.float64], truth: NDArray[np.float64]) -> float:
 
 
 def mean_error(ensemble: NDArray[np.float64], truth: NDArray[np.float64]) -> float:
-    """RMSE over time of the ensemble mean against the truth."""
+    """RMSE over time of the ensemble mean against the truth (lower is better)."""
     ensemble, truth = _check(ensemble, truth)
     return float(np.sqrt(np.mean((ensemble.mean(axis=-1) - truth) ** 2)))
 
@@ -102,7 +102,12 @@ def spread(ensemble: NDArray[np.float64], truth: NDArray[np.float64]) -> float:
 
 @forecast_scores.register("coverage_p10_p90")
 class CoverageP10P90:
-    """Fraction of times at which the truth lies in the ensemble's [p10, p90] band."""
+    """Fraction of times at which the truth lies in the ensemble's [p10, p90] band.
+
+    Best near its nominal value, ``0.8 (n - 1)/(n + 1)`` for ``n`` members (0.78 for 100):
+    lower suggests too narrow an ensemble (or a biased one), higher too wide a one. One
+    vector's times are correlated, so its own coverage varies widely.
+    """
 
     def score(self, ensemble: NDArray[np.float64], truth: NDArray[np.float64]) -> float:
         """Return the coverage, in [0, 1]."""
@@ -120,7 +125,7 @@ class CRPS:
 
 @forecast_scores.register("mean_error")
 class MeanError:
-    """RMSE over time of the ensemble mean against the truth."""
+    """RMSE over time of the ensemble mean against the truth (lower is better)."""
 
     def score(self, ensemble: NDArray[np.float64], truth: NDArray[np.float64]) -> float:
         """Return the RMSE, in the vector's units."""
@@ -129,7 +134,11 @@ class MeanError:
 
 @forecast_scores.register("spread")
 class Spread:
-    """Ensemble standard deviation, averaged over time."""
+    """Ensemble standard deviation, averaged over time.
+
+    Neither higher nor lower is better by itself: read it with the coverage (a small spread
+    with a low coverage is a collapsed ensemble).
+    """
 
     def score(self, ensemble: NDArray[np.float64], truth: NDArray[np.float64]) -> float:
         """Return the mean standard deviation, in the vector's units."""

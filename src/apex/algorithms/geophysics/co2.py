@@ -154,7 +154,8 @@ class SpanWagnerCO2:
             cell = int(np.argmax(bad))
             raise GeophysicsModelError(
                 f"CO₂ density {rho[cell]:g} kg/m3 (cell {cell}, {int(bad.sum())} cell(s)) is "
-                f"outside eos_density_range {low:g}-{high:g}"
+                f"outside eos_density_range {low:g}-{high:g}",
+                quantity="CO₂ density",
             )
         snapped = np.zeros(rho.shape, dtype=bool)
         if self.saturated is not None:
@@ -172,7 +173,9 @@ class SpanWagnerCO2:
         # saturated densities, which end a branch.
         if not placed.all():
             cell = int(np.argmax(~placed))
-            raise GeophysicsModelError(f"CO₂ density {rho[cell]:g} kg/m3 is on no branch")
+            raise GeophysicsModelError(
+                f"CO₂ density {rho[cell]:g} kg/m3 is on no branch", quantity="CO₂ density"
+            )
         return out, snapped
 
     def modulus_at_pressure(self, pressure: ArrayLike) -> Array:
@@ -437,7 +440,8 @@ class SpanWagnerCO2Field:
             cell = int(np.argmax(bad_t))
             raise GeophysicsModelError(
                 f"temperature {t[cell] - 273.15:g} °C (cell {cell}, {int(bad_t.sum())} cell(s)) "
-                f"is outside temperature_range {low_c:g}-{high_c:g}"
+                f"is outside temperature_range {low_c:g}-{high_c:g}",
+                quantity="CO₂ temperature (°C)",
             )
         low, high = self.density_range
         bad = ~(np.isfinite(rho) & (rho >= low) & (rho <= high))
@@ -445,7 +449,8 @@ class SpanWagnerCO2Field:
             cell = int(np.argmax(bad))
             raise GeophysicsModelError(
                 f"CO₂ density {rho[cell]:g} kg/m3 (cell {cell}, {int(bad.sum())} cell(s)) is "
-                f"outside eos_density_range {low:g}-{high:g}"
+                f"outside eos_density_range {low:g}-{high:g}",
+                quantity="CO₂ density",
             )
         snapped = np.zeros(rho.shape, dtype=bool)
         below = t < self._t_crit

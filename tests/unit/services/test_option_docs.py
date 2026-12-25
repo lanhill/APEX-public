@@ -7,7 +7,17 @@ have one, and none may send the user to the code.
 
 import re
 
-from apex.services.plugins import all_plugins, is_private, option_docs, plugin_info
+import pytest
+from pydantic import ValidationError
+
+from apex.domain.config import GeophysicsDataSection, survey_options
+from apex.services.plugins import (
+    all_plugins,
+    is_private,
+    option_docs,
+    option_model,
+    plugin_info,
+)
 
 #: Descriptions that send the reader to the code instead of saying what the option does.
 CODE_POINTERS = re.compile(
@@ -118,3 +128,45 @@ def test_wrapped_names_prose_and_asides() -> None:
     docs = option_docs(_Wrapped)
 
     assert docs == dict.fromkeys(("first", "second", "third"), "Three at once (m).")
+
+
+@pytest.mark.parametrize(
+    ("kind", "required"),
+    [
+        ("avo", {"angles", "wavelet", "overburden", "times"}),
+        ("gravity", {"baseline", "stations"}),
+        ("seafloor_displacement", {"baseline", "stations"}),
+    ],
+)
+def test_a_survey_kind_lists_the_options_its_configuration_types(
+    kind: str, required: set[str]
+) -> None:
+    """The list said that core's survey kinds take no options (their factories name none),
+    and a page of the guide told users to leave ``options`` empty."""
+    listed = plugin_info("geophysical_surveys", kind)
+    typed = survey_options(kind)
+    entry = {"kind": kind, "datatype": "obs", "vintages": ["2020-01-01"], "options": {}}
+
+    assert typed is not None
+    assert set(listed.options["properties"]) == set(typed.model_fields)
+    assert set(listed.options["required"]) == required
+    assert listed.options["additionalProperties"] is False
+    assert f'kind = "{kind}"' in listed.summary
+    with pytest.raises(ValidationError) as refused:
+        GeophysicsDataSection.model_validate(entry)
+    assert all(f"options.{name}" in str(refused.value) for name in required)
+    # The options come before the nested types, which a reader may cut; no developers' notes.
+    assert list(listed.options).index("properties") < list(listed.options).index("$defs")
+    assert "ADR" not in str(listed.options)
+    # The checks and the policy do not read the list: the configuration validates these.
+    assert option_model("geophysical_surveys", kind).model_fields == {}
+
+
+def test_a_displacements_conditional_option_says_when_it_is_required() -> None:
+    options = plugin_info("geophysical_surveys", "seafloor_displacement").options
+    entry = {"kind": "seafloor_displacement", "datatype": "obs", "vintages": ["2020-01-01"],
+             "options": {"baseline": "2019-01-01", "stations": {"spacing": 500.0}}}  # fmt: skip
+
+    with pytest.raises(ValidationError, match="needs compressibility"):
+        GeophysicsDataSection.model_validate(entry)
+    assert "required with volume_change" in options["properties"]["compressibility"]["description"]

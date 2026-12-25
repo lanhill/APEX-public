@@ -43,9 +43,9 @@ from apex.core.simulation import Executor, FieldOperator, MemberFailure, MemberI
 from apex.core.surrogates import (
     CoarseCorrectedSurrogate,
     EarlyStartSurrogate,
-    FieldSurrogate,
     FoldAwareSurrogate,
     SurrogateModel,
+    predicts_fields,
 )
 from apex.core.warn_once import once_per_operation
 from apex.domain.observations import DataKey
@@ -620,7 +620,7 @@ def _field_names(model: SurrogateModel, training: SnapshotSet) -> tuple[str, ...
         If the snapshots hold fields and the model predicts none.
     """
     names = tuple(sorted(training.fields))
-    if names and not isinstance(model, FieldSurrogate):
+    if names and not predicts_fields(model):
         raise WorkflowError(
             "the snapshots hold state fields, but the surrogate predicts none (predict_fields)"
         )
@@ -652,7 +652,7 @@ def _predict_runs(
     fields: dict[str, NDArray[np.float64]] = {}
     if names:
         # The state fields gated by relative errors (pressure on its change).
-        assert isinstance(model, FieldSurrogate)
+        assert predicts_fields(model)
         found = model.predict_fields(runs.inputs, names, training.field_times)
         fields = {n: np.asarray(found[n]) for n in names}
     return predicted, fields

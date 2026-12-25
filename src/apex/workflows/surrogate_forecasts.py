@@ -23,18 +23,25 @@ bit-identical to an uninterrupted run, across checks and refits: predictions are
 deterministic, and refits draw only from the checkpointed stream.
 """
 
+import copy
 import logging
+import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 import numpy as np
 from numpy.typing import NDArray
 
 from apex.core.errors import ConfigError, WorkflowError
 from apex.core.simulation import Executor, ModelErrorModel, Simulator
-from apex.core.surrogates import EarlyStartSurrogate, SurrogateModel
+from apex.core.surrogates import (
+    EarlyStartSurrogate,
+    FieldCorrection,
+    SurrogateInputs,
+    SurrogateModel,
+)
 from apex.domain.config import SurrogateRunSection
 from apex.domain.observations import DataKey
 from apex.domain.surrogate import (
@@ -119,6 +126,60 @@ def carry_connectivity(fitted: object, model: object) -> None:
 ModelLoader = Callable[[Path, str | None], ActiveModel]
 
 
+class HeldInputs(Protocol):
+    """The inputs a surrogate's build held at one value, of which it learnt nothing."""
+
+    def judge(self, prior: NDArray[np.float64]) -> Sequence[str]:
+        """Refuse a prior ``(n_state, members)`` that varies one; return what to warn of.
+
+        Raises
+        ------
+        ConfigError
+            Naming the inputs, their values in the build, and what to do.
+        """
+        ...
+
+    def unknown(self, why: str) -> str:
+        """Return the warning that a prior could not be judged, ``why``."""
+        ...
+
+
+def _tally(told: FieldCorrection) -> dict[str, Any]:
+    """Return a field's report as plain lists by member, checked: the event's entry.
+
+    Raises
+    ------
+    ValueError
+        If an array is not one number per member, a count is not a whole number or is negative,
+        or a value is not finite.
+    """
+    cells = np.asarray(told.cells)
+
+    def listed(name: str, given: object, *, whole: bool) -> list[Any]:
+        values = np.asarray(given)
+        if values.ndim != 1 or values.shape != cells.shape:
+            raise ValueError(f"{name} has the shape {values.shape}, not one number per member")
+        if whole and values.dtype.kind not in "iu":
+            raise ValueError(f"{name} must be whole numbers, not {values.dtype}")
+        if whole and np.any(values < 0):
+            raise ValueError(f"{name} has a negative count")
+        if values.dtype.kind not in "iuf":
+            raise ValueError(f"{name} must be numbers, not {values.dtype}")
+        if not np.all(np.isfinite(values)):
+            raise ValueError(f"{name} has a value that is not finite")
+        return list((values if whole else values.astype(np.float64)).tolist())
+
+    out: dict[str, Any] = {
+        "cells": listed("cells", cells, whole=True),
+        "largest": listed("largest", told.largest, whole=False),
+    }
+    for kind, given in (("counts", told.counts), ("extremes", told.extremes)):
+        more = {str(k): listed(str(k), v, whole=kind == "counts") for k, v in given.items()}
+        if more:
+            out[kind] = dict(sorted(more.items()))
+    return out
+
+
 class SurrogateForecasting:
     """A run's surrogate: its active model, checks, refits and bounds.
 
@@ -159,6 +220,14 @@ class SurrogateForecasting:
     apex_commit
         The commit of the code running the run, recorded in its refits' manifests: a refit is
         fitted by this code, not the original's (``None``: unknown).
+    refit_refused
+        Why the run could not resume with ``on_check_failure = "refit"`` (none: it can), so
+        that a failed check never proposes it then.
+    notes
+        What a plan says of the model's inputs against the run's (composition's warnings).
+    held_inputs
+        The inputs the model's build held at one value, which judge the run's prior
+        (:class:`HeldInputs`). ``None``: it held none, or nothing is asked of the model.
     """
 
     def __init__(
@@ -180,8 +249,14 @@ class SurrogateForecasting:
         model_error: ModelErrorModel | None = None,
         step_dates: Mapping[int, str] | None = None,
         apex_commit: str | None = None,
+        refit_refused: Sequence[str],
+        notes: Sequence[str] = (),
+        held_inputs: HeldInputs | None = None,
     ) -> None:
         self.section = section
+        self.notes = tuple(notes)
+        self.held_inputs = held_inputs
+        self.refit_refused = tuple(refit_refused)
         self.apex_commit = apex_commit
         # the run's model-error model, computed on the surrogate's
         # block states for the members it forecasts (the deck's report dates by step).
@@ -218,6 +293,13 @@ class SurrogateForecasting:
         # Member forecasts outside the domain the surrogate gave anyway (outside =
         # "surrogate"): a member counts at every forecast it is outside in (trials, repeats).
         self.extrapolated = 0
+        # Members dropped because their own inputs were refused (MemberRefusal): {iteration,
+        # label, member_id, reason}, one per forecast it happened in.
+        self.refused: list[dict[str, Any]] = []
+        # What the model's own limits changed in the fields its data were computed from
+        # (LimitedFields), over the member forecasts: {field: {member_forecasts, corrected,
+        # cells, largest}}; empty without limits.
+        self.field_corrections: dict[str, dict[str, Any]] = {}
         # A coarse-corrected model's coarse runs: simulator runs of their own.
         self.coarse_runs = 0
         # An early-start model's early runs: each member simulated up to
@@ -237,6 +319,12 @@ class SurrogateForecasting:
     def extent(self) -> DomainExtent:
         """The original domain's shape beyond its box, kept by refits."""
         return self.original.domain.extent
+
+    def forget_refusals(self, iteration: int, label: str) -> None:
+        """Drop the refusals of a forecast made again (a refit's, or the simulator's)."""
+        self.refused = [
+            r for r in self.refused if (r["iteration"], r["label"]) != (iteration, label)
+        ]
 
     def checks_at(self, iteration: int) -> bool:
         """Whether the forecast of ``iteration`` is checked (iterations k >= 1, k % every == 0)."""
@@ -483,7 +571,94 @@ class SurrogateForecasting:
         self._fit_only = (stored.identity, combined.fit_only_keys)
         return fitted.gate
 
+    def record_corrections(
+        self,
+        inputs: Callable[[], SurrogateInputs],
+        keys: Sequence[DataKey],
+        iteration: int,
+        label: str,
+    ) -> None:
+        """Add up what the model's limits changed in a forecast's fields, if it has any.
+
+        A report only: nothing of the forecast depends on it, no random number is drawn, and
+        a failure is a warning. ``inputs``: gives the members' inputs, asked only when the
+        model limits a field.
+        """
+        began = time.monotonic()
+        try:
+            if not self.active.simulator.limited_fields(keys)[0]:
+                return
+            found = self.active.simulator.field_corrections(inputs(), keys)
+            # All of it before anything is added: a report refused in part adds nothing.
+            counted = {str(name): _tally(c) for name, c in sorted(found.items())}
+        except Exception as error:  # noqa: BLE001 - a plugin's report must not stop the run
+            logger.warning(
+                "the surrogate's field corrections could not be told: the forecast stands, and "
+                "the summary's totals leave it out",
+                extra={"event": "surrogate_field_corrections_failed", "iteration": iteration,
+                       "label": label, "reason": f"{type(error).__name__}: {error}"},
+            )  # fmt: skip
+            return
+        for name, told in counted.items():
+            total = self.field_corrections.setdefault(
+                name, {"member_forecasts": 0, "corrected": 0, "cells": 0, "largest": 0.0}
+            )
+            members = len(told["cells"])
+            total["member_forecasts"] += members
+            total["corrected"] += sum(n > 0 for n in told["cells"])
+            total["cells"] += sum(told["cells"])
+            total["largest"] = max([total["largest"], *told["largest"]])
+            # Only what the model tells: another's totals, and its state's bytes, are as before.
+            for key, each in told.get("counts", {}).items():
+                sums = total.setdefault("counts", {}).setdefault(
+                    key, {"values": 0, "members": 0, "member_forecasts": 0}
+                )
+                sums["values"] += sum(each)
+                sums["members"] += sum(n > 0 for n in each)
+                sums["member_forecasts"] += members
+            for key, each in told.get("extremes", {}).items():
+                if each:
+                    most = total.setdefault("extremes", {})
+                    most[key] = max([most.get(key, each[0]), *each])
+        if counted:
+            logger.info(
+                "the surrogate's limits on its fields",
+                extra={"event": "surrogate_field_corrections", "iteration": iteration,
+                       "label": label, "seconds": time.monotonic() - began, "fields": counted},
+            )  # fmt: skip
+
     # ------------------------------------------------------------------ checkpoints
+
+    def _corrections(self) -> dict[str, dict[str, Any]]:
+        return copy.deepcopy(self.field_corrections)
+
+    def corrections_report(self, keys: Sequence[DataKey]) -> dict[str, Any]:
+        """Return the corrections' totals for ``summary.json``, and what they leave out.
+
+        ``field_corrections_uncounted``: the member forecasts not in the totals (a report that
+        failed, or forecasts made before runs recorded any), when the model limits fields that
+        ``keys`` are computed from. Every surrogate forecast adds its members to
+        ``evaluations`` just before its corrections are recorded, and a checkpoint holds both.
+        """
+        try:
+            names = self.active.simulator.limited_fields(keys)[0]
+            unlimited = self.evaluations  # nothing to count: nothing left out
+        except Exception as error:  # noqa: BLE001 - a plugin's report must not stop the run
+            logger.warning(
+                "whether the surrogate limits its fields could not be told",
+                extra={"event": "surrogate_field_corrections_failed",
+                       "reason": f"{type(error).__name__}: {error}"},
+            )  # fmt: skip
+            names, unlimited = list(self.field_corrections), 0
+        counted = min(
+            (int(self.field_corrections.get(n, {}).get("member_forecasts", 0)) for n in names),
+            default=unlimited,
+        )
+        uncounted = self.evaluations - counted
+        return {
+            **({"field_corrections": self._corrections()} if self.field_corrections else {}),
+            **({"field_corrections_uncounted": uncounted} if uncounted > 0 else {}),
+        }
 
     def state(self) -> dict[str, Any]:
         """Return the loop state for ``state.json`` (JSON values)."""
@@ -497,6 +672,10 @@ class SurrogateForecasting:
             "simulator_runs": self.simulator_runs,
             # Absent unless outside = "surrogate": other runs keep their state's bytes.
             **({"extrapolated": self.extrapolated} if self.section.outside == "surrogate" else {}),
+            # Absent when none: other runs keep their state's bytes.
+            **({"refused": [dict(r) for r in self.refused]} if self.refused else {}),
+            # Absent without limits: other runs keep their state's bytes.
+            **({"field_corrections": self._corrections()} if self.field_corrections else {}),
             "switched_at": self.switched_at,
             **({"coarse_runs": self.coarse_runs} if self.coarse is not None else {}),
             **({"early_runs": self.early_runs} if self.early_until is not None else {}),
@@ -531,6 +710,10 @@ class SurrogateForecasting:
         self.evaluations = int(saved.get("evaluations", 0))
         self.simulator_runs = int(saved.get("simulator_runs", 0))
         self.extrapolated = int(saved.get("extrapolated", 0))
+        self.refused = [dict(r) for r in saved.get("refused", [])]
+        self.field_corrections = {
+            str(k): copy.deepcopy(v) for k, v in saved.get("field_corrections", {}).items()
+        }
         self.coarse_runs = int(saved.get("coarse_runs", 0))
         self.early_runs = int(saved.get("early_runs", 0))
         if self.model_error is not None:

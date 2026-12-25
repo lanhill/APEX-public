@@ -164,7 +164,9 @@ def optimize(
 
 @app.command()
 def report(
-    run_dir: Annotated[Path, typer.Argument(help="Directory of a run or of a prediction.")],
+    run_dir: Annotated[
+        Path, typer.Argument(help="Directory of a run, a prediction or an optimization.")
+    ],
     plots: Annotated[
         bool, typer.Option(help="Also write the result figures (PNG and PDF).")
     ] = False,
@@ -180,6 +182,12 @@ def report(
     """
     from apex.storage.prediction_directory import PredictionDirectory
 
+    if not run_dir.is_dir():
+        # Without this, a mistyped path printed an empty history and succeeded.
+        what = "is not a folder" if run_dir.exists() else "does not exist"
+        typer.secho(f"error: {run_dir} {what}: give the directory of a run, a prediction or an "
+                    "optimization", err=True, fg=typer.colors.RED)  # fmt: skip
+        raise typer.Exit(1)
     if PredictionDirectory.holds_prediction(run_dir):
         _report_prediction(run_dir, plots=plots, output=output, font_size=font_size)
         return
@@ -188,7 +196,7 @@ def report(
     if optimizations.holds_optimization(run_dir):
         _report_optimization(run_dir, plots=plots, output=output, font_size=font_size)
         return
-    if run_dir.is_dir() and not (run_dir / "config.json").is_file():
+    if not (run_dir / "config.json").is_file():
         # A job's folder exists from its submission; its configuration only once it starts.
         # Without this, an optimization's folder fell through to a history match's report.
         message = (f"error: {run_dir} holds no run yet: it has no configuration snapshot "

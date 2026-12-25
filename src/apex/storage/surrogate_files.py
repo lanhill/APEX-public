@@ -19,6 +19,11 @@ uncompressed, its entries sorted and dated 1980-01-01), so writing the same mode
 the same identity, and any changed byte gives another. Reading refuses an arrays file whose
 SHA-256 is not the one its manifest records, and, when an identity is expected, files of
 another identity.
+
+**Reference pack.** A field surrogate may have a third file, ``<name>.reference_pack.npz``
+The manifest records its name and SHA-256, so it is part of the
+identity without being read with the model: :func:`read_reference_pack` reads it when
+``[geophysics]`` data are computed from the predicted fields.
 """
 
 import hashlib
@@ -39,6 +44,8 @@ from pydantic import JsonValue, ValidationError
 
 from apex.core.errors import ConfigError, validation_problems
 from apex.core.surrogates import SurrogateModel
+from apex.domain.case_state import ReferencePack
+from apex.domain.reference_pack import reference_pack_arrays, reference_pack_from_arrays
 from apex.domain.surrogate import (
     ArraysReference,
     BuildCost,
@@ -51,10 +58,14 @@ from apex.domain.surrogate import (
     SurrogateManifest,
     TrainingDomain,
     key_document,
+    one_value_each,
 )
 
 #: The arrays file sits beside the manifest, with this suffix.
 ARRAYS_SUFFIX = ".npz"
+
+#: A field surrogate's reference pack beside it, with this suffix.
+PACK_SUFFIX = ".reference_pack.npz"
 
 #: Array names: plain words, so that an entry never names a path.
 _ARRAY_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-]*")
@@ -156,6 +167,28 @@ def _write_atomically(path: Path, data: bytes) -> None:
     os.replace(temporary, path)
 
 
+#: The most entries of a constant input that a manifest lists: it is read whole at every load.
+CONSTANT_ENTRIES = 1_000
+
+
+def _constant(
+    inputs: Mapping[str, NDArray[np.float64]],
+) -> dict[str, float | list[float] | None]:
+    """Return the inputs ``(size, runs)`` with one value in every run, with that value.
+
+    ``None`` for more than :data:`CONSTANT_ENTRIES` entries that differ from each other. One
+    value but for round-off (:func:`~apex.domain.surrogate.one_value_each`).
+    """
+    found: dict[str, float | list[float] | None] = {}
+    for name, values in inputs.items():
+        first = np.asarray(values)[:, 0]
+        if one_value_each(values):
+            one = first.size > 0 and bool(np.all(first == first[0]))
+            listed = None if first.size > CONSTANT_ENTRIES else [float(v) for v in first]
+            found[str(name)] = float(first[0]) if one else listed
+    return found
+
+
 def _ranges(
     ranges: Mapping[str, tuple[ArrayLike, ArrayLike]] | None,
 ) -> dict[str, tuple[list[float], list[float]]] | None:
@@ -187,7 +220,9 @@ def write_surrogate(
     control_box: Mapping[str, tuple[ArrayLike, ArrayLike]] | None = None,
     input_sizes: Mapping[str, int] | None = None,
     control_inputs: Mapping[str, tuple[ArrayLike, ArrayLike]] | None = None,
+    inputs: Mapping[str, NDArray[np.float64]] | None = None,
     validation: FoldValidation | None = None,
+    reference_pack: ReferencePack | None = None,
 ) -> StoredSurrogate:
     """Write a fitted surrogate as ``path`` (a ``.json`` manifest) and its ``.npz`` beside it.
 
@@ -198,8 +233,13 @@ def write_surrogate(
     which its checks draw within. ``input_sizes`` and ``control_inputs``:
     its inputs' sizes and the ranges of those that are not realizations (the controls after
     their parameterizations), which a prediction's scenario is checked against (decision 6).
+    ``inputs``: every input's values over the build's runs, ``{name: (size, runs)}``, of
+    which the names and sizes (``input_sizes``, when not given) and the values equal in
+    every run (``constant_inputs``, only if there are any: earlier code refuses the field)
+    are recorded.
     ``validation``: a build validated by folds, its folds and each
     fold's measures; ``gate`` is then the pooled out-of-fold verdict on its procedure.
+    ``reference_pack``: what a field surrogate's deck runs shared, in a file of its own.
 
     Raises
     ------
@@ -224,6 +264,14 @@ def write_surrogate(
     model_document = _json_object(own, "the plugin's manifest")
     options_document = _json_object(options or {}, "the plugin's options")
     version = getattr(model, "version", None)
+    pack_path = path.with_name(f"{path.stem}{PACK_SUFFIX}")
+    pack_bytes = (
+        None
+        if reference_pack is None
+        else _npz_bytes(_checked_arrays(_indexed(reference_pack_arrays(reference_pack))))
+    )
+    if input_sizes is None and inputs is not None:
+        input_sizes = {name: int(values.shape[0]) for name, values in inputs.items()}
     manifest = SurrogateManifest(
         plugin=plugin,
         plugin_version=version if isinstance(version, str) else None,
@@ -248,18 +296,78 @@ def write_surrogate(
         if input_sizes is None
         else {str(name): int(size) for name, size in input_sizes.items()},
         control_inputs=_ranges(control_inputs),
+        constant_inputs=None if inputs is None else _constant(inputs) or None,
         validation=validation,
+        reference_pack=None
+        if pack_bytes is None
+        else ArraysReference(file=pack_path.name, sha256=hashlib.sha256(pack_bytes).hexdigest()),
     )
     manifest_bytes = _manifest_bytes(manifest)
     path.parent.mkdir(parents=True, exist_ok=True)
     _write_atomically(path.with_suffix(ARRAYS_SUFFIX), arrays_bytes)
+    if pack_bytes is not None:
+        _write_atomically(pack_path, pack_bytes)
     _write_atomically(path, manifest_bytes)
+    if pack_bytes is None:
+        pack_path.unlink(missing_ok=True)  # an earlier model's, which nothing names now
     return StoredSurrogate(
         path=path,
         manifest=manifest,
         arrays=MappingProxyType(arrays),
         identity=identity_of(manifest_bytes, arrays_bytes),
     )
+
+
+def _indexed(arrays: Mapping[str, NDArray[np.generic]]) -> dict[str, NDArray[np.generic]]:
+    """Return ``arrays`` as ``a0``, ``a1``, ... and their ``names``.
+
+    A deck's array names are no file names: ``1/BG`` and ``FLOWATI+`` are Eclipse's.
+    """
+    names = sorted(arrays)
+    return {"names": np.array(names)} | {f"a{i}": arrays[n] for i, n in enumerate(names)}
+
+
+def read_reference_pack(path: Path) -> ReferencePack | None:
+    """Return the reference pack of the surrogate at ``path``, ``None`` when it has none.
+
+    Raises
+    ------
+    ConfigError
+        If the manifest cannot be read, or names a pack that is missing, is not the one it
+        records, or is not a reference pack.
+    """
+    path = Path(path)
+    try:
+        manifest = SurrogateManifest.model_validate_json(path.read_bytes())
+    except (OSError, ValueError) as error:
+        raise ConfigError(f"cannot read the surrogate manifest {path}: {error}") from None
+    reference = manifest.reference_pack
+    if reference is None:
+        return None
+    name = reference.file
+    if Path(name).name != name or not name.endswith(PACK_SUFFIX):
+        raise ConfigError(
+            f"the surrogate manifest {path.name} names a reference pack {name!r}: only a "
+            f"*{PACK_SUFFIX} file beside it is read"
+        )
+    try:
+        data = (path.parent / name).read_bytes()
+    except OSError as error:
+        raise ConfigError(
+            f"cannot read the surrogate's reference pack {name}: {error} (a copied model "
+            "needs all its files)"
+        ) from None
+    if hashlib.sha256(data).hexdigest() != reference.sha256:
+        raise ConfigError(
+            f"the surrogate's reference pack {name} is not the one its manifest {path.name} "
+            "records (the file changed since the model was written)"
+        )
+    try:
+        with np.load(io.BytesIO(data), allow_pickle=False) as archive:
+            names = [str(n) for n in archive["names"]]
+            return reference_pack_from_arrays({n: archive[f"a{i}"] for i, n in enumerate(names)})
+    except (KeyError, ValueError, OSError, zipfile.BadZipFile) as error:
+        raise ConfigError(f"cannot read the surrogate's reference pack {name}: {error}") from None
 
 
 def cost_path(manifest: Path) -> Path:

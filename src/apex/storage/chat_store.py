@@ -23,7 +23,7 @@ import json
 import secrets
 import shutil
 import sqlite3
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -369,6 +369,48 @@ class ChatStore:
             db.execute("COMMIT")
         return self.proposal(chat_id, int(n))
 
+    def close_outdated(self, chat_id: str, draft: str, fingerprint: str) -> list[int]:
+        """Close the pending cards that show something else than ``draft`` now launches.
+
+        ``fingerprint`` is what the draft launches now. A card holds what it was proposed
+        with in its data: ``fingerprint`` of its own draft (one recorded without it is
+        closed), and ``cases``, those of the drafts its study reads as cases. They become
+        ``replaced``; their numbers are returned.
+        """
+        closed = []
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute(
+                "SELECT n, draft, data FROM proposals "
+                "WHERE chat_id = ? AND state = 'pending' ORDER BY n",
+                (chat_id,),
+            ).fetchall()
+            for n, own, text in rows:
+                data = json.loads(text)
+                if own == draft:
+                    outdated = data.get("fingerprint") != fingerprint
+                else:
+                    outdated = data.get("cases", {}).get(draft, fingerprint) != fingerprint
+                if outdated:
+                    db.execute(
+                        "UPDATE proposals SET state = 'replaced', updated = ? "
+                        "WHERE chat_id = ? AND n = ?",
+                        (now(), chat_id, n),
+                    )
+                    closed.append(int(n))
+            db.execute("COMMIT")
+        return closed
+
+    def reopen(self, chat_id: str, numbers: Sequence[int]) -> None:
+        """Open again the cards :meth:`close_outdated` closed for a write that was undone."""
+        with self._db() as db:
+            for n in numbers:
+                db.execute(
+                    "UPDATE proposals SET state = 'pending', updated = ? "
+                    "WHERE chat_id = ? AND n = ? AND state = 'replaced'",
+                    (now(), chat_id, n),
+                )
+
     def proposal(self, chat_id: str, n: int) -> Proposal:
         """Return a proposal.
 
@@ -410,20 +452,24 @@ class ChatStore:
     def settle(self, chat_id: str, n: int, state: str, job: str | None = None) -> Proposal:
         """Mark a pending proposal ``launched`` (with its job) or ``discarded``.
 
+        A ``replaced`` one is still marked launched: its draft may be written again while
+        the launch is submitted, and the job must be known to its chat.
+
         Raises
         ------
         KeyError
             If there is no such proposal.
         ValueError
-            If it is not pending any more, or ``state`` is neither.
+            If it is settled already (or, to discard it, replaced), or ``state`` is neither.
         """
         if state not in ("launched", "discarded"):
             raise ValueError(f"a proposal is launched or discarded, not {state!r}")
+        also = "replaced" if state == "launched" else "pending"
         with self._db() as db:
             changed = db.execute(
                 "UPDATE proposals SET state = ?, job = ?, updated = ? "
-                "WHERE chat_id = ? AND n = ? AND state = 'pending'",
-                (state, job, now(), chat_id, n),
+                "WHERE chat_id = ? AND n = ? AND state IN ('pending', ?)",
+                (state, job, now(), chat_id, n, also),
             ).rowcount
         if not changed:
             current = self.proposal(chat_id, n)  # KeyError if there is none

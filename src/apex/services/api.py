@@ -752,7 +752,9 @@ class ApexService:
 
         ``code`` is the code it runs (:meth:`pin_code`): ``"frozen"`` is the run's own.
         """
-        resolved, run_config = self._checked_prediction(config)
+        resolved, run_config, notes = self._checked_prediction(config)
+        for note in notes:
+            logger.warning(note, extra={"event": "surrogate_inputs"})
         if run_config is None and not after:
             # Only a study's prediction may wait for its run, after the job that makes it
             # (release tester H40: a mistyped run failed only when the job started).
@@ -783,8 +785,10 @@ class ApexService:
 
     def _checked_prediction(
         self, config: PredictionConfig | Path
-    ) -> tuple[PredictionConfig, HistoryMatchConfig | None]:
+    ) -> tuple[PredictionConfig, HistoryMatchConfig | None, list[str]]:
         """Return a prediction's configuration and its run's, as a submission checks them.
+
+        With what the check cannot tell before the start (:func:`prediction.check_prediction`).
 
         The run's is ``None`` when the run does not exist yet (a study's prediction waits for
         it): then only the prediction's own form and policy are checked.
@@ -803,14 +807,14 @@ class ApexService:
         try:
             run_config = composition.snapshot_config(RunDirectory(resolved.prediction.run_dir))
         except ConfigError:
-            return resolved, None  # the run does not exist yet
+            return resolved, None, []  # the run does not exist yet
         simulator = prediction.simulator_section(resolved, run_config)
         # What will actually run: the run's snapshot with the prediction's override.
         policy.check(run_config.model_copy(update={"simulator": simulator}), rules, self.root)
         # Refused now, not when the job starts; after the policy, as it reads the run's
         # files (the review).
-        prediction.check_prediction(resolved)
-        return resolved, run_config
+        notes = prediction.check_prediction(resolved)
+        return resolved, run_config, notes
 
     def validate_prediction(
         self,
@@ -830,13 +834,13 @@ class ApexService:
                 config = prediction.resolve_prediction_config(
                     PredictionConfig.model_validate(dict(config)), base
                 )
-            resolved, run_config = self._checked_prediction(config)
+            resolved, run_config, notes = self._checked_prediction(config)
         except ValidationError as error:
             return Validation(valid=False, errors=[validation_problems(error)])
         except ApexError as error:
             return Validation(valid=False, errors=[str(error)])
         if run_config is not None:
-            return Validation(valid=True)
+            return Validation(valid=True, notes=notes)
         note = (
             f"{resolved.prediction.run_dir} holds no run yet: submit the prediction once the "
             "run has started (a submission is refused before); its names, controls and model "
@@ -1654,9 +1658,18 @@ class ApexService:
         ), base
 
     def validate_study(
-        self, spec: "StudySpec | OptimizationStudySpec | Path", base_dir: Path | None = None
+        self,
+        spec: "StudySpec | OptimizationStudySpec | Path",
+        base_dir: Path | None = None,
+        *,
+        annotations: Annotations | None = None,
+        check: "Callable[[Any], None] | None" = None,
     ) -> Validation:
-        """Expand a study and validate every run; check its budget. Nothing is simulated."""
+        """Expand a study and validate every run; check its budget. Nothing is simulated.
+
+        ``annotations`` names its submitter, as in :meth:`validate`: whose runs it would reuse.
+        ``check`` sees each prediction of such a run before it is judged (:func:`plan_study`).
+        """
         from apex.services.study import plan_study
 
         optimizing = self._optimization_study(spec, base_dir)
@@ -1665,8 +1678,15 @@ class ApexService:
 
             return validate_optimization_study(self, *optimizing)
         study, base = self._study(spec, base_dir)  # type: ignore[arg-type]
-        plan = plan_study(self, study, base)
+        if annotations:
+            section = study.study
+            given = {**section.annotations, **annotations}
+            study = study.model_copy(
+                update={"study": section.model_copy(update={"annotations": given})}
+            )
+        plan = plan_study(self, study, base, judge_existing=True, check=check)
         notes = [f"not run: {c.label}: {c.reason}" for c in plan.skipped]
+        notes += plan.validation.notes
         return plan.validation.model_copy(update={"notes": notes})
 
     def submit_study(
@@ -1803,11 +1823,13 @@ class ApexService:
         check_output: bool = False,
         place_in: Path | None = None,
         annotations: Annotations | None = None,
+        check: "Callable[[Any], None] | None" = None,
     ) -> Validation:
         """Validate a configuration given as TOML text (a run's, a study's or a prediction's).
 
         Relative paths resolve against ``base_dir``; nothing is saved or simulated. The
-        keywords are :meth:`validate`'s, for a run's configuration.
+        keywords are :meth:`validate`'s, for a run's configuration (``annotations``: a
+        study's too; ``check``: :meth:`validate_study`'s).
         """
         import tomllib
 
@@ -1827,7 +1849,9 @@ class ApexService:
                 spec = model.model_validate(document)
             except ValidationError as error:
                 return Validation(valid=False, errors=[validation_problems(error)])
-            return self.validate_study(spec, base_dir=base_dir)
+            return self.validate_study(
+                spec, base_dir=base_dir, annotations=annotations, check=check
+            )
         if "optimization" in document and "optimizer" in document:
             return self.validate_optimization(document, base_dir)
         if "surrogate" in document and "design" in document:

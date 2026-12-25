@@ -246,4 +246,4 @@ npm --prefix ui run build      # type-checks, then builds ui/dist
 
 The code is in `ui/src`: `api.ts` (the client and the documents), `sse.ts`, `router.ts` (hash routes), `chart.ts` (scales, with the palette of `reporting/plots.py`), `pages/` and `components/`.
 
-`npm audit` reports no advisory since vitest 5 and vite 6.4.5; vitest 5 is why the tests need Node 22.12 or later; Node 18.18 still builds it.
+Keep the development server on this machine: don't start it with `--host`, which opens it to the network, where flaws in development tools can be exploited. New advisories appear over time, so run `npm --prefix ui audit` now and then; the development tools need vite 6.4.6 or later (earlier versions have a critical advisory about a server open to the network). vitest 5 is why the tests need Node 22.12 or later; Node 18.18 still builds it.

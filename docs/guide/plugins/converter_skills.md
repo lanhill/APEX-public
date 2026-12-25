@@ -17,7 +17,7 @@ Converter skills let APEX read the simulation and workflow files you already hav
 
 - APEX is installed as described in the README. `apex` is not on your PATH, so every command below is run from the APEX folder as `uv run apex ...`.
 - You have an input file of one of the kinds in the table below.
-- For ERT cases, the `ert` extra is installed: `uv sync --locked --extra ert` in APEX's folder (see the [ERT page](../../ert.md)).
+- For ERT cases, the `ert` extra is installed: `uv sync --locked --inexact --extra ert` (`--inexact` keeps the extras you already have) in APEX's folder (see the [ERT page](../../ert.md)).
 
 ## The converters
 

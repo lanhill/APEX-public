@@ -1,5 +1,7 @@
 """Exception hierarchy shared across APEX layers."""
 
+import datetime as dt
+
 from pydantic import ValidationError
 
 
@@ -35,6 +37,44 @@ class SimulationError(ApexError):
     """Raised by a simulator when one member's forward run fails."""
 
 
+class DatedRefusal(SimulationError):
+    """A forward model's refusal of a case's state at one date (the date it was computing).
+
+    A survey reads several dates of one case, and caches what it computed per date, so the
+    date read last need not be the date refused; this carries the refused one, so that a
+    caller can tell whose values it was.
+
+    Attributes
+    ----------
+    date
+        The date whose state was refused.
+    """
+
+    def __init__(self, message: str, date: dt.date) -> None:
+        super().__init__(message)
+        self.date = date
+
+    def __reduce__(self) -> tuple[type["DatedRefusal"], tuple[str, dt.date]]:
+        """Pickle with the date (a member's error crosses the process executor)."""
+        return (type(self), (str(self), self.date))
+
+
+class MemberRefusal(SimulationError):
+    """A member's own inputs are refused on a surrogate's path: the member fails, not the run.
+
+    Raised where a surrogate's prediction is turned into derived data
+    when what is refused is the member's own (its state, e.g. a porosity from it beyond a
+    petro-elastic model's range, or its petro-elastic parameters), as a deck run of the
+    member would be; a survey plugin raises it for its member's own refusals. What every
+    member reads alike (the reference pack's arrays, the configuration) is refused as a
+    :class:`ConfigError` instead: the run stops once. Executors
+    mark it on the :class:`~apex.core.simulation.MemberFailure` (``member_refused``), so
+    the workflow drops that member and reports it, as on the deck path, while any other
+    failure of a surrogate's member stops the run (a surrogate's artefact never drops a
+    member; :class:`SurrogateFieldError`).
+    """
+
+
 class TransientSimulationError(SimulationError):
     """A member's run failed for a reason that may not recur, so it is worth retrying.
 
@@ -63,6 +103,37 @@ class SurrogateDomainError(ApexError):
         self.members = tuple(members)
 
     def __reduce__(self) -> tuple[type["SurrogateDomainError"], tuple[str, tuple[int, ...]]]:
+        """Pickle with the members (a process executor's workers send it back)."""
+        return (type(self), (str(self), self.members))
+
+
+class SurrogateFieldError(ApexError):
+    """A surrogate's predicted state fields cannot give a member's derived data.
+
+    Raised on the surrogate path only: a predicted saturation that
+    must be moved further than the solver's round-off to lie on the simplex, a value that is
+    not finite or out of range (a negative pressure), or a kernel's refusal of a quantity
+    the surrogate predicted (a pressure, saturation or density beyond a petro-elastic
+    model's range; a mixed one, such as an evanescent wave, when the predicted saturations
+    are suspect, or unclear when they are not). A refusal of the member's own inputs stays
+    the member's failure, a :class:`MemberRefusal`; one of what every member reads alike
+    (the reference pack's arrays, the configuration) is a :class:`ConfigError`. This error
+    is deliberately *not* a :class:`SimulationError`, as
+    :class:`SurrogateDomainError` is not: such a value is the
+    surrogate's artefact, not the member's physics, and dropping the member would bias the
+    ensemble silently. It propagates, and the run stops at its last checkpoint.
+
+    Attributes
+    ----------
+    members
+        The ids of the members whose predicted fields were refused.
+    """
+
+    def __init__(self, message: str, members: tuple[int, ...] = ()) -> None:
+        super().__init__(message)
+        self.members = tuple(members)
+
+    def __reduce__(self) -> tuple[type["SurrogateFieldError"], tuple[str, tuple[int, ...]]]:
         """Pickle with the members (a process executor's workers send it back)."""
         return (type(self), (str(self), self.members))
 

@@ -318,3 +318,22 @@ def test_a_producer_on_a_reservoir_volume_target_produces(tmp_path: Path) -> Non
     assert isinstance(hist, dict)
     assert hist["P1"]["max_reservoir_rate"] == 0.0
     assert hist["P1"]["max_liquid_rate"] == 150.0
+
+
+def test_a_producer_with_a_gas_rate_alone_produces(tmp_path: Path) -> None:
+    """A gas producer (GRAT, item 6 of WCONHIST and WCONPROD) was read as idle, so shut."""
+    template = tmp_path / "deck.mako"
+    template.write_text(
+        "SCHEDULE\n"
+        "WCONHIST\n 'G1' OPEN GRAT 0 0 5000 /\n 'G2' SHUT GRAT 0 0 4000 /\n/\n"
+        "WCONPROD\n 'G3' OPEN GRAT 2* 7000 /\n 'G3' OPEN GRAT 2* 6000 /\n 'P0' OPEN ORAT 0 /\n/\n"
+        "END\n"
+    )
+    summary = schedule_summary(template)
+    producers = summary["producers"]
+    assert isinstance(producers, dict)
+    assert producers["G1"]["max_gas_rate"] == 5000.0
+    assert producers["G3"]["max_gas_rate"] == 7000.0  # the largest
+    assert producers["G3"]["max_liquid_rate"] == 0.0
+    # A shut gas producer stays shut, and one with no rate at all idle.
+    assert summary["shut"] == ["G2", "P0"]

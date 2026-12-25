@@ -13,7 +13,7 @@ import tomllib
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Self, cast
+from typing import Any, ClassVar, Self, cast
 
 import numpy as np
 import pytest
@@ -37,7 +37,7 @@ from apex.domain.surrogate import (
     TrainingDomain,
 )
 from apex.execution.local import SerialExecutor
-from apex.services import composition, identity, surrogates
+from apex.services import composition, identity, surrogates, validation
 from apex.services.plugins import plugin_sections
 from apex.services.policy import named
 from apex.simulation.eclipse_files import EclipseFiles
@@ -431,6 +431,84 @@ def test_an_exact_surrogate_gives_the_simulators_history_match(
         with np.load(files[0]) as exact, np.load(files[1]) as fast:
             np.testing.assert_allclose(fast["predicted"], exact["predicted"], rtol=0, atol=1e-6)
             np.testing.assert_allclose(fast["state"], exact["state"], rtol=0, atol=1e-5)
+
+
+class _Refusing(_Affine):
+    """Gives its fields to its build's members only (``core.surrogates.WorkflowRefuser``)."""
+
+    asked: ClassVar[list[tuple[str, tuple[str, ...]]]] = []
+    lacks: ClassVar[set[str]] = set()
+
+    def refuses_workflow(self, workflow: str, fields: tuple[str, ...]) -> str | None:
+        self.asked.append((workflow, fields))
+        lacks = sorted(self.lacks & set(fields))
+        return f"it has no {lacks[0]} for updated members; use another model" if lacks else None
+
+
+def test_a_model_that_refuses_the_fields_a_match_reads_is_refused_before_any_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In validation and at the start, with the model's own reason.
+
+    The map reads SWAT: a refusal of the PRESSURE the model predicts too does not matter.
+    """
+    monkeypatch.setattr(_Refusing, "asked", [])
+    monkeypatch.setattr(_Refusing, "lacks", {"PRESSURE"})
+    surrogate_models.register("test_refusing_states")(_Refusing)
+    try:
+        _case(tmp_path)
+        build = _build(tmp_path, case=f'fields = ["PRESSURE", "SWAT"]\nfield_times = ["{DATE}"]')
+        build.write_text(build.read_text().replace("test_affine_states", "test_refusing_states"))
+        surrogates.build(build)
+        path = _with_surrogate(tmp_path)
+        accepted = validation.validate_history_match(path)
+        assert accepted.valid, accepted.errors
+        assert _Refusing.asked == [("history_matching", ()), ("history_matching", ("SWAT",))]
+        monkeypatch.setattr(_Refusing, "lacks", {"SWAT"})
+        found = validation.validate_history_match(path)
+        with pytest.raises(ConfigError) as refused:
+            composition.start(path)
+    finally:
+        surrogate_models.remove("test_refusing_states")
+    reason = "cannot serve history matching: it has no SWAT for updated members; use another model"
+    assert not found.valid
+    assert reason in " ".join(found.errors)
+    assert reason in str(refused.value)
+    assert not (tmp_path / "runs" / "fast" / "checkpoints").exists()
+
+
+def test_a_check_asks_the_model_before_any_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A model with fields for its own members only would fail on every member a check draws.
+
+    Refused with its reason, no folder made and nothing recorded against it.
+    """
+    monkeypatch.setattr(_Refusing, "asked", [])
+    monkeypatch.setattr(_Refusing, "lacks", {"SWAT"})
+    surrogate_models.register("test_refusing_states")(_Refusing)
+    try:
+        case = _case(tmp_path)
+        build = _build(tmp_path, case=f'fields = ["PRESSURE", "SWAT"]\nfield_times = ["{DATE}"]')
+        build.write_text(build.read_text().replace("test_affine_states", "test_refusing_states"))
+        model = surrogates.build(build).path / "model" / "surrogate.json"
+        monkeypatch.setattr(_Refusing, "asked", [])
+
+        def ran(*_: object, **__: object) -> None:
+            raise AssertionError("a simulator run")
+
+        with monkeypatch.context() as patched:
+            patched.setattr(surrogates, "run_members", ran)
+            with pytest.raises(ConfigError, match="cannot be checked on new runs: it has no SWAT"):
+                surrogates.check_surrogate(model, case, runs=3, seed=9, min_inside=0.0)
+        assert _Refusing.asked == [("check", ("PRESSURE", "SWAT"))]
+        assert not surrogates.checks_folder(model).exists()
+        assert surrogates.last_check(model) is None
+        monkeypatch.setattr(_Refusing, "lacks", set())
+        found = surrogates.check_surrogate(model, case, runs=3, seed=9, min_inside=0.0)
+        assert found.summary.passed
+    finally:
+        surrogate_models.remove("test_refusing_states")
 
 
 def _regroup(folder: Path, cells: Sequence[int]) -> None:
@@ -1253,7 +1331,7 @@ def test_what_should_have_been_refused_earlier_is_said(
         loader=cast(Any, None), guard=cast(Any, None),
     )  # fmt: skip
     with pytest.raises(ConfigError, match="predicts no state fields"):
-        simulator._derive(MemberInput(member_id=0, state={}), keys)
+        simulator._needs(keys, ())
 
 
 def test_a_plugin_without_fields_is_refused_before_any_run(tmp_path: Path) -> None:

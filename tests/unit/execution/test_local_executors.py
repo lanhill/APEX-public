@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 from numpy.typing import NDArray
 
-from apex.core.errors import ConfigError, SimulationError
+from apex.core.errors import ConfigError, MemberRefusal, SimulationError, SurrogateFieldError
 from apex.core.plugins import executors, simulators
 from apex.core.simulation import MemberFailure, MemberInput
 from apex.domain import DataKey
@@ -236,3 +236,36 @@ def test_a_members_configuration_error_stops_the_run(
     failure: it stops the run with its message, under the process executor too."""
     with pytest.raises(ConfigError, match="no restart at a vintage"):
         executor.run_all(_MisconfiguredMembers(), _members(4), KEYS)
+
+
+class _Refusing:
+    """Refuses member 1's own inputs (a MemberRefusal); stops at member 2 (the surrogate's
+    error, not a SimulationError) when ``stop``."""
+
+    def __init__(self, stop: bool) -> None:
+        self.stop = stop
+
+    def run(self, member: MemberInput, keys: Sequence[DataKey]) -> NDArray[np.float64]:
+        if member.member_id == 1:
+            raise MemberRefusal("member 1: porosity beyond the model's range")
+        if self.stop and member.member_id == 2:
+            raise SurrogateFieldError("member 2: the surrogate's saturations", (2,))
+        return np.zeros(len(keys))
+
+
+@pytest.mark.parametrize("executor", [SerialExecutor(), LocalProcessExecutor(workers=3)])
+def test_a_members_own_refusal_is_marked_and_a_surrogates_error_stops(
+    executor: SerialExecutor | LocalProcessExecutor,
+) -> None:
+    """Across the process boundary too: the refusal comes back as a
+    failure marked ``member_refused`` (the run drops the member); a SurrogateFieldError
+    propagates with its members (the run stops)."""
+    outputs = executor.run_all(_Refusing(stop=False), _members(4), KEYS)
+    failed = outputs[1]
+    assert isinstance(failed, MemberFailure)
+    assert failed.member_refused
+    assert failed.message == "member 1: porosity beyond the model's range"
+    assert not any(isinstance(out, MemberFailure) for i, out in enumerate(outputs) if i != 1)
+    with pytest.raises(SurrogateFieldError) as error:
+        executor.run_all(_Refusing(stop=True), _members(4), KEYS)
+    assert error.value.members == (2,)

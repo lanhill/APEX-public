@@ -83,6 +83,8 @@ class PetroElasticError(GeophysicsModelError):
         How many cells are.
     """
 
+    quantity: str
+
     def __init__(self, quantity: str, cell: int, value: float, count: int, rule: str) -> None:
         self.quantity = quantity
         self.cell = cell
@@ -167,7 +169,12 @@ class PetroElasticModel(Protocol):
       deck contradicts, return what cannot be checked;
     - ``gas``: the gas phase's fluid (``"co2"`` brings CO2STORE's checks);
     - ``uncertain_options``: ``{option: transforms}``, the options a state variable may
-      set per member, each with the transforms that keep it valid.
+      set per member, each with the transforms that keep it valid. On a
+      surrogate's predicted fields a refused ``"porosity"`` or ``"clay volume"`` is taken
+      to depend on the porosity alone (every member's, unless its porosity is its own): a
+      model whose uncertain option moves their valid range (a critical porosity, say)
+      names the refused quantity otherwise (e.g. ``"porosity over critical porosity"``),
+      which counts as depending on both.
     """
 
     #: Whether :attr:`FlowState.densities` must be given.

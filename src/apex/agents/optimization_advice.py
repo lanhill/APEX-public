@@ -1084,7 +1084,10 @@ class OptimizationPlanner:
         errors: list[str] = []
         groups = max(len(proposal.methods), 1) * len(proposal.variants)
         if groups > facts.max_variants:
-            errors.append(f"{groups} methods x variants; at most {facts.max_variants}")
+            errors.append(
+                f"{groups} methods x variants; at most {facts.max_variants} "
+                "([agents.planner] max_variants)"
+            )
         for v in proposal.variants:
             if null_paths(v.patch):
                 errors.append(f"variant {v.name!r} uses null, which a TOML study cannot hold")

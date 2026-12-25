@@ -2472,6 +2472,59 @@ def test_monitor_runs_description_names_logs_only_on_the_users_request(
     assert "otherwise don't mention them" in description
 
 
+def test_plan_studys_description_states_the_limits_in_force(
+    tmp_path: Path, linear_case: CaseFactory
+) -> None:
+    """Issue #318: the model learned of ``max_variants`` only from a refused plan, and the
+    assistant held a plan to the default, not to ``[agents.planner]`` of the service."""
+    _, service, store, assistant = _planning(tmp_path, linear_case, None)
+    chat = store.create("plan").id
+
+    def planner(of: ChatAssistant) -> LocalTool:
+        return {t.name: t for t in of.planning_tools(chat, None)}["plan_study"]
+
+    assert "At most 6 arms (methods x variants)" in planner(assistant).description
+    settings = service.root / "service.toml"
+    settings.write_text(
+        settings.read_text() + "[agents.planner]\nmax_variants = 2\nmax_replicates = 3\n"
+    )
+    limited = ApexService(service.root)
+    tool = planner(ChatAssistant(limited, ChatStore(service.root), None))
+    assert "At most 2 arms" in tool.description
+    assert "the rules choose at most 3," in tool.description
+    # What it says is what a plan is held to: three arms are refused, by the same number.
+    arms = [
+        {"name": f"v{i}", "rationale": "size", "patch": {"prior": {"ensemble_size": 10 + i}}}
+        for i in range(3)
+    ]
+    with pytest.raises(ValueError, match="3 methods x variants; at most 2"):
+        tool.handler(
+            tool.arguments(
+                case="alpha/config.toml", goal="compare the sizes", variants=arms, budget=1000
+            )
+        )
+    # The rules' own plan keeps to it, and replicates of one's own are not capped by theirs.
+    planned = tool.handler(
+        tool.arguments(case="alpha/config.toml", goal="does localization help", budget=5000,
+                       replicates=4)
+    )  # fmt: skip
+    assert len(planned["variants"]) == 2
+    assert planned["replicates"] == 4
+    assert "left out by [agents.planner] max_variants = 2: " in planned["reasoning"]
+    # A method left out is written as the description says, and the plan is accepted.
+    assert "write 'not NAME' in the goal" in tool.description
+    methods = {
+        "esmda": {"name": "esmda", "options": {"inflation": [2.0, 2.0]}},
+        "lm_enrml": {"name": "lm_enrml", "max_iterations": 2},
+    }
+    part = tool.handler(
+        tool.arguments(case="alpha/config.toml", goal="compare esmda and lm_enrml, not gies",
+                       methods=methods, budget=5000, name="first_part")
+    )  # fmt: skip
+    assert set(part["methods"]) == set(methods)
+    assert "reasoning" not in part
+
+
 def test_logs_are_named_only_when_the_user_asks_about_them() -> None:
     """Issue #303 (2026-11-21): asked for "the error against the true model", the answer
     added "You also mentioned logs and warnings": the message got the logs note, and the
@@ -2759,13 +2812,13 @@ def test_the_same_study_under_another_name_keeps_its_one_open_card(
     # The answer does not call the renamed draft one without a card (the review of #296).
     assistant._running[chat.id] = 7
     assert assistant._unproposed_drafts(chat.id, 0, _Turn(7, threading.Event(), [])) == []
-    # A card is judged by its file as launching it would read it: once revised, it no
-    # longer launches the original study, which, planned again, gets a card of its own.
+    # Once revised, the first draft no longer launches the original study: its card is
+    # closed (#319), and the study, planned again, gets a card of its own.
     text = tools["read_draft"].handler(tools["read_draft"].arguments(draft=first))["text"]
     tools["revise_draft"].handler(tools["revise_draft"].arguments(
         draft=first, text=text.replace("baseline", "baseline_b")))  # fmt: skip
     assert propose(plan("third", "Compare the baseline"))["proposal"] != card["proposal"]
-    assert [p.state for p in store.proposals(chat.id)] == ["pending", "pending"]
+    assert [p.state for p in store.proposals(chat.id)] == ["replaced", "pending"]
 
 
 def test_a_failed_revision_leaves_no_file_behind(
@@ -3833,12 +3886,28 @@ def test_a_fallback_answer_names_the_earlier_card(tmp_path: Path, linear_case: C
     assert answer.endswith(_still("the study big (`study_big.toml`, 300 simulator runs)"))
 
 
-def test_a_revised_earlier_draft_is_counted_as_it_is_now(
+def test_an_earlier_draft_the_user_edited_is_counted_as_it_is_now(
     tmp_path: Path, linear_case: CaseFactory
 ) -> None:
-    """The review of #309: the card launches the draft as revised: its runs are counted
-    from the file now, and it is not called a draft without a launch card."""
-    _, assistant, stub, chat_id, shown = _open_card(tmp_path, linear_case, ("big", 3))
+    """The review of #309: the card launches the file as the user edited it, so its runs
+    are counted from the file now; the user's own edit does not close the card (#319)."""
+    store, assistant, stub, chat_id, shown = _open_card(tmp_path, linear_case, ("big", 3))
+    path = tmp_path / f"{shown}/study_big.toml"
+    path.write_text(path.read_text().replace("replicates = 3", "replicates = 5"))
+    stub.replies = [*stub.replies, *_two_cheaper(shown, "Two cards.")]
+
+    answer = assistant.run(chat_id, "Smaller")
+
+    assert _still("the study big (`study_big.toml`, 500 simulator runs)") in answer
+    assert store.proposals(chat_id)[0].state == "pending"
+
+
+def test_a_draft_revised_without_a_new_card_is_named_as_having_none(
+    tmp_path: Path, linear_case: CaseFactory
+) -> None:
+    """#319: the revision closed the draft's card, so the answer says it has none and no
+    longer lists the old card as still open."""
+    store, assistant, stub, chat_id, shown = _open_card(tmp_path, linear_case, ("big", 3))
     draft = f"{shown}/study_big.toml"
     text = (tmp_path / draft).read_text().replace("replicates = 3", "replicates = 5")
     stub.replies = [
@@ -3849,8 +3918,9 @@ def test_a_revised_earlier_draft_is_counted_as_it_is_now(
 
     answer = assistant.run(chat_id, "Five replicates")
 
-    assert answer == "Revised." + _still("the study big (`study_big.toml`, 500 simulator runs)")
-    assert "Saved without a launch card" not in answer
+    assert "Saved without a launch card: `study_big.toml`" in answer
+    assert "Still open from earlier" not in answer
+    assert [p.state for p in store.proposals(chat_id)] == ["replaced"]
 
 
 def test_an_earlier_card_whose_draft_was_deleted_says_so(
@@ -4014,3 +4084,229 @@ def test_kept_metrics_are_not_said_to_be_asked_for_on_the_rules_path(
     text = (tmp_path / second["draft"]).read_text()
     assert "as asked, replicates 2" in text
     assert "kept from the previous draft, metrics normalized_data_mismatch:all" in text
+
+
+FORECASTS = """[study]
+name = "forecast"
+replicates = 1
+[study.cases]
+alpha = "{case}"
+[[study.variants]]
+name = "baseline"
+[[study.predictions]]
+prediction = {{ name = "p", ensembles = ["posterior"], outputs = {{ vectors = ["y"] }} }}
+surrogate = {{ model_file = "{model}" }}
+"""
+
+
+def test_a_drafts_predictions_are_judged_on_the_chat_users_own_runs_and_files(
+    tmp_path: Path, linear_case: CaseFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from apex.core.storage import CatalogueEntry
+    from apex.services import surrogates
+    from apex.services.access import Access, load_access
+    from apex.services.identity import owned_run_id
+
+    case, service, store, assistant = _planning(tmp_path, linear_case, None)
+    composition.start(case.config)
+    (service.root / "ui_access.toml").write_text(
+        '[workspace]\nfolders = ["alpha"]\n[agents]\nnames = ["planner"]\n'
+        '[plugins]\nmethods = ["*"]\nupdate_strategies = ["*"]\nsimulators = ["*"]\n'
+        'executors = ["*"]\npriors = ["*"]\nmetrics = ["*"]\n'
+    )
+    access = Access(load_access(service.root), service.jobs.all_records())
+    read: list[Path] = []
+
+    def load(path: Path, **kwargs: object) -> None:
+        read.append(Path(path))
+        raise ValueError("what the model holds")
+
+    monkeypatch.setattr(surrogates, "load_surrogate", load)
+    draft = case.directory / "forecast.toml"
+    draft.write_text(FORECASTS.format(case=case.config.name, model="model.json"))
+    chats = {o: store.create(o, owner=o).id for o in ("owner", "guest:guest", "ui")}
+    [plan] = service.validate_study(draft).plans
+
+    def errors(owner: str) -> list[str]:
+        found: list[str] = assistant._draft_cost(
+            chats[owner], None if owner == "owner" else access, draft
+        )[1]
+        return found
+
+    def register(run_id: str) -> None:
+        run = case.directory / "runs" / "alpha"
+        service.store.register(CatalogueEntry(run_id, run, "alpha", "2026-01-01T00:00:00", {}))
+
+    register(plan.run_id)  # the owner's
+    assert "what the model holds" in errors("owner")[0]
+    read.clear()
+    assert errors("guest:guest") == errors("ui") == []
+    assert read == []
+    register(owned_run_id(plan.run_id, "guest:guest"))
+    for user in ("guest:guest", "ui"):  # "ui": the default guest's older chats
+        assert "what the model holds" in errors(user)[0]
+    read.clear()
+    draft.write_text(FORECASTS.format(case=case.config.name, model=tmp_path / "secret.json"))
+    for user in ("guest:guest", "ui"):
+        assert "model_file" in errors(user)[0]
+    assert read == []
+
+
+def _card_tools(
+    tmp_path: Path, linear_case: CaseFactory
+) -> tuple[ChatStore, str, dict[str, LocalTool], str]:
+    """#319: a chat with one open card, its tools and the card's draft."""
+    _, _, store, assistant = _planning(tmp_path, linear_case, None)
+    chat = store.create("plan")
+    tools = {t.name: t for t in assistant.planning_tools(chat.id, None)}
+    plan = tools["plan_study"]
+    draft = plan.handler(plan.arguments(
+        case="alpha/config.toml", goal="compare", budget=5000, name="five", replicates=2,
+        replicates_only=True))["draft"]  # fmt: skip
+    propose = tools["propose_action"]
+    first = propose.handler(propose.arguments(draft=draft, summary="launch it"))
+    assert "replaces" not in first  # the draft's first card replaces none
+    return store, chat.id, tools, draft
+
+
+def test_a_revised_draft_closes_its_card_and_the_next_card_says_so(
+    tmp_path: Path, linear_case: CaseFactory
+) -> None:
+    """#319: the assistant had the user discard a card already closed; and until the next
+    proposal the old card launched the revised draft under the old summary and cost."""
+    store, chat_id, tools, draft = _card_tools(tmp_path, linear_case)
+    revise, propose = tools["revise_draft"], tools["propose_action"]
+    text = (tmp_path / draft).read_text()
+    assert "replicates = 2" in text
+
+    # Another spelling of the same draft: its card is still found.
+    four = text.replace("replicates = 2", "replicates = 4")
+    revised = revise.handler(revise.arguments(draft=str(tmp_path / draft), text=four))
+
+    assert draft in revised["closed_card"]
+    assert [p.state for p in store.proposals(chat_id)] == ["replaced"]
+    with pytest.raises(ValueError, match="replaced, not pending"):
+        store.settle(chat_id, 0, "discarded")
+    second = propose.handler(propose.arguments(draft=draft, summary="launch four"))
+    assert "do not ask the user to discard" in second["replaces"]
+    assert [p.state for p in store.proposals(chat_id)] == ["replaced", "pending"]
+
+
+def test_a_draft_planned_again_under_its_name_closes_its_card(
+    tmp_path: Path, linear_case: CaseFactory
+) -> None:
+    store, chat_id, tools, _ = _card_tools(tmp_path, linear_case)
+    plan = tools["plan_study"]
+    again = plan.handler(plan.arguments(
+        case="alpha/config.toml", goal="compare", budget=5000, name="five", replicates=4,
+        replicates_only=True))  # fmt: skip
+    assert "closed_card" in again
+    assert [p.state for p in store.proposals(chat_id)] == ["replaced"]
+
+
+def test_a_revision_that_launches_the_same_or_is_refused_keeps_the_card(
+    tmp_path: Path, linear_case: CaseFactory
+) -> None:
+    store, chat_id, tools, draft = _card_tools(tmp_path, linear_case)
+    revise = tools["revise_draft"]
+    text = (tmp_path / draft).read_text()
+    commented = revise.handler(revise.arguments(draft=draft, text=text + "\n# reviewed\n"))
+    assert "closed_card" not in commented
+    with pytest.raises((ValueError, KeyError), match="nowhere"):
+        revise.handler(revise.arguments(draft=draft, text=text.replace("alpha/", "nowhere/")))
+    assert [p.state for p in store.proposals(chat_id)] == ["pending"]
+
+
+def test_only_the_written_drafts_cards_are_closed(tmp_path: Path) -> None:
+    store = ChatStore(tmp_path)
+    chat, other = store.create("a").id, store.create("b").id
+    for owner, draft in ((chat, "x.toml"), (chat, "y.toml"), (other, "x.toml")):
+        store.add_proposal(owner, "launch_study", draft, "s", {"fingerprint": "old"})
+    assert store.close_outdated(chat, "x.toml", "old") == []
+    assert store.close_outdated(chat, "x.toml", "new") == [0]
+    assert store.close_outdated(chat, "x.toml", "new") == []  # closed once
+    # A card recorded before cards held a fingerprint cannot be shown to be current.
+    store.add_proposal(chat, "launch_study", "z.toml", "s", {})
+    assert store.close_outdated(chat, "z.toml", "new") == [2]
+    assert [p.state for p in store.proposals(chat)] == ["replaced", "pending", "replaced"]
+    assert [p.state for p in store.proposals(other)] == ["pending"]
+
+
+def test_a_study_whose_drafted_case_is_revised_loses_its_card(
+    tmp_path: Path, linear_case: CaseFactory
+) -> None:
+    """The review of #319: a study reads its cases at launch, so a case the assistant
+    drafted and then revised changes what the study's open card launches."""
+    _, _, store, assistant = _planning(tmp_path, linear_case, None)
+    chat = store.create("plan")
+    tools = {t.name: t for t in assistant.planning_tools(chat.id, None)}
+    run, plan, propose = tools["draft_run"], tools["plan_study"], tools["propose_action"]
+
+    def case(seed: int) -> dict[str, Any]:
+        made: dict[str, Any] = run.handler(run.arguments(
+            case="alpha/config.toml", patch={"run": {"seed": seed}}, name="mine"))  # fmt: skip
+        return made
+
+    drafted = case(5)["draft"]
+    study = plan.handler(plan.arguments(case=drafted, goal="compare", budget=5000,
+                                        name="on_mine", replicates_only=True))["draft"]  # fmt: skip
+    propose.handler(propose.arguments(draft=study, summary="launch it"))
+
+    assert "closed_card" not in case(5)  # the same case again
+    assert [p.state for p in store.proposals(chat.id)] == ["pending"]
+    closed = case(6)["closed_card"]
+    assert study in closed  # the study is the one to propose again, not its case
+    assert drafted not in closed
+    assert [p.state for p in store.proposals(chat.id)] == ["replaced"]
+
+
+def test_a_refused_run_draft_keeps_the_earlier_one_and_its_card(
+    tmp_path: Path, linear_case: CaseFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The review of #319: a refused revision deleted the valid draft of the same name."""
+    _, _, store, assistant = _planning(tmp_path, linear_case, None)
+    chat = store.create("plan")
+    tools = {t.name: t for t in assistant.planning_tools(chat.id, None)}
+    run, propose = tools["draft_run"], tools["propose_action"]
+    drafted = run.handler(run.arguments(
+        case="alpha/config.toml", patch={"run": {"seed": 5}}, name="mine"))["draft"]  # fmt: skip
+    propose.handler(propose.arguments(draft=drafted, summary="launch it"))
+    before = (tmp_path / drafted).read_text()
+    states = []
+
+    def refuse(*_: object) -> tuple[None, list[str]]:
+        states.append(store.proposals(chat.id)[0].state)
+        return None, ["refused"]
+
+    monkeypatch.setattr(assistant, "_draft_cost", refuse)
+    with pytest.raises(ValueError, match="refused"):
+        run.handler(run.arguments(
+            case="alpha/config.toml", patch={"run": {"seed": 6}}, name="mine"))  # fmt: skip
+
+    assert states == ["replaced"]  # closed while the file held what the card does not show
+    assert (tmp_path / drafted).read_text() == before
+    assert [p.state for p in store.proposals(chat.id)] == ["pending"]
+
+
+def test_a_launch_submitted_as_its_card_closed_is_still_recorded(tmp_path: Path) -> None:
+    """The review of #319: the job ran, yet its chat neither knew nor followed it."""
+    store = ChatStore(tmp_path)
+    chat = store.create("a").id
+    store.add_proposal(chat, "launch_study", "x.toml", "s", {"fingerprint": "old"})
+    store.close_outdated(chat, "x.toml", "new")
+    assert store.settle(chat, 0, "launched", "j1").job == "j1"
+    with pytest.raises(ValueError, match="launched, not pending"):
+        store.settle(chat, 0, "launched", "j2")
+    store.reopen(chat, [0])  # only a card still closed opens again
+    assert store.proposal(chat, 0).state == "launched"
+
+
+def test_a_comment_on_a_draft_the_user_edited_closes_its_card(
+    tmp_path: Path, linear_case: CaseFactory
+) -> None:
+    store, chat_id, tools, draft = _card_tools(tmp_path, linear_case)
+    text = (tmp_path / draft).read_text().replace("replicates = 2", "replicates = 4")
+    (tmp_path / draft).write_text(text)
+    revise = tools["revise_draft"]
+    assert "closed_card" in revise.handler(revise.arguments(draft=draft, text=text + "# x\n"))
+    assert [p.state for p in store.proposals(chat_id)] == ["replaced"]

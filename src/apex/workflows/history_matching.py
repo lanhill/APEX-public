@@ -396,6 +396,9 @@ class HistoryMatchingWorkflow:
         self._posterior_report: dict[str, Any] | None = None
         # The iteration whose check changed the forecasts' source (a switch or a refit).
         self._source_changed: int | None = None
+        # Whether the method can go on after such a change (as composition's refuse_parts
+        # judges it), for a failed check's advice; set by run().
+        self._can_change_source = True
         # A coarse-corrected surrogate's coarse runs of the last surrogate forecast, by member
         # id, taken at once by the caller (_surrogate_outputs) for the check: a
         # refit repeating the forecast, and its snapshot set, reuse them.
@@ -458,6 +461,9 @@ class HistoryMatchingWorkflow:
         max_steps
             Stop after this many further iterations (the run can be resumed later).
         """
+        self._can_change_source = not getattr(algorithm, "iterative", False) or callable(
+            getattr(algorithm, "rescore_accepted", None)
+        )
         if prior is not None:
             prior = self._check_prior(prior)
             self._save_truth()
@@ -1052,6 +1058,10 @@ class HistoryMatchingWorkflow:
         if surrogate is not None and surrogate.model_error is not None:
             blocks = {k: v for k, v in blocks.items() if k != surrogate.model_error.state_variable}
         properties = blocks if self.property_map.identity else self.property_map.ensemble(blocks)
+        if surrogate is not None:
+            # A geophysical forward model's own variables are not the surrogate's inputs
+            # either, as its simulator strips them.
+            properties = surrogate.active.simulator.model_inputs(properties)
         return {
             name: np.ascontiguousarray(np.asarray(value, dtype=np.float64))
             for name, value in properties.items()
@@ -1062,8 +1072,9 @@ class HistoryMatchingWorkflow:
     ) -> list[NDArray[np.float64] | MemberFailure]:
         """Forecast a request with the surrogate; check it at the check iterations.
 
-        Returns each member's raw forecast (or its failure, only for members the simulator
-        ran), in member order. The sources of an ensemble forecast wait for its record.
+        Returns each member's raw forecast (or its failure: a member the simulator ran, or
+        one the surrogate's path dropped for its own inputs), in member order. The sources
+        of an ensemble forecast wait for its record.
         """
         surrogate = self.surrogate
         assert surrogate is not None
@@ -1095,7 +1106,12 @@ class HistoryMatchingWorkflow:
         if not request.required:
             variance = None
             if surrogate.section.variance_in_errors and SURROGATE in sources:
-                variance = self._surrogate_variance(state, ids, sources)
+                # A dropped member's spread is not the ensemble's.
+                kept = [
+                    "" if isinstance(out, MemberFailure) else source
+                    for out, source in zip(outputs, sources, strict=True)
+                ]
+                variance = self._surrogate_variance(state, ids, kept)
             self._pending_sources[iteration] = (
                 np.array(ids, dtype=np.int64),
                 np.array(sources),
@@ -1174,7 +1190,8 @@ class HistoryMatchingWorkflow:
             With ``outside = "stop"``, if a member lies outside the surrogate's domain; and
             always, if a key or time does.
         WorkflowError
-            If the surrogate fails a member (never a dropped member), or its evaluations
+            If the surrogate fails a member (never a dropped member, unless the member's own
+            inputs were refused: ``MemberFailure.member_refused``), or its evaluations
             would exceed ``max_evaluations``.
         """
         surrogate = self.surrogate
@@ -1242,8 +1259,43 @@ class HistoryMatchingWorkflow:
                 if companion
                 else None,
             )  # fmt: skip
+            surrogate.record_corrections(
+                lambda: self._surrogate_inputs(keep(state[:, inside])), self.raw_observations.keys,
+                iteration, label,
+            )  # fmt: skip
             for column, out in zip(inside, predicted, strict=True):
-                if isinstance(out, MemberFailure):
+                if isinstance(out, MemberFailure) and out.member_refused and label != "ensemble":
+                    # The mean model and an accepted iterate's members must be forecast: no
+                    # member is dropped there, so the run stops, saying why.
+                    who = (
+                        "the mean model"
+                        if out.member_id == MEAN_MODEL_ID
+                        else (f"member {out.member_id}")
+                    )
+                    raise WorkflowError(
+                        f"iteration {iteration}: {who}'s own inputs are refused "
+                        f"({out.message}).\nWhy the run stops: the {label} is forecast whole, "
+                        "never without a member, and a resume would refuse the same. What you "
+                        "can do: check its own inputs against the forward model's "
+                        "range (the state variables' bounds and prior, e.g. the petro-elastic "
+                        "parameters' or the porosity's) and start a new run; a deck run of the "
+                        "same inputs would be refused alike"
+                    )
+                if isinstance(out, MemberFailure) and out.member_refused:
+                    # The member's own inputs refused (its porosity, say), as a deck run of it
+                    # would be: dropped and reported, counted against min_success_fraction
+                    # (the PI, 2026-12-22).
+                    surrogate.refused.append({
+                        "iteration": iteration, "label": label,
+                        "member_id": int(out.member_id), "reason": out.message,
+                    })  # fmt: skip
+                    logger.warning(
+                        "a member's own inputs were refused: the member is dropped",
+                        extra={"event": "surrogate_member_refused", "iteration": iteration,
+                               "label": label, "member_id": out.member_id,
+                               "reason": out.message},
+                    )  # fmt: skip
+                elif isinstance(out, MemberFailure):
                     # Loud: dropping members the surrogate cannot predict would bias the
                     # posterior silently.
                     logger.error(
@@ -1490,7 +1542,12 @@ class HistoryMatchingWorkflow:
         """
         surrogate = self.surrogate
         assert surrogate is not None
-        candidates = [j for j, source in enumerate(sources) if source == SURROGATE]
+        # A member dropped for its own inputs has no prediction to check.
+        candidates = [
+            j
+            for j, source in enumerate(sources)
+            if source == SURROGATE and not isinstance(outputs[j], MemberFailure)
+        ]
         if not candidates:
             logger.info(
                 "nothing to check: no member was forecast by the surrogate",
@@ -1566,9 +1623,21 @@ class HistoryMatchingWorkflow:
                 if exhausted
                 else f'on_check_failure = "{policy}"'
             )
-            # A refit is refused with field responses: the checks save no state fields.
-            responses = surrogate.active.simulator.responses
-            choices = '"simulator"' if responses else '"refit" or "simulator"'
+            choices = check_failure_choices(
+                surrogate,
+                can_change_source=self._can_change_source,
+                # Whatever the policy: a resume with "refit" and none left stops here again.
+                exhausted=len(surrogate.refits) >= surrogate.section.max_refits,
+            )
+            advice = (
+                "Resume it once [surrogate] in its config.json says what "
+                f"to do (on_check_failure = {choices}), or rebuild the surrogate and start a "
+                "new run"
+                if choices
+                else "Its method cannot go on after a change of the forecasts' source, so "
+                "neither a refit nor the simulator can take over: rebuild the surrogate and "
+                "start a new run"
+            )
             logger.error(
                 "surrogate check failed",
                 extra={"event": "surrogate_check_failed", "iteration": iteration,
@@ -1577,8 +1646,7 @@ class HistoryMatchingWorkflow:
             raise SurrogateCheckFailed(
                 f"iteration {iteration}: the surrogate fails its check against the simulator "
                 f"({'; '.join(problems)}); the run stops before the update ({reason}), at "
-                "its last checkpoint. Resume it once [surrogate] in its config.json says what "
-                f"to do (on_check_failure = {choices}), or rebuild the surrogate"
+                f"its last checkpoint. {advice}"
             )
         if policy == "refit":
             model_keys = surrogate.active.model.keys
@@ -1612,11 +1680,15 @@ class HistoryMatchingWorkflow:
             self._source_changed = iteration
             done = {j: out for j, (out, s) in enumerate(zip(outputs, sources, strict=True))
                     if s == SIMULATOR}  # fmt: skip
+            # The refit predicts this forecast again: its refused members are refused anew.
+            surrogate.forget_refusals(iteration, label)
             return self._surrogate_members(
                 state, member_ids, iteration, label, simulated=done, coarse=coarse
             )
         surrogate.switched_at = iteration
         self._source_changed = iteration
+        # The simulator forecasts this iteration's members again, refused ones too.
+        surrogate.forget_refusals(iteration, label)
         logger.warning(
             "the surrogate failed its check: the rest of the run uses the simulator",
             extra={"event": "surrogate_switched", "iteration": iteration, "errors": errors},
@@ -2119,6 +2191,11 @@ class HistoryMatchingWorkflow:
         if self.surrogate.section.outside == "surrogate":
             # Member forecasts outside the domain (each forecast counts: trials, repeats).
             report["extrapolated"] = self.surrogate.extrapolated
+        if self.surrogate.refused:
+            # Members dropped because their own inputs were refused (each forecast counts).
+            report["member_refusals"] = [dict(r) for r in self.surrogate.refused]
+        # What the model's own limits changed in its predicted fields (absent without limits).
+        report |= self.surrogate.corrections_report(self.raw_observations.keys)
         report["sources"] = {
             str(h["iteration"]): h.get("forecast_source", SIMULATOR)
             for h in self.run_dir.history_dicts()
@@ -2324,15 +2401,28 @@ class HistoryMatchingWorkflow:
                     "reason": failure.message,
                     "transient": failure.transient,
                     "attempts": failure.attempts,
+                    # Only when true: other runs' events keep their bytes.
+                    **({"member_refused": True} if failure.member_refused else {}),
                 },
             )
         ok = np.array([not isinstance(out, MemberFailure) for out in outputs])
         n_ok, n_total = int(ok.sum()), len(outputs)
         if n_ok < max(2, self.min_success_fraction * n_total):
+            refused = sum(failure.member_refused for failure in failures)
+            predicts = self.surrogate is not None and self.surrogate.switched_at is None
+            hint = (
+                f". {refused} of them were dropped because their own inputs were refused; if "
+                "the reasons are the same (the member_failed events), check what the members "
+                "share: the prior and bounds of the state variables they come from, "
+                + ("the [geophysics] options and the surrogate's reference pack"
+                   if predicts else "and the [geophysics] options")
+                if refused
+                else ""
+            )  # fmt: skip
             raise WorkflowError(
                 f"iteration {iteration}: only {n_ok} of {n_total} members simulated successfully "
                 f"(minimum fraction {self.min_success_fraction}); first failure: "
-                f"{failures[0].message if failures else 'n/a'}"
+                f"{failures[0].message if failures else 'n/a'}{hint}"
             )
         predicted = np.column_stack([out for out in outputs if not isinstance(out, MemberFailure)])
         if self._transformed_remotely:
@@ -2990,6 +3080,26 @@ def run_status(result: HistoryMatchResult) -> str:
     return "complete" if result.complete else "stopped (resume to continue)"
 
 
+def check_failure_choices(
+    surrogate: SurrogateForecasting, *, can_change_source: bool = True, exhausted: bool = False
+) -> str:
+    """Return the ``on_check_failure`` policies a stopped surrogate run may resume with.
+
+    Only those the composition accepts: not ``"refit"`` when it is refused for this run
+    (``SurrogateForecasting.refit_refused``: data computed from the predicted fields, model
+    error, data transforms, a model without snapshots, ...), and none (``""``) for an
+    iterative method that cannot rescore its accepted iterate by a new source
+    (``can_change_source``). ``exhausted``: the run has no refit left (``max_refits``, used
+    up or 0), so another needs a larger one.
+    """
+    if not can_change_source:
+        return ""
+    if surrogate.refit_refused:
+        return '"simulator"'
+    refit = '"refit" with a larger max_refits' if exhausted else '"refit"'
+    return f'{refit} or "simulator"'
+
+
 def _progress_of(algorithm: EnsembleAlgorithm) -> IterationProgress | None:
     # Optional: algorithms without ``progress`` still run, without a budget.
     progress = getattr(algorithm, "progress", None)
@@ -2997,7 +3107,7 @@ def _progress_of(algorithm: EnsembleAlgorithm) -> IterationProgress | None:
 
 
 def _values(output: NDArray[np.float64] | MemberFailure) -> NDArray[np.float64]:
-    """Return a member's forecast; a failure here is a bug (a surrogate member never fails)."""
+    """Return a member's forecast; a failure here is a bug (only succeeded members get here)."""
     if isinstance(output, MemberFailure):
         raise WorkflowError(f"member {output.member_id} has no forecast: {output.message}")
     return output

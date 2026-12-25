@@ -18,6 +18,7 @@ import os
 import re
 import sys
 import tomllib
+import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
@@ -79,6 +80,7 @@ from apex.algorithms.geophysics import (
 from apex.core.case_state import CaseStateReaderFactory, StateWriter, WellLayout, WellLimits
 from apex.core.diagnostics import DiagnosticsPlan
 from apex.core.errors import (
+    ApexError,
     ConfigError,
     PluginError,
     RunStopped,
@@ -86,7 +88,9 @@ from apex.core.errors import (
     WorkflowError,
     validation_problems,
 )
+from apex.core.geophysics import SurveyContext
 from apex.core.metrics import PerformanceMetric
+from apex.core.options import Role, map_strings
 from apex.core.plugins import (
     case_state_readers,
     data_transforms,
@@ -148,6 +152,7 @@ from apex.simulation.deck import (
     restart_schedule,
     template_report_dates,
 )
+from apex.simulation.eclipse_files import UNIT_SYSTEMS as DECK_UNIT_SYSTEMS
 from apex.simulation.geophysics import GeophysicsSimulator, Grid
 from apex.simulation.model_error import ModelErrorSimulator
 from apex.simulation.state_fields import StateResponseModel
@@ -612,7 +617,7 @@ def forecast_stack(
             # the deck's output; the rest (what the text cannot confirm, aliasing) is
             # logged and planned.
             unconfirmed = [
-                *geophysics_restart_warnings(config),
+                *geophysics_restart_warnings(config, geophysics),
                 *geophysics_deck_warnings(config, geophysics),
                 *geophysics.warnings(),
             ]
@@ -869,12 +874,15 @@ def build_run(
     progress: ProgressReporter | None = None,
     *,
     surrogate: bool = True,
+    may_refit: bool = True,
 ) -> Run:
     """Build the workflow and method a configuration describes.
 
     ``progress`` receives the run's progress; by default nothing is shown.
     ``surrogate = False`` leaves ``[surrogate]`` out: for reading a run's results
     (figures, predictions, reports), which needs neither its model nor its refusals.
+    ``may_refit = False``: the run is complete or forecast by the simulator from now on, so
+    its surrogate is not refused for what a refit would lack.
 
     Raises
     ------
@@ -943,6 +951,7 @@ def build_run(
             forecasting = surrogates.surrogate_forecasting(
                 config, observations, surrogates.stack_provenance(config, stack.simulator),
                 layout=layout, executor=executor, model_error=stack.model_error,
+                geophysics_model=stack.geophysics, may_refit=may_refit,
             )  # fmt: skip
             if forecasting.step_dates is not None and isinstance(
                 stack.simulator, ModelErrorSimulator
@@ -1242,8 +1251,10 @@ def _resolve_geophysics(
         pressure = pressure.model_copy(update={"file": resolve(pressure.file)})
     data = []
     for datum in section.data:
-        options: AVOOptions | GravityOptions | DisplacementOptions
-        if isinstance(datum.options, AVOOptions):
+        options: AVOOptions | GravityOptions | DisplacementOptions | dict[str, Any]
+        if isinstance(datum.options, dict):
+            options = _resolve_survey_options(datum.kind, datum.options, resolve)
+        elif isinstance(datum.options, AVOOptions):
             wavelet = datum.options.wavelet
             if isinstance(wavelet, FileWaveletSection):
                 wavelet = wavelet.model_copy(update={"file": resolve(wavelet.file)})
@@ -1268,6 +1279,52 @@ def _resolve_geophysics(
             "data": data,
         }
     )
+
+
+def _survey_roles(kind: str) -> dict[str, Role | None]:
+    """Return a registered survey kind's option declarations (none for an unknown kind)."""
+    from apex.services.plugins import option_roles  # imports this module
+
+    try:
+        return option_roles("geophysical_surveys", kind)
+    except PluginError:
+        return {}  # an unknown kind: validation names it
+
+
+#: The declared kinds of a registered survey's options that name files or folders.
+_FILE_ROLES = frozenset({"input", "code", "output"})
+
+
+def _resolve_survey_options(
+    kind: str, options: Mapping[str, Any], resolve: Callable[[Path], Path]
+) -> dict[str, Any]:
+    """Return a registered survey kind's options with their paths resolved.
+
+    By the options' declarations, nested tables by their :func:`~apex.core.options.mapping`
+    keys; an undeclared option by its name's suffix, as every plugin's.
+    """
+
+    def change(key: str, text: str, role: Role | None) -> str:
+        if role is None:
+            return str(resolve(Path(text))) if key.endswith(PATH_OPTION_SUFFIXES) else text
+        return str(resolve(Path(text))) if role.kind in _FILE_ROLES else text
+
+    return map_strings(options, _survey_roles(kind), change)
+
+
+def _survey_files(kind: str, options: Mapping[str, Any]) -> dict[str, Path]:
+    """Return the files a registered survey kind's options name that a run reads, by key."""
+    found: dict[str, Path] = {}
+
+    def change(key: str, text: str, role: Role | None) -> str:
+        if (role is None and key.endswith(PATH_OPTION_SUFFIXES)) or (
+            role is not None and role.kind in ("input", "code")
+        ):
+            found[key] = Path(text)
+        return text
+
+    map_strings(options, _survey_roles(kind), change)
+    return found
 
 
 def build_geophysics(config: HistoryMatchConfig) -> GeophysicsModel | None:
@@ -1728,11 +1785,15 @@ def _check_field_size(config: HistoryMatchConfig, model: GeophysicsModel) -> Non
         )
 
 
-def geophysics_restart_warnings(config: HistoryMatchConfig) -> list[str]:
+def geophysics_restart_warnings(
+    config: HistoryMatchConfig, model: GeophysicsModel | None = None
+) -> list[str]:
     """Check from the deck's text that it writes a restart at every vintage.
 
     Returns warnings when the text cannot tell (template expressions, Mako lines, unread
-    includes); the run's own restart files decide then.
+    includes); the run's own restart files decide then. With the built ``model``, the
+    dates are its surveys' (each vintage's :meth:`~apex.core.geophysics.Survey.times_needed`,
+    registered kinds' too); without it, the configuration's vintages and baselines.
 
     Raises
     ------
@@ -1742,11 +1803,17 @@ def geophysics_restart_warnings(config: HistoryMatchConfig) -> list[str]:
     section = config.geophysics
     if section is None:
         return []
-    # A difference's baseline is read from its restart as the vintages are.
-    vintages = sorted(
-        {date.fromisoformat(v) for d in section.data for v in d.vintages}
-        | {date.fromisoformat(b) for d in section.data if (b := d.baseline()) is not None}
-    )
+    if model is not None:
+        vintages = sorted(
+            {t for survey in model.surveys for v in survey.vintages
+             for t in survey.times_needed(v)}
+        )  # fmt: skip
+    else:
+        # A difference's baseline is read from its restart as the vintages are.
+        vintages = sorted(
+            {date.fromisoformat(v) for d in section.data for v in d.vintages}
+            | {date.fromisoformat(b) for d in section.data if (b := d.baseline()) is not None}
+        )
     return _restart_warnings(config, "[geophysics]", vintages, "vintage")
 
 
@@ -1871,13 +1938,24 @@ def geophysics_deck_warnings(config: HistoryMatchConfig, model: GeophysicsModel)
             "which Eclipse keeps only the last of separate restarts) cannot be told"
         )
     found = {"DEN": contents.densities, "RPORV": contents.pore_volumes}
-    for mnemonic, reason in model.restart_needs().items():
-        if found[mnemonic] is False:
+    context = SurveyContext(
+        phases=None if contents.phases is None else tuple(
+            p for p in ("oil", "water", "gas") if p in contents.phases
+        ),
+        units=next((u for u in DECK_UNIT_SYSTEMS.values() if u.name == contents.units), None),
+    )  # fmt: skip
+    for mnemonic, reason in model.restart_needs(context).items():
+        # Another mnemonic (a registered survey's) is confirmed when a literal RPTRST lists
+        # it; else it is left to the run's restarts, as a templated one is: a restart array
+        # need not be an RPTRST mnemonic, so its absence from the text refuses nothing.
+        if mnemonic not in found and mnemonic in contents.restart_mnemonics:
+            continue
+        if found.get(mnemonic) is False:
             raise ConfigError(
                 f"[geophysics] {reason} needs {mnemonic} in the restarts, but no RPTRST asks "
                 f"for it; add it (e.g. RPTRST BASIC=2 {mnemonic} /)"
             )
-        if found[mnemonic] is None:
+        if found.get(mnemonic) is None:
             warnings.append(
                 f"[geophysics] {reason} needs {mnemonic} in the restarts (RPTRST), which the "
                 "deck's text cannot confirm; the run's restarts decide"
@@ -2838,9 +2916,12 @@ def start_built(
         run.run_dir.initialise(config_text=snapshot_text(run.config))
         _stop_if_asked(run.run_dir, stopped)
         configure_logging(run.run_dir.path)
+        _log_surrogate_notes(run)
         write_run_provenance(run, resumed=False)
         try:
-            result = run.execute(draw_prior(run) if prior is None else prior, max_steps)
+            ensemble = draw_prior(run) if prior is None else prior
+            _judge_prior(run, ensemble)
+            result = run.execute(ensemble, max_steps)
         except RunStopped:
             # Stopped before its first checkpoint (while it waited for a verified
             # copy): it is started again, and its stop must not stop that start.
@@ -2853,6 +2934,67 @@ def start_built(
         _write_summary(run, result)
         collect_updates(run.config)
     return result
+
+
+def _log_surrogate_notes(run: Run) -> None:
+    """Log what composition said of the surrogate's inputs, now that the run has its log."""
+    surrogate = run.workflow.surrogate
+    for note in () if surrogate is None else surrogate.notes:
+        logger.warning(note, extra={"event": "surrogate_inputs"})
+
+
+def _judge_prior(run: Run, prior: np.ndarray) -> None:
+    """Hold the run's prior to the inputs its surrogate's build kept at one value, if any.
+
+    Raises
+    ------
+    ConfigError
+        If the prior varies one.
+    """
+    surrogate = run.workflow.surrogate
+    if surrogate is None or surrogate.held_inputs is None:
+        return
+    for note in surrogate.held_inputs.judge(prior):
+        logger.warning(note, extra={"event": "surrogate_inputs"})
+
+
+def _judge_stored_prior(run: Run) -> None:
+    """Do :func:`_judge_prior` on the prior a run in progress was started from.
+
+    Raises
+    ------
+    ConfigError
+        If it varies such an input: a run started before this was checked.
+    """
+    surrogate = run.workflow.surrogate
+    if surrogate is None or surrogate.held_inputs is None:
+        return
+    try:
+        prior = run.run_dir.load_arrays("iter_0")["state"]
+    except (ApexError, OSError, KeyError, ValueError, zipfile.BadZipFile) as error:
+        logger.warning(
+            "the run's prior cannot be read, so whether it varies an input the surrogate's "
+            f"build held at one value cannot be told: {type(error).__name__}: {error}",
+            extra={"event": "surrogate_inputs"},
+        )
+        return
+    _judge_prior(run, prior)
+
+
+def undrawn_priors(config: HistoryMatchConfig) -> dict[str, str]:
+    """Return ``{variable: generator}`` of those a validation must not draw.
+
+    Those whose generator does not say it may (``drawn_in_validation``,
+    :class:`~apex.core.simulation.PriorGenerator`): it may start programs, replace a run's
+    files or take long.
+    """
+    found = {}
+    grouped = {v: g.name for g in config.prior.groups.values() for v in g.variables}
+    for variable in config.state.variables:
+        name = grouped.get(variable.name) or config.prior.generator_for(variable.name).name
+        if not getattr(priors.factory(name), "drawn_in_validation", False):
+            found[variable.name] = name
+    return found
 
 
 def resume(
@@ -2885,14 +3027,20 @@ def resume(
             "first step did; start it again from its configuration"
         )
     config = snapshot_config(run_dir)
-    run = build_run(config, progress)
+    saved = run_dir.read_state()
+    # A complete run only returns its result, and one the simulator took over has no more
+    # surrogate checks: neither refits, so neither is refused for it.
+    switched = (saved.get("surrogate") or {}).get("switched_at") is not None
+    run = build_run(config, progress, may_refit=not (switched or _completed(run_dir, saved)))
     # Before anything is written: a run that another process is continuing stays its own.
     with exclusive(run_dir.path):
         run_dir.clear_stop()
         _stop_if_asked(run_dir, stopped)
         configure_logging(run.run_dir.path)
+        _log_surrogate_notes(run)
         write_run_provenance(run, resumed=True)
         try:
+            _judge_stored_prior(run)
             result = run.execute(None, max_steps)
         except RunStopped:
             raise
@@ -2902,6 +3050,17 @@ def resume(
         _write_summary(run, result)
         collect_updates(run.config)
     return result
+
+
+def _completed(run_dir: RunDirectory, saved: Mapping[str, Any]) -> bool:
+    """Whether a run ended: its resume state is gone, or (kept) its summary says so."""
+    if saved.get("resume_state") == "removed":
+        return True
+    try:
+        summary = json.loads((run_dir.path / "summary.json").read_text())
+    except (OSError, ValueError):  # none yet, or cut short: not known to have ended
+        return False
+    return isinstance(summary, dict) and summary.get("complete") is True
 
 
 def _log_failure(error: BaseException) -> None:
@@ -2949,6 +3108,10 @@ def _input_files(config: HistoryMatchConfig) -> dict[str, Path]:
             files["geophysics.overburden_pressure"] = pressure.file
         for datum in config.geophysics.data:
             name = f"geophysics.{datum.datatype}"
+            if isinstance(datum.options, dict):  # a registered kind's, by its declarations
+                for key, path in _survey_files(datum.kind, datum.options).items():
+                    files[f"{name}.{key}"] = path
+                continue
             if isinstance(datum.options, AVOOptions):
                 if isinstance(datum.options.wavelet, FileWaveletSection):
                     files[f"{name}.wavelet"] = datum.options.wavelet.file

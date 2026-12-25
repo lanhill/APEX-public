@@ -70,7 +70,8 @@ def declaring(monkeypatch: pytest.MonkeyPatch) -> None:
 def _with_geophysics(monkeypatch: pytest.MonkeyPatch, model: _Geophysics) -> None:
     monkeypatch.setattr(composition, "build_geophysics", lambda config: model)
     monkeypatch.setattr(composition, "GeophysicsSimulator", lambda simulator, model: simulator)
-    monkeypatch.setattr(composition, "geophysics_restart_warnings", lambda config: [])
+    # The restart check takes the built model's surveys' dates.
+    monkeypatch.setattr(composition, "geophysics_restart_warnings", lambda config, model: [])
     monkeypatch.setattr(composition, "geophysics_deck_warnings", lambda config, model: [])
 
 

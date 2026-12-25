@@ -23,7 +23,12 @@ from apex.algorithms.surrogates.designs import repeated_columns
 from apex.cli.main import app
 from apex.core.errors import ConfigError, WorkflowError
 from apex.core.plugins import surrogate_models
-from apex.core.surrogates import SurrogateInputs, SurrogateModel, SurrogateParts
+from apex.core.surrogates import (
+    SurrogateCapabilities,
+    SurrogateInputs,
+    SurrogateModel,
+    SurrogateParts,
+)
 from apex.domain.observations import DataKey
 from apex.domain.surrogate import SnapshotReference, SnapshotSet, SurrogateCheckSummary
 from apex.services import composition, surrogates
@@ -1334,10 +1339,30 @@ def test_a_model_that_trains_on_coarse_runs_is_not_refitted_in_a_run() -> None:
     from types import SimpleNamespace
 
     config = SimpleNamespace(surrogate=SimpleNamespace(on_check_failure="refit"))
-    model = SimpleNamespace(model=_CoarseTrained(), manifest=None, path=Path("model.json"))
+    model = SimpleNamespace(model=_CoarseTrained(), manifest=None, path=Path("model.json"),
+                            domain=SimpleNamespace(fields={}))  # fmt: skip
     with pytest.raises(ConfigError, match="trains on coarse runs, which a run does not make"):
         surrogates.refuse_model(cast(Any, config), cast(Any, model), cast(Any, None),
                                 cast(Any, None))  # fmt: skip
+
+
+def test_a_model_fitted_on_fields_is_not_refitted_in_a_run_unless_it_says_it_can() -> None:
+    """A run's checks save no state fields, so the refit would fail once they are spent; a
+    plugin that fits without them says so. Neither rule touches a model without fields."""
+    from types import SimpleNamespace
+
+    def refused(fields: tuple[str, ...], **declared: bool) -> list[str]:
+        model = SimpleNamespace(
+            model=SimpleNamespace(**declared), manifest=None, path=Path("model.json"),
+            domain=SimpleNamespace(fields=fields),
+        )  # fmt: skip
+        section = SimpleNamespace(check_members=5)
+        return surrogates._model_refit_refusals(cast(Any, section), cast(Any, model))
+
+    (reason,) = refused(("PRESSURE",))
+    assert "was fitted on state fields, which a run's checks do not save" in reason
+    assert refused(("PRESSURE",), refits_without_fields=True) == []
+    assert refused(()) == []
 
 
 @pytest.mark.usefixtures("_coarse_plugin")
@@ -1673,6 +1698,41 @@ def test_what_state_fields_refuse(tmp_path: Path) -> None:
     bad.write_text(path.read_text().replace('field_times = ["1", "2"]\n', ""))
     with pytest.raises(ConfigError, match="field_times"):
         surrogates.load_surrogate_config(bad)
+
+
+class _NarrowedFields(_AffineFields):
+    """Has ``predict_fields``, but says of itself that its options leave the fields out."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.capabilities = SurrogateCapabilities(
+            inputs=frozenset({"state"}), outputs=frozenset({"responses"})
+        )
+
+
+def test_a_model_whose_options_leave_out_the_fields_is_refused_before_the_runs(
+    tmp_path: Path,
+) -> None:
+    """The plan and the build ask the instance; the folder stays free, a bank is still made."""
+    surrogate_models.register("test_narrowed_fields")(_NarrowedFields)
+    try:
+        _field_case(tmp_path)
+        path = write_build(tmp_path, name="narrowed")
+        path.write_text(
+            path.read_text()
+            .replace('model = "test_affine_build"', 'model = "test_narrowed_fields"')
+            .replace('config_file = "case.toml"', f'config_file = "case.toml"\n{FIELDS}')
+        )
+        with pytest.raises(ConfigError, match=r"predicts no fields with its \[surrogate\] options"):
+            surrogates.build(path)
+        with pytest.raises(ConfigError, match=r"predicts no fields with its \[surrogate\] options"):
+            surrogates.plan_build(surrogates.load_surrogate_config(path))
+        assert not list(tmp_path.rglob("config.json"))  # no folder claimed, no run made
+        bank = surrogates.build(path, runs_only=True).summary
+        assert bank.runs_only
+        assert bank.pending == 0
+    finally:
+        surrogate_models.remove("test_narrowed_fields")
 
 
 FILE_DESIGN = 'plan = "file"\ntraining = 30\nheld_out = 10\nensemble_file = "{}"'

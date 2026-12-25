@@ -192,6 +192,9 @@ class IidGaussianPrior:
         Standard deviation, positive.
     """
 
+    #: Its draw only computes, quickly for a few thousand values (``PriorGenerator``).
+    drawn_in_validation = True
+
     def __init__(self, mean: ArrayLike = 0.0, std: float = 1.0) -> None:
         if std <= 0:
             raise ValueError(f"std must be positive, got {std}")
@@ -258,6 +261,9 @@ class GaussianFieldPrior:
         model) are honoured too, with the field swinging far outside the prior: that is
         logged as a warning, not refused (the geomodeler refuses such data).
     """
+
+    #: Its draw only computes, quickly for a few thousand values (``PriorGenerator``).
+    drawn_in_validation = True
 
     def __init__(
         self,

@@ -4,11 +4,13 @@
 case-study runner and notebooks may too.
 """
 
+import functools
 import hashlib
 import json
 import logging
 import os
 import tomllib
+import zipfile
 from collections.abc import Callable, Collection, Mapping
 from pathlib import Path
 from typing import Any
@@ -52,7 +54,11 @@ from apex.storage import provenance
 from apex.storage.forecast_state import write_forecast_state
 from apex.storage.inputs import read_observation_section
 from apex.storage.locks import LOCK_FILE, exclusive
-from apex.storage.prediction_directory import FORECAST_STATE_PREFIX, PredictionDirectory
+from apex.storage.prediction_directory import (
+    FORECAST_STATE_PREFIX,
+    MEAN_MODEL_ID,
+    PredictionDirectory,
+)
 from apex.storage.run_directory import SURROGATE, RunDirectory
 from apex.storage.run_results import RunResults
 from apex.workflows.parameterization import PropertyMap, parameterized
@@ -342,6 +348,13 @@ def _residuals(iterate: Any, observations: ObservationSet, iteration: int) -> np
     return residual
 
 
+def _iteration(name: str, results: RunResults) -> int:
+    """Return the iterate an ensemble's name means: ``posterior``, ``prior``, ``iteration:<k>``."""
+    if name == "posterior":
+        return results.posterior_iteration
+    return 0 if name == "prior" else int(name.split(":")[1])
+
+
 def _ensembles(
     config: PredictionConfig, run_config: HistoryMatchConfig, results: RunResults
 ) -> tuple[list[EnsembleInput], np.ndarray | None]:
@@ -360,12 +373,7 @@ def _ensembles(
                 )
             truth = results.layout.stack({k: v[:, None] for k, v in true_model.items()})[:, 0]
             continue
-        if name == "posterior":
-            iteration = results.posterior_iteration
-        elif name == "prior":
-            iteration = 0
-        else:
-            iteration = int(name.split(":")[1])
+        iteration = _iteration(name, results)
         try:
             iterate = results.iterate(iteration)
         except FileNotFoundError as error:
@@ -676,7 +684,7 @@ def _predict(
             tuple(section.outputs.vectors), None if times == "report" else tuple(times)
         )
         controls = _scenario(config, base, simulator_config, property_map, layout)
-        surrogate = None
+        surrogate, unsure = None, []
         if config.surrogate is not None:
             # The members (not the truth) by a fitted model, its keys the axis.
             from apex.services import surrogates
@@ -690,6 +698,11 @@ def _predict(
                 )  # fmt: skip
             except (TypeError, ValueError, PluginError) as error:
                 raise ConfigError(f"invalid prediction [surrogate]: {error}") from error
+            unsure = _judge_ensembles(
+                config, run_config, layout,
+                {e.name: functools.partial(np.asarray, e.state) for e in ensembles},
+                identity=surrogate.identity,
+            )  # fmt: skip
         directory = PredictionDirectory(section.output_dir)
         directory.open(
             forecast_state=state_file,
@@ -714,6 +727,8 @@ def _predict(
     if stopped is not None and stopped():
         (directory.path / "stop_requested").write_text("stop at the next checkpoint\n")
     composition.configure_logging(directory.path)
+    for note in unsure:
+        logger.warning(note, extra={"event": "surrogate_inputs"})
     directory.write_json(
         "provenance",
         provenance.collect(
@@ -908,7 +923,148 @@ def _check_model_error_restarts(simulator: PluginSection, name: str) -> None:
     logger.warning("%s, as far as its text tells (%s)", message, "; ".join(schedule.unresolved[:3]))
 
 
-def check_prediction(config: PredictionConfig) -> None:
+def _is_finished(config: PredictionConfig) -> bool:
+    """Whether the prediction's folder holds this one with every member's forecast saved.
+
+    Starting it again then forecasts nothing with the surrogate. ``complete`` alone does not
+    say so: a member that failed, or whose file is gone, is forecast at the next start.
+    """
+    section = config.prediction
+    assert section.output_dir is not None
+    directory = PredictionDirectory(section.output_dir)
+    try:
+        state = json.loads((directory.path / "state.json").read_text())
+        written = (directory.path / "config.json").read_text()
+        if state.get("complete") is not True or written != config.model_dump_json(indent=2):
+            return False
+        for name in section.ensembles:
+            if name == "truth":
+                continue
+            forecast = directory.load_forecast(name)
+            needed = [(name, int(m)) for m in forecast.member_ids]
+            if section.include_mean_model:
+                needed.append((f"{name}:mean", MEAN_MODEL_ID))
+            if forecast.failed_member_ids.size or not all(
+                directory.member_file(*member).is_file() for member in needed
+            ):
+                return False
+    except (OSError, EOFError, KeyError, ValueError, AttributeError, zipfile.BadZipFile):
+        return False
+    return True
+
+
+def _refuse_other_model(config: PredictionConfig) -> None:
+    """Refuse a finished prediction whose model is not the one that made it, as its start does.
+
+    Raises
+    ------
+    ConfigError
+        If the model is missing or damaged, or its identity is not the recorded one.
+    """
+    from apex.services import surrogates
+
+    assert config.surrogate is not None
+    folder = config.prediction.output_dir
+    assert folder is not None
+    try:
+        found = surrogates.active_model(Path(config.surrogate.model_file)).identity
+    except (OSError, TypeError, ValueError, KeyError, PluginError) as error:
+        raise ConfigError(f"invalid prediction [surrogate]: {error}") from error
+    try:
+        made = json.loads((folder / "provenance.json").read_text())["surrogate"]["identity"]
+    except (OSError, KeyError, TypeError, ValueError):
+        return  # not known: the start compares its own record
+    if made != found:
+        raise ConfigError(
+            f"the prediction {folder} is finished, with another surrogate than "
+            f"{config.surrogate.model_file} is now (it was built again): give this prediction "
+            "another name"
+        )
+
+
+def _judge_ensembles(
+    config: PredictionConfig,
+    run: HistoryMatchConfig,
+    layout: StateLayout,
+    states: Mapping[str, Callable[[], np.ndarray]],
+    *,
+    identity: str | None = None,
+) -> list[str]:
+    """Refuse ensembles that vary what the prediction's surrogate never learnt.
+
+    ``states`` gives each ensemble the surrogate forecasts,
+    ``(n_state, members)``, read only if the build held an input at one value. The truth is
+    never among them: the simulator forecasts it. A prediction
+    with nothing left to forecast is not judged (:func:`_is_finished`).
+
+    Returns
+    -------
+    list[str]
+        What is to be warned of.
+
+    Raises
+    ------
+    ConfigError
+        Naming the variables, and what to do.
+    """
+    from apex.services import surrogates
+
+    assert config.surrogate is not None
+    if _is_finished(config):
+        if identity is None:  # a start has loaded the model, and compares it itself
+            _refuse_other_model(config)
+        return []
+    try:
+        notes, held = surrogates.refuse_unlearnt_prediction(
+            run, Path(config.surrogate.model_file), layout, identity
+        )
+    except (OSError, TypeError, ValueError, KeyError, PluginError) as error:
+        raise ConfigError(f"invalid prediction [surrogate]: {error}") from error
+    if held is None:
+        return notes
+    for name, state in states.items():
+        judged = held.of(name)
+        try:
+            values = state()
+        except (ApexError, OSError, EOFError, KeyError, ValueError, zipfile.BadZipFile) as error:
+            notes.append(judged.unknown(str(error)))
+            continue
+        notes += judged.judge(values)
+    return notes
+
+
+def _judge_stored_ensembles(
+    config: PredictionConfig, run: HistoryMatchConfig, layout: StateLayout
+) -> list[str]:
+    """Do :func:`_judge_ensembles` for a validation: small stored ensembles are read.
+
+    What cannot be read yet, or is large (``surrogates.VALIDATION_READ_BYTES``), is left to
+    the prediction's start, which is said.
+    """
+    from apex.services import surrogates
+
+    later = "the prediction's start will tell, before its first forecast, and refuse it if so"
+    folder = RunDirectory(config.prediction.run_dir)
+    left = surrogates.VALIDATION_READ_BYTES
+
+    def state(name: str) -> np.ndarray:
+        nonlocal left
+        try:
+            iteration = _iteration(name, RunResults(folder.path, layout))
+            size = (folder.checkpoints / f"iter_{iteration}.npz").stat().st_size
+            if size <= left:
+                left -= size
+                values: np.ndarray = folder.load_arrays(f"iter_{iteration}")["state"]
+                return values
+        except (ApexError, OSError, EOFError, KeyError, ValueError, zipfile.BadZipFile) as error:
+            raise ConfigError(f"it cannot be read now ({error}); {later}") from error
+        raise ConfigError(f"it is too large to read in validation; {later}")
+
+    names = [n for n in config.prediction.ensembles if n != "truth"]
+    return _judge_ensembles(config, run, layout, {n: functools.partial(state, n) for n in names})
+
+
+def check_prediction(config: PredictionConfig) -> list[str]:
     """Refuse, before submission, what a prediction cannot run and needs no forecast to know.
 
     ``apex validate``, the tools' validation and :meth:`ApexService.submit_prediction` call
@@ -917,7 +1073,13 @@ def check_prediction(config: PredictionConfig) -> None:
     is built (its files read, no simulation) to know whether it extrapolates, and with a
     control scenario a surrogate is loaded (its files read) to check that it takes the
     controls (the requirement ``prediction_scenarios``) and the simulator is built (nothing
-    simulated) to know whether it reads the scenario.
+    simulated) to know whether it reads the scenario. A surrogate is loaded too to check
+    that it learnt every variable of the run's state (:func:`_judge_stored_ensembles`).
+
+    Returns
+    -------
+    list[str]
+        What only the prediction's start can tell, or is to be warned of.
 
     Raises
     ------
@@ -926,7 +1088,7 @@ def check_prediction(config: PredictionConfig) -> None:
         :func:`_refuse_for_model` and :func:`_scenario`.
     """
     if not (Path(config.prediction.run_dir) / "config.json").is_file():
-        return
+        return []
     run = _with_forecast_options(
         config, composition.snapshot_config(RunDirectory(config.prediction.run_dir))
     )
@@ -939,8 +1101,7 @@ def check_prediction(config: PredictionConfig) -> None:
     _refuse_for_model(config, run, model)
     if config.surrogate is not None and config.controls is not None:
         # With control scenarios the model must take the controls, refused before any
-        # forecast (item 5; the user, 2026-11-21). Without them the
-        # model is read only when the prediction starts, as before.
+        # forecast (item 5).
         from apex.services import surrogates
 
         try:
@@ -956,6 +1117,7 @@ def check_prediction(config: PredictionConfig) -> None:
         except (OSError, TypeError, ValueError, PluginError) as error:
             raise ConfigError(f"invalid prediction plugin configuration: {error}") from error
         _scenario(config, base, simulator_config, property_map, layout)
+    return [] if config.surrogate is None else _judge_stored_ensembles(config, run, layout)
 
 
 def _refuse_for_model(

@@ -1716,3 +1716,72 @@ def test_a_prediction_validates_as_a_prediction_and_as_its_submission_would(
     reordered = svc.file("reordered.toml", "[simulator]" + first[1] + "\n" + first[0])
     found = http.post("/v1/configs:validate", headers=alice, json={"config_file": reordered})
     assert found.json()["valid"], found.json()
+
+
+FORECASTS = """[study]
+name = "forecast"
+replicates = 1
+[study.cases]
+alpha = "{case}"
+[[study.variants]]
+name = "baseline"
+[[study.predictions]]
+prediction = {{ name = "p", ensembles = ["posterior"], outputs = {{ vectors = ["y"] }} }}
+surrogate = {{ model_file = "{model}" }}
+"""
+
+
+def test_a_studys_predictions_are_judged_on_the_users_own_runs_and_files(
+    svc: Service, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A validation reads the runs a study would reuse and what its predictions name: only
+    the user's runs, and nothing they may not use."""
+    from apex.services import surrogates
+
+    (svc.root / "ui_access.toml").write_text(ACCESS)
+    http, alice = svc.http, svc.guest("alice")
+    read: list[Path] = []
+
+    def load(path: Path, **kwargs: object) -> None:
+        read.append(Path(path))
+        raise ValueError("what the model holds")
+
+    monkeypatch.setattr(surrogates, "load_surrogate", load)
+
+    def answers(headers: dict[str, str], text: str) -> list[Any]:
+        file = svc.file("forecast.toml", text)
+        folder = str(svc.tmp / "alpha")
+        bodies = ({"config_file": file}, {"config_text": text, "base_dir": folder})
+        return [http.post("/v1/configs:validate", headers=headers, json=b) for b in bodies]
+
+    # The owner's run: judged for the owner, not there for a guest.
+    text = FORECASTS.format(case="config.toml", model="model.json")
+    for answer in answers(svc.owner, text):
+        assert "what the model holds" in answer.text
+    read.clear()
+    for answer in answers(alice, text):
+        assert answer.json()["valid"], answer.text
+    assert read == []
+    # The guest's own run, with a model of theirs and one outside their folders.
+    own = svc.variant("gamma", 13)
+    svc.wait(http.post("/v1/runs", headers=alice, json={"config_file": own}).json()["id"])
+    for answer in answers(alice, FORECASTS.format(case="gamma.toml", model="model.json")):
+        assert "what the model holds" in answer.text
+    read.clear()
+    outside = svc.tmp / "beta" / "model.json"
+    for answer in answers(alice, FORECASTS.format(case="gamma.toml", model=outside)):
+        assert answer.status_code == 403, answer.text
+        assert "model_file" in answer.text
+    submitted = http.post(
+        "/v1/studies", headers=alice, json={"study_file": str(svc.tmp / "alpha/forecast.toml")}
+    )
+    assert submitted.status_code == 403, submitted.text
+    assert read == []
+    # Results elsewhere: refused as at the submission, before the folder is looked in.
+    elsewhere = FORECASTS.format(case="gamma.toml", model="model.json").replace(
+        'name = "p",', f'name = "p", output_dir = "{svc.tmp / "beta"}",'
+    )
+    for answer in answers(alice, elsewhere):
+        assert answer.status_code == 403, answer.text
+        assert "output_dir" in answer.text
+    assert read == []

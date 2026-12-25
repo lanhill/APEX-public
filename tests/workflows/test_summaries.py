@@ -316,6 +316,8 @@ def test_every_workflow_has_a_summarizer() -> None:
     helpers = {
         "data_split": "chooses a cross-validation split; writes no run",
         "geophysics": "the AVO forward model inside history-matching runs",
+        "predicted_geophysics": "the geophysical forward model on a surrogate's predicted "
+        "fields, inside history-matching runs",
         "model_error": "the model-error (MEC) model inside history-matching runs",
         "kernel_model_error": "the kernel MEC model inside history-matching runs",
         "control_aware": "the MEC models' control-aware correction on deck runs ("

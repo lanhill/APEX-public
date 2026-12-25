@@ -222,3 +222,15 @@ def test_a_perfect_ensemble_scores_best_and_an_absent_facies_stays_finite() -> N
     assert all(np.isfinite(v).all() for v in log.values())
     wrong = _facies_context([[1, 1, 1], [0, 0, 0]], [0, 2])
     assert metrics.create("facies_log_score").evaluate(wrong)["facies"][0] > log["facies"][0]
+
+
+def test_a_lower_barrier_cost_does_not_mean_feasible() -> None:
+    """``constraint_cost``'s description: wide margins can outweigh a violated bound."""
+    from apex.algorithms.metrics.constraints import ConstraintCost
+
+    metric = ConstraintCost({"name": "box", "options": {"bounds": {"x": [0.0, 1000.0]}}})
+    state = {"x": np.array([[-0.05, 0.5], [500.0, 0.5]])}  # member 0 breaks a bound
+    observations = ObservationSet([DataKey("t0", "a")], [1.0], [1.0])
+    result = metric.evaluate(MetricContext(state, np.zeros((1, 2)), observations, None))
+    np.testing.assert_array_equal(result["violations"], [1.0, 0.0])
+    assert result["cost"][0] < result["cost"][1]

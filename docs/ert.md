@@ -13,10 +13,10 @@ audience: public
 - The extra is ERT 26 (26.0.1 or later within 26.x). A case whose storage an older ERT wrote is migrated to ERT 26's format the first time APEX writes to it, as ERT itself does, after which an older ERT cannot open it.
 
 ```bash
-uv sync --locked --extra ert   # in APEX's folder; repeat any other extras you use, e.g. --extra co2 --extra ert
+uv sync --locked --inexact --extra ert   # in APEX's folder; --inexact keeps the extras you already have
 ```
 
-Each `uv sync` installs exactly what it is given, so name every extra you need in one command. When APEX is a dependency of your own project, name the `ert` extra there, as the README's *Using APEX from another project* shows (`apex[ert]`, installed from APEX's repository, not from PyPI, whose `apex` is an unrelated package).
+Without `--inexact`, `uv sync` removes every extra the command does not name. When APEX is a dependency of your own project, name the `ert` extra there, as the README's *Using APEX from another project* shows (`apex[ert]`, installed from APEX's repository, not from PyPI, whose `apex` is an unrelated package).
 
 ERT finds APEX's plugin by itself (entry point `ert`). The plugin adds the forward-model step `APEX_RENDER_DECK`.
 

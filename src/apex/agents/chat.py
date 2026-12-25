@@ -70,7 +70,7 @@ from apex.agents.planner import (
 from apex.agents.planner import rules as plan_rules
 from apex.agents.reporter import Reporter
 from apex.agents.trace import CallRecorder
-from apex.core.advice import advise_prompt
+from apex.core.advice import advise_prompt, advise_thresholds
 from apex.core.errors import ApexError, ConfigError, PlanningRefused
 from apex.core.llm import LLMProvider, Message
 from apex.domain.optimization import OptimizationConfig
@@ -595,6 +595,18 @@ UNPROPOSED = (
     "Saved without a launch card: {drafts}, in this chat's drafts folder. A card appears "
     "only for a draft that is proposed; ask for it if you want to launch one."
 )
+#: What a tool that wrote a draft again says of the cards it closed (#319): the draft's own,
+#: and those of the studies that read it as a case.
+CLOSED_CARD = (
+    "closed, and no longer seen by the user: the open card of {drafts}, which showed what "
+    "launching it did before this change; to offer that launch as it is now, call "
+    "propose_action(draft=...) with that same draft"
+)
+#: What ``propose_action`` says of the same draft's earlier cards (#319).
+REPLACED_CARD = (
+    "the only open card of this draft: its earlier ones are closed and can no longer be "
+    "launched; do not ask the user to discard them"
+)
 #: A turn's events that make earlier open cards worth naming (#309 review: not on a turn
 #: that neither proposes a card nor writes a draft).
 _CARD_OR_DRAFT_EVENTS = frozenset({"proposal", "proposal_reused", "draft", "draft_revised"})
@@ -809,7 +821,11 @@ SYSTEM = (
     "evidence the tools gave, and label anything else as an inference, never as a finding. "
     "Before saying APEX has or lacks a metric (e.g. runtime), look it up (list_plugins, "
     "registry 'metrics'); metrics that need the truth (rmse, ssim, the facies metrics) "
-    "apply only to synthetic cases with a truth file (case_info's kind). After a refused "
+    "apply only to synthetic cases with a truth file (case_info's kind). Before saying how a "
+    "metric is computed or read, or how plugins (e.g. a study's localizations) differ, read "
+    "their descriptions with one list_plugins call naming them all, and tell what each does "
+    "differently in plain words, not its name again; say so where a description leaves "
+    "something open, and never fill it with a textbook formula. After a refused "
     "plan, read the refusal's cost breakdown (runs per cell, cells, the minimum design) "
     "and answer from it, not from an estimate of your own; a budget refusal names each "
     "arm's runs per replicate and what fits: revise the design to fit it yourself (fewer "
@@ -984,7 +1000,27 @@ class ChatAssistant:
                     if problems := self._refused(chat_id, access, cell.config):
                         return None, problems
             return planned.max_simulator_runs, []
-        validation = service.validate_study(spec_path)
+        from apex.domain.config import HistoryMatchConfig
+        from apex.services.access import SUBMITTED_BY, submitter
+
+        # Whose runs it would reuse: the chat's user's ("ui": the
+        # default guest's chats from before named guests).
+        owner = self.store.get(chat_id).owner
+        user = submitter("guest") if owner == "ui" else owner
+
+        def check(item: BaseModel) -> None:  # before what a prediction names is read
+            assert access is not None
+            hidden = access.hidden_plugins(item) if isinstance(item, HistoryMatchConfig) else []
+            if hidden:
+                raise ConfigError(f"plugins not available: {', '.join(hidden)}")
+            if problems := self._refused(chat_id, access, item):
+                raise ConfigError("; ".join(problems))
+
+        validation = service.validate_study(
+            spec_path,
+            annotations=None if owner == "owner" else {SUBMITTED_BY: user},
+            check=None if access is None else check,
+        )
         if not validation.valid:
             return None, validation.errors
         if access is not None:
@@ -1003,6 +1039,10 @@ class ChatAssistant:
     def planning_tools(self, chat_id: str, access: "Access | None") -> list[LocalTool]:
         """Return phase 2's tools: plan and revise drafts, and propose launching them."""
         service, store = self.service, self.store
+        # The planners' own limits, with the installed advice: what a plan is held to.
+        limits, _ = advise_thresholds(
+            "agents.planner", service.jobs.settings.agents.planner, service.root
+        )
 
         def draft_path(draft: str) -> Path:
             shown, folder = self.drafts(chat_id)
@@ -1024,6 +1064,79 @@ class ChatAssistant:
             drafts compare as one.
             """
             return service.workspace().relative(draft_path(draft))
+
+        def told(closed: Sequence[int]) -> dict[str, Any]:
+            """Return what a tool's result says of the cards it closed, by their drafts."""
+            if not closed:
+                return {}
+            drafts = dict.fromkeys(store.proposal(chat_id, n).draft for n in closed)
+            return {"closed_card": CLOSED_CARD.format(drafts=" and of ".join(drafts))}
+
+        def rewritten(draft: str) -> dict[str, Any]:
+            """Close the cards a draft written by its own tool outgrew (#319); what to say."""
+            content = tomllib.loads(draft_path(draft).read_text())
+            closed = store.close_outdated(chat_id, canonical(draft), _launch_digest(content))
+            return told(closed)
+
+        def put(draft: str, text: str) -> tuple[dict[str, Any], Callable[[], None]]:
+            """Write a draft, first closing the cards it outgrows (#319).
+
+            A card's summary and cost are of the draft as proposed, while its launch
+            submits the file as it is: closed only afterwards, it could launch what it does
+            not show. Called however the turn stands: a stopped turn's draft is written all
+            the same.
+
+            Returns
+            -------
+            What to tell the model of a closed card, and an undo: the draft as it was (its
+            last valid version, or no file; H41) with its cards open again. It acts only
+            while the file still holds ``text``: an editor's save meanwhile stays. A failed
+            undo is logged; the error that caused it is the one raised.
+            """
+            space, path = service.workspace(), draft_path(draft)
+            before = path.read_text() if path.exists() else None
+            closed = store.close_outdated(
+                chat_id, canonical(draft), _launch_digest(tomllib.loads(text))
+            )
+
+            def undo() -> None:
+                try:
+                    if not path.exists() or path.read_text() != text:
+                        return
+                    if before is None:
+                        path.unlink(missing_ok=True)
+                    else:
+                        _write(space, draft, before)
+                    store.reopen(chat_id, closed)
+                except (ApexError, OSError) as error:
+                    logger.warning("could not restore draft %s: %s", draft, error)
+
+            try:
+                _write(space, draft, text)
+            except BaseException:
+                store.reopen(chat_id, closed)  # the draft is as its cards show it
+                raise
+            return told(closed), undo
+
+        def drafted_cases(path: Path) -> dict[str, str]:
+            """Return the study's cases that are drafts of this chat, with what each launches.
+
+            A study reads its cases at launch: a case the assistant writes again changes
+            what the study's card launches (#319 review).
+            """
+            from apex.services.study import resolve_case
+
+            study = tomllib.loads(path.read_text()).get("study")
+            cases = study.get("cases") if isinstance(study, dict) else None
+            found = {}
+            for case in cases.values() if isinstance(cases, dict) else ():
+                file = resolve_case(Path(case), path.parent, service.workspace())
+                try:
+                    name = canonical(str(file))
+                except (ApexError, KeyError, ValueError):
+                    continue  # not a draft of this chat: no tool here writes it
+                found[name] = _launch_digest(tomllib.loads(file.read_text()))
+            return found
 
         def alternative(args: PlanArguments, target: str, optimization: bool) -> dict[str, Any]:
             """Check ``alternative_to`` (#288) before ``target`` is written; its event data."""
@@ -1142,8 +1255,8 @@ class ChatAssistant:
                     "call draft_optimization on it first (asking the user for the prices, "
                     "discount and producer pressure bounds), then plan_study on the draft"
                 )
-            planner = Planner(service, None)
-            facts = plan_facts(service, case, budget=args.budget)
+            planner = Planner(service, None, thresholds=limits)
+            facts = plan_facts(service, case, budget=args.budget, thresholds=limits)
             if dropped := self._dropped_methods(chat_id, access, facts, args):
                 # #266: a method the user named is planned or asked about, never replaced
                 # by another comparison (a guard in code: the model had rewritten the goal
@@ -1246,7 +1359,8 @@ class ChatAssistant:
                     f"not run (it runs {', '.join(sorted(used))}): plan it with methods "
                     "naming them, or, if they cannot be planned on this case or are not "
                     "available, tell the user and ask; never substitute another comparison "
-                    "(a method named only as background, not compared, leaves the goal)"
+                    "(a method named only as background, not compared, leaves the goal or "
+                    "is written 'not NAME' in it)"
                 )
             comparison = _comparison(cells, _history_matching(study_plan),
                                      spec.study.budget.max_simulator_runs,
@@ -1290,7 +1404,7 @@ class ChatAssistant:
             text = study_toml(placed, proposal, total, facts.budget_simulator_runs,
                               "the chat assistant" if args.variants or args.methods
                               else "rules", facts.plugins.get("simulators", []))  # fmt: skip
-            _write(space, target, text)
+            closed, _ = put(target, text)
             current = _plan_record(
                 shown_case,
                 args.metrics is not None,
@@ -1304,10 +1418,12 @@ class ChatAssistant:
             self._emit(chat_id, "draft", {"draft": target, "cost": total, **linked,
                                           "plan": current})  # fmt: skip
             return finish({
-                "draft": target, "study": proposal.name,
+                "draft": target, **closed, "study": proposal.name,
                 "methods": {k: m.model_dump(exclude_unset=True)
                             for k, m in proposal.methods.items()},
                 "variants": [v.model_dump() for v in proposal.variants],
+                # Why the rules chose these arms, and which the owner's limit left out.
+                **({} if args.variants or args.methods else {"reasoning": proposal.reasoning}),
                 "replicates": proposal.replicates, "metrics": proposal.metrics,
                 "simulator": spec.study.simulator or f"each case's own ({facts.simulator})",
                 # Whether model-error metrics (rmse, ssim) can be compared, so the answer
@@ -1368,7 +1484,7 @@ class ChatAssistant:
             kept: Sequence[str] = (),
         ) -> dict[str, Any]:
             given = _optimization_design(args)
-            planner = OptimizationPlanner(service, None)
+            planner = OptimizationPlanner(service, None)  # its record names the advice
             if given:  # the model's design, checked, never replaced by the rules' (#113)
                 try:
                     result = planner.plan_given(case, args.goal, given, budget=args.budget)
@@ -1398,7 +1514,7 @@ class ChatAssistant:
             shown, folder = self.drafts(chat_id)
             target = f"{shown}/study_{result.proposal.name}.toml"
             linked = alternative(args, target, optimization=True)
-            _write(space, target, result.toml(space, folder))
+            closed, _ = put(target, result.toml(space, folder))
             current = _plan_record(
                 str(space.relative(case)),
                 args.metrics is not None,
@@ -1411,7 +1527,7 @@ class ChatAssistant:
             self._emit(chat_id, "draft", {"draft": target, "cost": result.cost, **linked,
                                           "plan": current})  # fmt: skip
             return finish({
-                "draft": target, "study": result.proposal.name, "kind": "optimization",
+                "draft": target, **closed, "study": result.proposal.name, "kind": "optimization",
                 "methods": {k: m.model_dump() for k, m in result.proposal.methods.items()},
                 "replicates": result.proposal.replicates, **comparison,
                 # What it compares, and what it could (#133: it said there was nothing).
@@ -1466,10 +1582,11 @@ class ChatAssistant:
             target = f"{shown}/{made.config.name}"
             optimization = made.validation.optimization
             total = optimization.max_simulator_runs if optimization else None
+            closed = rewritten(target)
             self._emit(chat_id, "draft", {"draft": target, "cost": total,
                                                "kind": "optimization"})  # fmt: skip
             return {
-                "draft": target, "kind": "optimization", "wells": made.wells,
+                "draft": target, **closed, "kind": "optimization", "wells": made.wells,
                 "assumptions": made.assumptions, "cost": total,
                 "next": "tell the user the controls, the economics and every assumption and "
                         "ask them to confirm; then plan_study(case=draft) to compare "
@@ -1552,21 +1669,24 @@ class ChatAssistant:
                     + tomli_w.dumps(_relative_paths(
                         document, folder, [r.resolve() for r in service.workspace().roots],
                         ui=access is not None)))  # fmt: skip
-            _write(service.workspace(), target, text)
-            total, errors = cost(draft_path(target))
+            closed, undo = put(target, text)
+            try:
+                total, errors = cost(draft_path(target))
+            except BaseException:
+                undo()  # a check that fails outright saves nothing either
+                raise
             if errors:
-                draft_path(target).unlink(missing_ok=True)
+                undo()
                 raise ValueError("the revised configuration is invalid (not saved): "
                                  + "; ".join(errors))  # fmt: skip
             self._emit(chat_id, "draft", {"draft": target, "cost": total, "kind": "run"})
-            return {"draft": target, "kind": "run", "cost": total,
+            return {"draft": target, **closed, "kind": "run", "cost": total,
                     "next": "show the user the change, then propose_action(draft=...) so they "
                             "can launch the revised run"}  # fmt: skip
 
         def revise(args: ReviseArguments) -> dict[str, Any]:
             path = draft_path(args.draft)
             draft = canonical(args.draft)  # as plan_study and propose_action name it
-            space = service.workspace()
             try:
                 parsed = tomllib.loads(args.text)
                 # An optimization draft is checked by cost(), below.
@@ -1589,26 +1709,8 @@ class ChatAssistant:
                     "configuration (e.g. it is empty, only comments, or written with escaped "
                     "\\n); write the TOML's lines out, with real line breaks (not saved)"
                 )
-            existed = path.exists()
-            before = path.read_text() if existed else ""
-
-            def undo() -> None:
-                """Leave the draft as it was: its last valid version, or no file (H41).
-
-                Only while it still holds this revision: an editor's save meanwhile stays.
-                A failed undo is logged; the error that caused it is the one raised.
-                """
-                try:
-                    if not path.exists() or path.read_text() != args.text:
-                        return
-                    if existed:
-                        _write(space, args.draft, before)
-                    else:
-                        path.unlink(missing_ok=True)
-                except (ApexError, OSError) as error:
-                    logger.warning("could not restore draft %s: %s", draft, error)
-
-            _write(space, args.draft, args.text)
+            before = path.read_text() if path.exists() else ""
+            closed, undo = put(args.draft, args.text)
             try:
                 total, errors = cost(path)
             except BaseException:
@@ -1623,7 +1725,7 @@ class ChatAssistant:
             self._emit(chat_id, "draft_revised", {"draft": draft, "diff": diff,
                                                   **_revised_study(args.text)})  # fmt: skip
             comparison, approval = _draft_facts(service, path, total)
-            return {"draft": draft, "cost": total, "diff": diff, **comparison,
+            return {"draft": draft, **closed, "cost": total, "diff": diff, **comparison,
                     "approval": approval}  # fmt: skip
 
         def readable(path: Path) -> bool:
@@ -1678,8 +1780,9 @@ class ChatAssistant:
                 raise ValueError(_no_server_paths(str(error), space)) from None
             draft = f"{shown}/{name}/config.toml"
             total, errors = cost(draft_path(draft))
+            closed = rewritten(draft)  # its folder was deleted under an open card
             self._emit(chat_id, "draft", {"draft": draft, "cost": total, "kind": "run"})
-            return {"draft": draft, "kind": "run", "cost": total, "valid": not errors,
+            return {"draft": draft, **closed, "kind": "run", "cost": total, "valid": not errors,
                     "errors": errors[:10], "skill": outcome.skill,
                     "state": [f"{v.property} ({v.transform})" for v in outcome.choices.variables],
                     "observations": len(outcome.choices.observations),
@@ -1705,8 +1808,9 @@ class ChatAssistant:
                 converter.max_cells = service.jobs.settings.agents.case_converter.ui_max_cells
             outcome = converter.create(target, name=args.name, spec=spec)
             draft = f"{shown}/{args.name}/config.toml"
+            closed = rewritten(draft)
             self._emit(chat_id, "draft", {"draft": draft, "kind": "case"})
-            return {"draft": draft, "kind": "case", "valid": outcome.valid,
+            return {"draft": draft, **closed, "kind": "case", "valid": outcome.valid,
                     "notes": outcome.notes[:20],
                     "next": "its observations need one run of the truth, which you cannot "
                             "start: the user runs `apex agent convert observe` on it, or the "
@@ -1724,9 +1828,11 @@ class ChatAssistant:
             space = service.workspace()
             draft = space.relative(outcome.config)
             total, errors = cost(outcome.config)
+            closed = rewritten(draft)
             self._emit(chat_id, "draft", {"draft": draft, "cost": total, "kind": "run"})
-            return {"draft": draft, "kind": "run", "cost": total, "valid": outcome.valid,
-                    "skill": outcome.plan.skill, "qc": outcome.qc, "errors": errors[:10],
+            return {"draft": draft, **closed, "kind": "run", "cost": total,
+                    "valid": outcome.valid, "skill": outcome.plan.skill,
+                    "qc": outcome.qc, "errors": errors[:10],
                     "notes": outcome.notes[:20],
                     "next": "say which values were assumed; revise_draft the [prior] the user "
                             "wants changed; propose_action(draft=...) to launch it"}  # fmt: skip
@@ -1827,7 +1933,10 @@ class ChatAssistant:
                     reused["warnings"] = card.data["warnings"]
                 return reused
             comparison, approval = _draft_facts(service, path, total)
-            data: dict[str, Any] = {"cost": total}
+            # What the card shows: once the draft launches something else, it is closed (#319).
+            data: dict[str, Any] = {"cost": total, "fingerprint": draft_fingerprint(path, kind)}
+            if cases := drafted_cases(path):
+                data["cases"] = cases
             if comparison.get("unmatched"):
                 # The card shows them too, whatever the answer says (reported issues).
                 data["unmatched"] = comparison["unmatched"]
@@ -1846,6 +1955,9 @@ class ChatAssistant:
                 "proposal": proposal.n, "cost": total, "approval": approval,
                 "note": "shown to the user as a card; only their click launches it",
             }  # fmt: skip
+            if any(p.draft == draft and p.state == "replaced" for p in store.proposals(chat_id)):
+                # #319: not told, the assistant had the user discard a card already closed.
+                result["replaces"] = REPLACED_CARD
             refusals = [
                 e.data.get("reason")
                 for e in events
@@ -1901,7 +2013,18 @@ class ChatAssistant:
                       "A method "
                       "the goal names must be in the draft (the goal names only what the "
                       "study compares); one that cannot be planned is asked about, never "
-                      "replaced by another comparison.",
+                      "replaced by another comparison. "
+                      # The numbers in force, after what holds everywhere: the reference
+                      # page shows a description's beginning only.
+                      f"At most {limits.max_variants} arms (methods x variants) in one plan "
+                      "([agents.planner] max_variants), more are refused: only then plan a "
+                      "part of the arms the user named, say which are left out (a method: "
+                      "write 'not NAME' in the goal, for each one) and offer them as a "
+                      "second study with a name of its own (the same name replaces the "
+                      "draft). Replicates multiply the cost, not the arms: give your own "
+                      "number (the budget limits it); left out, the rules choose at most "
+                      f"{limits.max_replicates}, and a history-matching design of your own "
+                      "gets 1.",
                       PlanArguments, plan),
             LocalTool("draft_optimization", "Draft an optimization from a history-matching "
                       "case: its wells' controls over a forecast after the "
@@ -1935,6 +2058,7 @@ class ChatAssistant:
             LocalTool("propose_action", "Propose launching a draft (a study, or an "
                       "optimization): the user sees a card to review, launch or discard it. "
                       "A launch already on an open card returns that card. "
+                      "A new card replaces the same draft's earlier one. "
                       "You cannot launch it yourself.",
                       ProposeArguments, propose),
         ]  # fmt: skip
@@ -3357,7 +3481,15 @@ def draft_fingerprint(path: Path, kind: str) -> str:
     asked to show a proposed study, the assistant planned it again under another name, and
     a second card for the same study went up beside the first).
     """
-    content = tomllib.loads(path.read_text())
+    return _launch_digest(tomllib.loads(path.read_text()), kind)
+
+
+def _launch_digest(content: dict[str, Any], kind: str | None = None) -> str:
+    """Return :func:`draft_fingerprint` of a draft's parsed text (its kind read from it)."""
+    if kind is None:
+        optimizing = "optimization" in content and "optimizer" in content
+        kind = ("launch_optimization" if optimizing
+                else "launch_study" if "study" in content else "launch_run")  # fmt: skip
     label = content.get(LAUNCH_LABELS.get(kind, ""))
     if isinstance(label, dict):
         label.pop("name", None)

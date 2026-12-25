@@ -16,7 +16,7 @@ import datetime as dt
 import math
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 
 import numpy as np
@@ -27,6 +27,7 @@ __all__ = [
     "SI_UNITS",
     "CaseMesh",
     "CornerGrid",
+    "ReferencePack",
     "StateAt",
     "StateOutput",
     "StateTime",
@@ -306,6 +307,127 @@ class UnitSystem:
     length: float
     volume: float
     temperature: str = "C"
+
+
+#: The deck phases, in the order readers give them.
+_PHASES = ("oil", "water", "gas")
+
+
+@dataclass(frozen=True, eq=False)
+class ReferencePack:
+    """What a case predicted by a field surrogate takes from its deck runs.
+
+    A field surrogate predicts state fields (pressures, saturations, ...), not the grid,
+    the deck's units or the arrays every member shares; a predicted case
+    (``apex.simulation.predicted_case.PredictedCase``) takes those from here, in the units
+    the deck wrote them.
+
+    Attributes
+    ----------
+    grid
+        The corner-point geometry (SI); its ``actnum`` fixes the active cells.
+    unit_system
+        The deck's unit system.
+    phases
+        The deck's phases, in the order oil, water, gas.
+    statics
+        ``{name: (n_active,)}``: the INIT arrays equal in every deck run of the build
+        (member-independent), as written.
+    start
+        The initial restart's date (ISO), the runs' start.
+    initial
+        ``{name: (n_active,)}``: the initial restart's arrays, as written.
+    initial_equal
+        Whether ``initial`` holds arrays equal in every run (a build's pack leaves out the
+        others): then it is every member's exact initial state (an exact baseline); else a
+        predicted case predicts its initial state like any other.
+    field_times
+        The model's field times (ISO dates), in order.
+    differing
+        The names of the INIT arrays that differed between the runs, or that some lacked.
+    inputs
+        The names of the values the build gave its decks (the model's inputs); none when not
+        recorded. Whatever else a deck reads was the same in every run.
+    constant_inputs
+        ``{name: (size,)}``, those of ``inputs`` that were equal in every run, with their
+        values: the runs say nothing of their effect, so they hold for those values only.
+
+    Raises
+    ------
+    ValueError
+        If an array is not one value per active cell, a phase is unknown or out of order,
+        or a time is not an ISO date.
+    """
+
+    grid: CornerGrid
+    unit_system: UnitSystem
+    phases: tuple[str, ...]
+    statics: Mapping[str, NDArray[np.float64]]
+    start: str
+    initial: Mapping[str, NDArray[np.float64]]
+    initial_equal: bool
+    field_times: tuple[str, ...]
+    differing: tuple[str, ...] = ()
+    inputs: tuple[str, ...] = ()
+    constant_inputs: Mapping[str, NDArray[np.float64]] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        """Check the arrays, phases and times; keep read-only copies of the arrays."""
+        phases = tuple(self.phases)
+        if not phases or [p for p in _PHASES if p in phases] != list(phases):
+            raise ValueError(
+                f"a reference pack's phases must be some of {', '.join(_PHASES)}, in that "
+                f"order, not {phases}"
+            )
+        n_active = int(np.count_nonzero(self.grid.actnum))
+        arrays: dict[str, dict[str, NDArray[np.float64]]] = {"statics": {}, "initial": {}}
+        for what, given in (("statics", self.statics), ("initial", self.initial)):
+            for name, values in given.items():
+                array = np.array(values, dtype=np.float64, copy=True).reshape(-1)
+                if array.size != n_active:
+                    raise ValueError(
+                        f"a reference pack's {what} array {name} has {array.size} values, the "
+                        f"grid {n_active} active cells"
+                    )
+                array.flags.writeable = False
+                arrays[what][str(name)] = array
+        constant = {
+            str(n): np.array(v, dtype=np.float64, copy=True).reshape(-1)
+            for n, v in self.constant_inputs.items()
+        }
+        for array in constant.values():
+            array.flags.writeable = False
+        object.__setattr__(self, "constant_inputs", constant)
+        times = (self.start, *self.field_times)
+        for time in times:
+            try:
+                dt.date.fromisoformat(str(time))
+            except ValueError:
+                raise ValueError(f"a reference pack's time {time!r} is not an ISO date") from None
+        object.__setattr__(self, "phases", phases)
+        # Plain dicts of read-only arrays, not mapping proxies: a pack is pickled with the
+        # surrogate simulator that process executors ship to their workers.
+        object.__setattr__(self, "statics", arrays["statics"])
+        object.__setattr__(self, "initial", arrays["initial"])
+        object.__setattr__(self, "initial_equal", bool(self.initial_equal))
+        object.__setattr__(self, "start", str(self.start))
+        object.__setattr__(self, "field_times", tuple(str(t) for t in self.field_times))
+
+    @property
+    def active(self) -> NDArray[np.bool_]:
+        """``(n_x * n_y * n_z,)`` in Eclipse (F) order: which cells are active."""
+        out: NDArray[np.bool_] = np.asarray(self.grid.actnum, dtype=bool).ravel(order="F")
+        return out
+
+    @property
+    def n_cells(self) -> int:
+        """The grid's cells, active or not: a whole-grid field's size."""
+        return int(np.prod(self.grid.shape))
+
+    @property
+    def n_active(self) -> int:
+        """The active cells: a static or restart array's size."""
+        return int(np.count_nonzero(self.grid.actnum))
 
 
 #: Each unit's conversion to SI, ``(factor, offset)``: ``SI = value * factor + offset``.

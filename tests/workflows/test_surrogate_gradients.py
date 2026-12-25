@@ -259,7 +259,8 @@ def test_a_wrongly_sized_sensitivity_output_fails_the_member(tmp_path: Path) -> 
 def test_a_history_match_does_not_refit_it() -> None:
     """A run's checks are plain runs: a refit set would have no gradients for it."""
     config = SimpleNamespace(surrogate=SimpleNamespace(on_check_failure="refit"))
-    model = SimpleNamespace(model=_Gradiented(), manifest=None, path=Path("model.json"))
+    model = SimpleNamespace(model=_Gradiented(), manifest=None, path=Path("model.json"),
+                            domain=SimpleNamespace(fields={}))  # fmt: skip
     with pytest.raises(ConfigError, match="learns from the runs' gradients, which a run's"):
         surrogates.refuse_model(cast(Any, config), cast(Any, model), cast(Any, None),
                                 cast(Any, None))  # fmt: skip

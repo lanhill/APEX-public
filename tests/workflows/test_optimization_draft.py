@@ -233,6 +233,51 @@ def test_oil_rate_controls_are_bounded_by_the_history(tmp_path: Path) -> None:
     assert "ORAT ${" in made.deck.read_text()
 
 
+def test_a_producer_on_a_reservoir_volume_target_refuses_oil_rate_controls(
+    tmp_path: Path,
+) -> None:
+    """A producer on a RESV target produces (the deck reader, 2026-12-21): an active producer.
+
+    Oil-rate controls, bounded by the history's oil rates, have nothing to bound it with and
+    are refused; bottom-hole-pressure controls take it.
+    """
+    config = five_spots(tmp_path)
+    history = config.parent.parent / "model" / "HISTORY.SCH"
+    history.write_text(history.read_text() + "WCONPROD\nPROD4 OPEN RESV 4* 150 /\n/\n")
+    economics = {k: v for k, v in ECONOMICS.items() if k != "producer_bhp"}
+
+    with pytest.raises(DraftRefused, match="PROD4 has no oil rate"):
+        draft_optimization(_service(tmp_path), DraftRequest(
+            case=str(config), forecast_end="1971-01-01", producer_control="oil_rate", **economics
+        ), tmp_path / "drafts")  # fmt: skip
+    made = draft_optimization(_service(tmp_path), DraftRequest(
+        case=str(config), forecast_end="1971-01-01", **ECONOMICS
+    ), tmp_path / "drafts2")  # fmt: skip
+    assert made.wells["PROD4"] == "bhp_PROD4"
+
+
+def test_a_gas_producer_keeps_its_last_history_control(tmp_path: Path) -> None:
+    """A producer with a gas rate alone produces, but the draft does not control it.
+
+    Its gas is priced only by ``wgp`` and its oil rate is nil, so it keeps its last history
+    control, said in the assumptions, under either producer control.
+    """
+    config = five_spots(tmp_path)
+    history = config.parent.parent / "model" / "HISTORY.SCH"
+    history.write_text(history.read_text() + "WCONHIST\nPROD4 OPEN GRAT 0 0 3000 /\n/\n")
+    economics = {k: v for k, v in ECONOMICS.items() if k != "producer_bhp"}
+
+    by_rate = draft_optimization(_service(tmp_path), DraftRequest(
+        case=str(config), forecast_end="1971-01-01", producer_control="oil_rate", **economics
+    ), tmp_path / "a")  # fmt: skip
+    by_pressure = draft_optimization(_service(tmp_path), DraftRequest(
+        case=str(config), forecast_end="1971-01-01", **ECONOMICS
+    ), tmp_path / "b")  # fmt: skip
+    for made in (by_rate, by_pressure):
+        assert "PROD4" not in made.wells
+        assert any("PROD4 (gas producer)" in a for a in made.assumptions)
+
+
 def test_economics_are_never_invented(tmp_path: Path) -> None:
     config = five_spots(tmp_path)
 

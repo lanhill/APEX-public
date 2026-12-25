@@ -398,3 +398,24 @@ def test_only_the_controls_mapped_inputs_are_recorded_as_controls() -> None:
         input_layout=StateLayout([StateVariable("permx", 4), StateVariable("u_steps", 6)]),
     )  # fmt: skip
     assert surrogates._control_inputs(cast(Any, case)) == {"u_steps"}
+
+
+def test_a_model_built_over_controls_with_one_realization_knows_none(run: Path) -> None:
+    """Its realization's properties had one value in every run: the posterior varies them. Its
+    manifest does not say so: its build's snapshots do, and a copy without them is warned of."""
+    posterior = np.load(run / "x_post.npz")["x"]
+    np.savez(run / "one.npz", x=posterior[:, :1])
+    _forecast_case(run, name="single", realizations="one.npz")
+    model = _build(run, case="single.toml", name="single")
+    path = _prediction(run, "p", controls=_scenario(SCENARIO), surrogate=_surrogate(model))
+    loaded = prediction.load_prediction_config(path)
+    match = r"had one value of x .*the ensemble 'posterior' varies it"
+    with pytest.raises(ConfigError, match=match):
+        prediction.check_prediction(loaded)
+    with pytest.raises(ConfigError, match=match):
+        prediction.predict(path)
+    shutil.copytree(model.parent, run / "copied")
+    path = _prediction(run, "c", controls=_scenario(SCENARIO),
+                       surrogate=_surrogate(run / "copied" / "surrogate.json"))  # fmt: skip
+    [note] = prediction.check_prediction(prediction.load_prediction_config(path))
+    assert "cannot be told" in note

@@ -247,7 +247,7 @@ class GMACUpdate(EmitsDiagnostics):
         With a localization, taper the constraint terms too, each with its own taper (the
         paper's §2.3; default), or only the data's (the constraints observe the model
         itself: their correlation tapers cannot see a pull shared by every member, e.g. a
-        box's toward its centre; the user's option, 2026-10-05).
+        box's toward its centre).
     """
 
     #: The family page that teaches choosing a strategy (``plugin_doc_page``).

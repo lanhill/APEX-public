@@ -52,17 +52,24 @@ cases = _load_cases()
 @pytest.fixture(autouse=True)
 def _registered(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     surrogate_models.register(PLUGIN)(cases.Affine)
+    workers: list[threading.Thread] = []
 
     def spawn(self: LocalJobRunner, record: JobRecord) -> int:
         def work() -> None:
             run_job(LocalJobRunner(self.root, role="worker"), record["id"])
 
-        threading.Thread(target=work, daemon=True).start()
+        workers.append(threading.Thread(target=work, daemon=True))
+        workers[-1].start()
         return os.getpid()
 
     monkeypatch.setattr(LocalJobRunner, "_spawn", spawn)
     try:
         yield
+        # A job a test did not wait for ends here: left running, it would find the plugin
+        # registered again by the next test, and its waves would count as that test's.
+        for worker in workers:
+            worker.join(TIMEOUT)
+        assert not any(w.is_alive() for w in workers), "a job's worker is still running"
     finally:
         surrogate_models.remove(PLUGIN)
 

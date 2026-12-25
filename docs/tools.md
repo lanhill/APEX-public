@@ -47,7 +47,7 @@ uv run apex tools call validate --json '{"config_file": "/path/run.toml"}' --mod
 
 Also available:
 
-- `list_plugins` and `get_schema` (the whole schema of a kind, or one `section`, for example `prior`), for discovery;
+- `list_plugins` (with `names`, the full descriptions of those plugins) and `get_schema` (the whole schema of a kind, or one `section`, for example `prior`), for discovery;
 - `list_runs`, to see runs, newest first (`offset` and the result's `next_offset` page through older ones).
 
 Errors come back as results that say what to do (`did you mean ...`, the allowed arguments, "call validate again"), so a model can correct itself. A validation error names the offending keys and says what is wrong with them; it never repeats the values in the file.

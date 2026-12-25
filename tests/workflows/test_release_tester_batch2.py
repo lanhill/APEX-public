@@ -78,6 +78,17 @@ def test_an_analytic_optimization_reports_its_evaluations(
     assert line.endswith("objective evaluations")
 
 
+def test_a_report_on_a_path_that_is_no_folder_fails(tmp_path: Path) -> None:
+    # A mistyped path printed an empty history and exited 0.
+    file = tmp_path / "run.txt"
+    file.write_text("")
+    for path, why in ((tmp_path / "runs" / "typo", "does not exist"), (file, "is not a folder")):
+        result = CliRunner().invoke(app, ["report", str(path)])
+        assert result.exit_code == 1, result.output
+        assert why in result.output.replace("\n", " ")
+        assert "data mismatch" not in result.output
+
+
 def test_the_monitor_falls_back_to_its_rules_without_a_model(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, linear_case: Callable[..., Any]
 ) -> None:

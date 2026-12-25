@@ -22,10 +22,12 @@ from apex.core.surrogates import (
     SurrogateRequirement,
     capabilities_of,
     missing_capabilities,
+    predicts_fields,
     refusal,
     serves,
 )
 from apex.domain.observations import DataKey
+from apex.services.surrogates import workflow_refusal
 
 
 class _Plain:
@@ -198,6 +200,28 @@ def test_an_instance_cannot_claim_or_hide_the_methods_the_workflows_call() -> No
     assert capabilities_of(model).inputs == {"controls"}
 
 
+def test_an_instances_own_declaration_may_leave_out_the_fields() -> None:
+    """A plugin whose options choose its outputs; a class's declaration hides nothing."""
+    without = SurrogateCapabilities(
+        inputs=frozenset({"state", "controls"}), outputs=frozenset({"responses"})
+    )
+
+    class ClassLeavesOut(_Fields):
+        capabilities = without
+
+    model = _Fields()
+    assert predicts_fields(model)
+    model.capabilities = without  # type: ignore[attr-defined]
+    assert not predicts_fields(model)
+    assert capabilities_of(model).outputs == {"responses"}
+    assert predicts_fields(ClassLeavesOut())
+    plain = _Plain()
+    plain.capabilities = SurrogateCapabilities(  # type: ignore[attr-defined]
+        inputs=frozenset({"state"}), outputs=frozenset({"responses", "fields"})
+    )
+    assert not predicts_fields(plain)  # claimed without the method
+
+
 def test_refusals_name_the_plugin_the_workflow_and_the_capability() -> None:
     assert refusal("p", capabilities_of(_Plain()), "history_matching") is None
     message = refusal("early_like", capabilities_of(_Early()), "optimization")
@@ -256,3 +280,31 @@ def test_an_instances_inconsistent_declaration_is_read_from_its_structure() -> N
     assert caps.outputs == {"responses"}
     assert not caps.uncertainty
     assert serves(caps) == ["history_matching", "prediction"]
+
+
+class _Listed(_StateOnly):
+    """Its fields serve the members it was built on only; its responses any member."""
+
+    def refuses_workflow(self, workflow: str, fields: tuple[str, ...]) -> str | None:
+        self.asked = (workflow, fields)
+        if workflow == "history_matching" and "SWAT" in fields:
+            return "it has no SWAT for updated members; use another model"
+        return None
+
+
+def test_a_model_may_refuse_a_workflow_its_capabilities_allow() -> None:
+    """Asked with the fields the workflow reads; a model without the method refuses nothing."""
+    model = _Listed()
+    assert workflow_refusal("history_matching", model, "listed") is None
+    assert model.asked == ("history_matching", ())
+    assert workflow_refusal("history_matching", model, "listed", ["PRESSURE"]) is None
+    assert workflow_refusal("prediction", model, "listed", ["SWAT"]) is None
+    assert workflow_refusal("history_matching", model, "listed", ["PRESSURE", "SWAT"]) == (
+        "the surrogate plugin 'listed' cannot serve history matching: it has no SWAT for "
+        "updated members; use another model"
+    )
+    assert workflow_refusal("history_matching", _Plain(), "plain", ["SWAT"]) is None
+    # Its capabilities first: a use they do not allow is refused for that.
+    message = workflow_refusal("optimization", model, "listed")
+    assert message is not None
+    assert "inputs: controls (not taken" in message

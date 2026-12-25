@@ -1437,8 +1437,8 @@ class _TaperBuilder:
 class PriorAdaptiveLocalization(_AdaptiveBase, _GainTaper):
     """Adaptive localization with the taper built once from the prior (PET ``ini_only``).
 
-    APEX's default adaptive localization (``"adaptive"``, the user's decision of
-    2026-09-28; ``"adaptive_prior"`` is the same plugin). The per-update variant is
+    APEX's default adaptive localization (``"adaptive"``,
+    ``"adaptive_prior"`` is the same plugin). The per-update variant is
     ``"adaptive_per_update"`` (:class:`AdaptiveLocalization`).
 
     ``T`` ``(n_state, n_data)`` tapers the prior's state-data correlations against their

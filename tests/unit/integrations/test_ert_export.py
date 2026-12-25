@@ -195,5 +195,5 @@ def test_the_export_command_suggests_the_configurations_weights(
     header = (out / "case.ert").read_text()
     assert "-- Run, e.g.: ert es_mda --weights 5,5,5,5,5 case.ert" in header
     assert "sum of 1/w is 1" in header
-    assert "uv sync --locked --extra ert" in header
+    assert "uv sync --locked --inexact --extra ert" in header
     assert "ADR" not in header.split("NUM_REALIZATIONS")[0]
