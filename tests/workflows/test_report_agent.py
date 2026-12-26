@@ -5,6 +5,7 @@ Independent reference: the template's numbers are compared with the run's histor
 """
 
 import json
+import re
 import shutil
 from collections.abc import Callable
 from pathlib import Path
@@ -13,8 +14,10 @@ from typing import Literal, Protocol
 import pytest
 from typer.testing import CliRunner
 
+from apex.agents.common import close
 from apex.agents.providers.stub import StubProvider
 from apex.agents.reporter import (
+    ComparedRun,
     KeyNumber,
     NarrativeReport,
     Reporter,
@@ -176,9 +179,13 @@ def test_numbers_the_facts_do_not_hold_are_dropped_and_shown(
     )
     stub = StubProvider([answer.model_dump_json()])
 
-    result = Reporter(ApexService(tmp_path / "service"), stub).run_report(run_dir)
+    service = ApexService(tmp_path / "service")
+
+    result = Reporter(service, stub).run_report(run_dir)
 
     assert result.decided_by == "model"
+    near = [n for n in fact_numbers(run_facts(service, run_dir)) if close(123456.0, n, 0.005)]
+    assert not near, f"the invented number matches the facts' {near}"  # H47: says which
     assert [n.name for n in result.report.key_numbers] == ["posterior rmse"]  # rounded: kept
     assert "invented" in result.corrections[0]
     assert "## Corrections" in result.text
@@ -233,6 +240,108 @@ def test_numbers_in_the_findings_evidence_are_facts() -> None:
 
     assert [n.name for n in kept.key_numbers] == ["spread", "beyond 3 std (%)"]
     assert len(dropped) == 1
+
+
+@pytest.mark.parametrize("named", [False, True])
+def test_what_identifies_a_run_is_no_fact(
+    tmp_path: Path, linear_case: CaseFactory, named: bool
+) -> None:
+    """Release-tester H47: a run in a folder ``run-123412`` made an invented 123456 true.
+
+    ``named``: the folder is the run's name, as it is by default, which the monitor's text
+    repeats; also as the run a report compares with.
+    """
+    if named:
+        case = linear_case(ensemble_size=20)
+        text = case.config.read_text()
+        assert 'name = "case"' in text
+        case.config.write_text(text.replace('name = "case"', 'name = "run-123412"'))
+        composition.start(case.config)
+        [run_dir] = [p.parent for p in case.directory.rglob("run-123412/config.json")]
+    else:
+        run_dir = tmp_path / "run-123412" / "case"
+        shutil.copytree(_run(linear_case), run_dir)
+
+    facts = run_facts(ApexService(tmp_path / "service"), run_dir)
+
+    assert "run-123412" in facts.summary.path  # the folder is in the facts...
+    said = str(facts.monitor["summary"])
+    assert ("run-123412" in said) is named
+    assert facts.summary.provenance is not None
+    facts.summary.provenance["start"]["host"]["name"] = "node-123457"
+    facts.summary = facts.summary.model_copy(update={"run_id": "case-123458"})
+    facts.compared_with = ComparedRun(summary=facts.summary, setup={})
+    numbers = fact_numbers(facts)
+    assert not [n for n in numbers if close(123456.0, n, 0.005)]  # ...its digits are no fact
+    assert float(facts.summary.simulator_runs) in numbers  # the results still are
+    figures = [float(x) for x in re.findall(r"\d+\.\d+", said.replace("run-123412", ""))]
+    assert figures  # the data mismatch before and after, in the monitor's words
+    assert set(figures) <= set(numbers)
+
+
+def test_a_study_s_names_are_no_facts() -> None:
+    comparison = Comparison(
+        study="study-123412",
+        replicates=3,
+        reference="default",
+        metrics=[],
+        missing=["case-123413 / default / seed 7"],
+        notes=["study-123412 has 2 cells left"],
+    )
+    comparison = comparison.model_copy(
+        update={"metrics": [MetricComparison(case="case-123413", metric="rmse", variants=[],
+                                             differences=[])]}
+    )  # fmt: skip
+
+    numbers = set(fact_numbers(StudyReportFacts(comparison=comparison)))
+    assert numbers == {1.0, 2.0, 3.0, 7.0}  # 1: the schema version
+
+
+def test_a_name_that_is_a_number_does_not_hide_the_text_s_numbers() -> None:
+    from pydantic import BaseModel
+
+    class Facts(BaseModel):
+        name: str
+        text: str
+
+    assert fact_numbers(Facts(name="100", text="run 100: 100 members")) == [100.0, 100.0]
+    assert fact_numbers(Facts(name="run 3", text="run 3 of 20, run 30, run 3.5")) == [
+        20.0,
+        30.0,
+        3.5,
+    ]
+
+
+def test_a_path_in_a_findings_text_is_no_fact_but_its_numbers_are() -> None:
+    from pydantic import BaseModel
+
+    class Facts(BaseModel):
+        evidence: list[str]
+
+    facts = Facts(
+        evidence=[
+            "3 of 20 members failed in /srv/run-123412/case, 78.8% done",
+            "see ~/cases/run-123413 (0.05)",
+            "5/20 members, 12.5 sm3/day, ratio 1.5 / 2.5",
+            "/4disk/run-123414/x: (3)/40,done 100%/50%;x",
+        ]
+    )
+
+    assert fact_numbers(facts) == [
+        3.0,
+        20.0,
+        78.8,
+        0.05,
+        5.0,
+        20.0,
+        12.5,
+        1.5,
+        2.5,
+        3.0,
+        40.0,
+        100.0,
+        50.0,
+    ]
 
 
 def test_a_study_report_marks_significant_differences() -> None:

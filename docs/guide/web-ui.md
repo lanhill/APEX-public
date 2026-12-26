@@ -56,33 +56,40 @@ items:
 
 By the end of this lesson you will know what the main pages of the APEX web UI show, how to move between them, and how to follow a piece of work from an example configuration to its results, including a forecast (prediction).
 
-Two pages matter from the first minute: `editor` and `jobs`. The `editor` page is where you open, edit, validate and save a TOML file in your workspace. A configuration you submit from the web UI then appears on the `jobs` page.
+Two pages matter from the first minute: `editor` and `jobs`. The `editor` page is where you open, edit, validate and save a TOML file in your workspace. A history match, prediction or optimization that you submit from the web UI then appears on the `jobs` page. A study is followed on the `studies` page.
 
-The `agents` page lists APEX's public agents, which are assistants you can ask to do a task for you. You can skip it on a first pass; it is covered on [the agents page](agents.md).
+The `agents` page lists APEX's public agents and says how to run each from the web UI. You can skip it on a first pass; it is covered on [the agents page](agents.md).
 
 ## Prerequisites
 
-- **A running APEX web UI and its address.** This lesson starts once the web UI is up and you can open it in your browser. If someone else runs the APEX service, ask them for the address and for the services root it uses (defined below). Pages are reached by a `#` route after that address, for example `#/jobs`. Without a web UI you can still check a configuration with `uv run apex validate` and start a history match with `uv run apex run`, but that work does not appear in the web UI's lists.
+- **A running APEX web UI and its address.** This lesson starts once the web UI is up and you can open it in your browser. If someone else runs the APEX service, ask them for the address and for the services root it uses (defined below). If nobody runs it for you, ask the person who installed APEX how to start it on your system. Pages are reached by a `#` route after that address, for example `#/jobs`.
 - **A terminal on the machine that runs the service**, or one with access to its files. You use it to approve a held submission, find a run's directory and run the optional commands.
   - Paths such as `~/.apex/service/...` on this page mean the home folder of the account that runs the service. If you use a different account, `~` points to your own home, so write the service's full path instead, and pass its services root with `--root` where a command accepts it.
   - If you have no such access, you can still use the browser. Ask the person who runs the service to approve a held token for you, to give you the full path of your run directory, and to run `uv run apex report` when you need it.
 - **The APEX folder.** Every APEX command on this page is typed as `uv run apex ...` from the folder you installed or cloned APEX into when you followed the README's installation. To check that you are in it, run `uv run apex plugins`: if it prints a list of plugins, you are in the right place.
 
-**Which route to use in this lesson.** Submit from the web UI: the `editor` page's submit control (or a launch made through the web UI's chat assistant, which is configured by the `[chat]` section, `service:chat`, of `service.toml` in the services root; if you are new, ignore it). Work that you start from a terminal with `uv run apex run`, `uv run apex optimize`, `uv run apex predict`, `uv run apex surrogate build` or `uv run apex submit` is a separate path: it is never listed in `jobs`, `runs`, `optimizations` or `studies`, and it writes to the folder its own configuration names. The terminal commands in the steps below are for validating, approving, inspecting and stopping or resuming work, not for starting it.
+**Without a web UI** you can still do history matching and forecasting from a terminal, with configuration files of your own. Replace the file names with yours; `RUN_DIR` is the folder your run configuration names:
+
+```bash
+uv run apex validate my_configs/config.toml
+uv run apex run my_configs/config.toml
+uv run apex report RUN_DIR
+```
+
+**Which route this lesson uses.** It submits from the web UI: the `editor` page's submit control (or a launch made through the web UI's chat assistant, which is configured by the `[chat]` section, `service:chat`, of `service.toml` in the services root; if you are new, ignore it). Work that you start from a terminal with `uv run apex run`, `uv run apex optimize`, `uv run apex predict`, `uv run apex surrogate build` or `uv run apex submit` is a separate path: it is not listed in `jobs`, `runs`, `optimizations` or `studies`, and it writes to the folder its own configuration names.
 
 The pages `jobs`, `runs`, `optimizations` and `studies` are empty until work has been submitted from the web UI.
 
 ## Words used on this page
 
-The words are ordered so that each one only uses words defined before it.
-
-- **Plugin**: a named, selectable component of APEX, such as an ensemble method, an update strategy or a source of prior ensembles. You choose a plugin by name in a configuration and give it options. The `plugins` page lists them all.
-- **Registry**: a named group of plugins of one kind. For example, the `priors` registry has a plugin called `file`, which reads a stored ensemble from an `.npz` file (its `ensemble_file` option names the file); the `surrogate_designs` registry has a plugin also called `file`, which takes the columns of a stored ensemble, next to `prior` (draws from the case's prior generators) and `run` (the forecasts a history-matching run already holds). The same name in two registries is two different plugins. You do not need any of them on a first pass.
-- **Workflow**: the kind of work a configuration is for: history matching, prediction, optimization, study or surrogate build. The `examples` page groups its catalogue by workflow, and the `plugins` page groups plugins by workflow and registry.
-- **History matching**: adjusting the uncertain inputs of a model so that its simulated results match observed data. A history-matching run produces what you view in `runs` and `run`, and its result is what a prediction forecasts from.
 - **Ensemble**: a set of versions of the model (its members) that differ in their uncertain inputs.
+- **History matching**: adjusting the uncertain inputs of a model so that its simulated results match observed data. A history-matching run produces what you view in `runs` and `run`, and its result is what a prediction forecasts from.
 - **Prior and posterior**: the `prior` ensemble is the one before history matching; the `posterior` ensemble is the one after it has been matched to the data.
-- **Job**: one piece of work you submitted from the web UI. The service runs it in the background, and `jobs` lists it with its kind, state, progress and when it ran. The kinds are the four that `uv run apex submit --kind` accepts: `run` (history matching), `prediction`, `optimization` and `surrogate`.
+- **Prediction**: a forecast of a history-matching run's ensembles beyond the history.
+- **Plugin**: a named, selectable component of APEX, such as an ensemble method or an update strategy. You choose a plugin by name in a configuration and give it options. The `plugins` page lists them all.
+- **Registry**: a named group of plugins of one kind. For example, the `priors` registry has a plugin called `file`, which reads a stored ensemble from an `.npz` file (its `ensemble_file` option names the file). The `surrogate_designs` registry also has a plugin called `file`, which takes the columns of a stored ensemble, next to `prior` (draws from the case's prior generators) and `run` (the forecasts a history-matching run already holds). The same name in two registries is two different plugins. You do not need any of them on a first pass.
+- **Workflow**: the kind of work a configuration is for: history matching, prediction, optimization, study or surrogate build. The `examples` page groups its catalogue by workflow, and the `plugins` page groups plugins by workflow and registry.
+- **Job**: one piece of work you submitted from the web UI. The service runs it in the background, and `jobs` lists it with its kind, state, progress and when it ran. In this lesson the kinds you meet are `run` (history matching) and `prediction`; `optimization` and `surrogate` are kinds too.
 - **Run and simulator run**: a *run* is one piece of work such as one history-matching run. A *simulator run* is one execution of the simulator for one member at one step.
 - **Approval** (`service:approval`): a large submission is held until a person approves it. Two limits apply, counted separately: `max_runs` (default 20) limits runs and `max_simulator_runs` (default 20000) limits simulator runs. A submission is held as soon as either number exceeds its limit.
 - **Services root**: the folder where APEX keeps its service data, including the record of your jobs and `service.toml`. The default is `$APEX_HOME` if that variable is set, else `~/.apex/service`.
@@ -90,26 +97,25 @@ The words are ordered so that each one only uses words defined before it.
   - To give your terminal a root, run `export APEX_HOME=/path/to/root`, or add `--root /path/to/root` to a single command. `apex submit`, `apex validate`, `apex study compare`, `apex approve` and `apex gc` accept `--root`.
 - **Section labels such as `history_match:method`**: names the plugin reference uses for a configuration section; you never type them. `history_match:method` is the `[method]` section of a history-matching configuration. `prediction:prediction` is `[prediction]`. `optimization:optimization` is `[optimization]` (it needs a `name` and a `seed`), and `optimization:objectives` is the list of objectives of an optimization. `service:service`, `service:approval`, `service:workspace`, `service:chat` and `service:guests` are the `[service]`, `[approval]`, `[workspace]`, `[chat]` and `[guests]` sections of `service.toml`, which lives in the services root.
 - **Service settings** (`service:service`): `max_concurrent_jobs` (default 2) is how many jobs may run at once. `poll_s` (default 1.0), `max_retries` (default 2) and `routines` (default true) are housekeeping settings. If you are new, leave all four at their defaults.
-- **Workspace** (`service:workspace`): the folders whose `.toml` files the `editor` lists and may write. If `roots` is empty, the workspace is the `configs` folder of the services root; if `roots` is set, it is those folders, and a file must be saved directly in one of them.
+- **Workspace** (`service:workspace`): the folders whose `.toml` files the `editor` lists and may write. If `roots` is empty, the workspace is the `configs` folder of the services root; if `roots` is set, it is those folders, and a file must be saved in one of them or in a folder below it.
   - Example with `roots` empty: `~/.apex/service/configs/my_config.toml`.
   - Example with `roots = ["/data/apex_configs"]`: `/data/apex_configs/my_config.toml`.
-  - Runs, studies and drafts submitted from the web UI are written under the `ui_folder` (default `UI`) of the first root: your own to `UI/owner/`, a guest called `<name>` to `UI/guests/<name>/`.
+  - Work submitted from the web UI and copies of examples are written under the `ui_folder` (default `UI`) of the first root: your own to `UI/owner/`, a guest called `<name>` to `UI/guests/<name>/`.
   - Work a guest submitted is kept only for the limits of `[guests]` (`service:guests`): `retention_days` (default 30) and `max_storage_mb` (default 500). Your own work is never pruned by them.
   - A terminal command that takes a configuration needs the file's path. This page uses `my_configs/config.toml` as a stand-in; replace it.
-- **History-matching method**: the `[method]` section names an algorithm from the `methods` registry. Iterative methods also take `max_iterations` (default 10). The methods you will meet are `esmda` (a fixed schedule of inflation factors, one per step), `gies`, `gn_enrml` and `lm_enrml`.
+- **History-matching method**: the `[method]` section names an algorithm from the `methods` registry. The methods you will meet are `esmda` (a fixed schedule of inflation factors, one per step) and the iterative methods `gies`, `gn_enrml` and `lm_enrml`. Iterative methods also take `max_iterations` (default 10).
 - **Analysis step**: one update of the ensemble against the data. With `esmda` there is one step per number in `inflation`, so `inflation = [4.0, 2.0, 1.0]` means 3 steps. For iterative methods, `max_iterations` is the budget. `--max-steps` counts these steps.
 - **Strategy**: the update strategy of a method, from the `update_strategies` registry. `approx` is an approximate update that suits `esmda`. `full` is a full Levenberg-Marquardt update that includes a *prior-increment term* (each member is pulled back towards its own prior state). Only iterative methods have that term, so `full` works with `gies`, `lm_enrml` and `gn_enrml`, and is refused with `esmda`.
-- **Optional method keys**: `[method]` also accepts `localization`, `damping`, `schedule` and `diagnostics`. Leave all four out for a first run. `damping` chooses a damping scheme from the `damping_schemes` registry, `rlmmac` or `lm`, for `gies` and `lm_enrml`; without it the method uses its own default scheme (`rlmmac` for `gies`, `lm` for `lm_enrml`). Look up details in `plugins`.
+- **Optional method keys**: `[method]` also accepts `localization`, `damping`, `schedule` and `diagnostics`. Leave all four out for a first run. `schedule` belongs to iterative methods. `damping` chooses a damping scheme from the `damping_schemes` registry, `rlmmac` or `lm`, for `gies` and `lm_enrml`; without it the method uses its own default scheme (`rlmmac` for `gies`, `lm` for `lm_enrml`). Look up details in `plugins`.
 - **Data mismatch**: how far the simulated results are from the observed data; lower is better. `run` charts it at every step, and `uv run apex report` prints its history.
 - **Checkpoint**: a point where a run saves its state so it can be continued. Stop (on `job`, or `apex stop`) asks the run to stop and it does so at its next checkpoint, so it can take a little while; Resume (or `apex resume`) continues from the last checkpoint.
 - **Run directory**: the folder of one run. `apex stop`, `apex resume` and `apex report` take it; `apex summary` takes run directories or folders holding runs.
 - **Annotation**: a `key=value` label attached when work is submitted from a terminal with `uv run apex submit --annotation key=value`. The filter on `runs` uses these labels. If you only submit from the `editor`, ignore the filter.
-- **Prediction**: a forecast of a history-matching run's ensembles beyond the history.
 - **Summary vector**: a time series that the simulator reports for your case, such as the oil production rate of a well. A name like `WOPR:*` is a shell-style pattern: it matches every vector whose name starts with `WOPR:`. The names that exist depend on your case.
 - **Synthetic case**: a test case whose observed data were generated from a known true model.
 - **Front**: with several objectives, the set of best trade-offs. `optimization` shows it.
 - **Study**: a set of variants of a setup that you compare. Skip studies on a first pass.
-- **Surrogate build**: a stand-in model for the simulator. You can ignore this for now.
+- **Surrogate build**: a stand-in model for the simulator, built from full simulator runs. You can ignore this for now.
 
 ## How the UI is organised
 
@@ -155,7 +161,7 @@ The pictures of `editor` and `agents` may differ in detail from the pages you se
 | `run` | `#/runs/{run}` | One run's summary and its performance metrics at every step, as charts. |
 | `optimizations` | `#/optimizations` | Your optimizations and their state. |
 | `optimization` | `#/optimizations?path={optimization}` | One optimization's objective over its steps, and its front with several objectives. |
-| `studies` | `#/studies` | Your studies and their state. Open one to see its comparison: each method and variant's metrics over the replicates. |
+| `studies` | `#/studies` | Your studies and their state. |
 | `prediction` | `#/prediction` | A prediction's percentiles and forecast scores. |
 
 ![The runs page](img/webui-runs.png)
@@ -169,6 +175,12 @@ The pictures of `editor` and `agents` may differ in detail from the pages you se
 ![The studies page](img/webui-studies.png)
 
 ![The prediction page](img/webui-prediction.png)
+
+Three further pages belong to studies and surrogates, and you can skip them on a first pass:
+
+- A study's own page shows its comparison: each method and variant's metrics over the replicates.
+- The `surrogates` page lists your surrogate builds and checks and their state.
+- The `surrogate` page shows one surrogate build: its runs, its gate (the test of the fit on runs held out from it), its timings, a check on new runs and its agents.
 
 ## Steps
 
@@ -191,7 +203,7 @@ The pictures of `editor` and `agents` may differ in detail from the pages you se
 
    **Reading the plan.** The plan states how many runs and how many simulator runs your file would need. Compare each with its approval limit: runs with `max_runs` (default 20), simulator runs with `max_simulator_runs` (default 20000). The submission is held if either number is above its limit; being far below both is what you want for a first run. More steps or more members grow the simulator runs, not the number of runs. For illustration, a plan of 400 simulator runs and 1 run is far below both limits. A plan of 25000 simulator runs and 1 run is held, because the simulator runs are above 20000. A plan of 400 simulator runs and 25 runs is held too, because the runs are above 20.
 
-   **Which option goes where.** In `[method]`, the keys that every method shares sit directly in the section: `name`, `strategy` and `max_iterations`, plus the optional `localization`, `damping`, `schedule` and `diagnostics`. The options of the chosen method itself (for example `inflation` of `esmda`, or `max_inner_iterations` of `lm_enrml`) go in `[method.options]`. `plugins` shows each method's own options.
+   **Which option goes where.** In `[method]`, every method takes `name` and `strategy` directly in the section, with the optional `localization` and `diagnostics`. Iterative methods also take `max_iterations` and `schedule` there, and `gies` and `lm_enrml` take `damping`. The options of the chosen method itself (for example `inflation` of `esmda`, or `max_inner_iterations` of `lm_enrml`) go in `[method.options]`. `plugins` shows each method's own options.
 
    A typical problem is a strategy that does not fit its method. This block pairs `esmda` with `full`:
 
@@ -229,7 +241,7 @@ The pictures of `editor` and `agents` may differ in detail from the pages you se
 
    `gn_enrml` also takes `max_inner_iterations`; look up the options of other methods in `plugins`.
 5. Save the file in the `editor` and submit it with the editor's submit control. Right after you press submit, the `editor` shows a notice with one of three outcomes:
-   - **Accepted:** no held notice and no error; a new row appears in `jobs`.
+   - **Accepted:** no held notice and no error. A history match, prediction or optimization gets a new row in `jobs`.
    - **Refused (an error):** the notice names the problem. Fix the file, save and submit again.
    - **Held for approval:** the notice contains a token. Copy the token exactly and approve it in a terminal:
 
@@ -243,7 +255,7 @@ The pictures of `editor` and `agents` may differ in detail from the pages you se
    uv run apex approve TOKEN --root /path/to/root
    ```
 
-   The approval does not start anything by itself. Go back to the `editor` and press submit again on the same file. Do not edit it and do not save it again first: any change makes it a different submission that needs its own token. When the resubmission is accepted, the editor no longer shows the held notice, and a new row appears in `jobs`.
+   The approval does not start anything by itself. Go back to the `editor` and press submit again on the same file. Do not edit it and do not save it again first: any change makes it a different submission that needs its own token. When the resubmission is accepted, the editor no longer shows the held notice.
 
    If the held notice comes back with a token after you resubmitted, one of two things is true:
    - You changed the file after approving, so it is a different submission. Approve the new token with `uv run apex approve NEW_TOKEN`, then press submit again without touching the file.
@@ -252,7 +264,7 @@ The pictures of `editor` and `agents` may differ in detail from the pages you se
 7. From `job`, follow the links to its runs and open one in `run`.
 8. Optional: `optimizations`, `studies` and `prediction` stay empty until you submit the matching kind of work. Optimizations and studies are submitted the same way, from the `editor`; copy a matching example from `examples`, validate it and read its plan first. What to check afterwards:
    - **Optimization.** Once its job is listed in `jobs`, open the entry in `optimizations`. `optimization` charts the objective over its steps; an optimizer minimises it, so it should generally fall. With several objectives, `optimization` also shows the front.
-   - **Study.** Open the entry in `studies`, or run `uv run apex study compare NAME` in a terminal. See "Reading a study's comparison" below.
+   - **Study.** Follow it on the `studies` page, which shows each study's state: look there to see whether it has ended. Then open the entry, or run `uv run apex study compare NAME` in a terminal. See "Reading a study's comparison" below.
 
    A forecast is the next thing to add: see "Getting a prediction to show".
 
@@ -285,17 +297,17 @@ Because lower is better for a mismatch, `variant_b` is the one to prefer. Check 
 
 You need a run's directory to stop, resume or report on it from a terminal, and to forecast from it. Read this before the worked example, which uses it. The `~` in these commands is the home of the account that runs the service (see "Prerequisites").
 
-**A run submitted from the web UI** is written under `UI/owner/` in the first workspace root.
+**A run submitted from the web UI** is written to `UI/owner/runs/<name>` in the first workspace root, where `<name>` is the `name` in the `[run]` section of its configuration.
 
-- With `roots` empty, that folder is `configs/UI/owner/` in the services root, for example `~/.apex/service/configs/UI/owner/`.
-- If `roots` is set, it is your first root plus `UI/owner` (with your own folder name in place of `UI` if you changed `ui_folder`).
+- With `roots` empty, your runs are in `configs/UI/owner/runs/` in the services root, for example `~/.apex/service/configs/UI/owner/runs/`.
+- If `roots` is set, they are in your first root plus `UI/owner/runs` (with your own folder name in place of `UI` if you changed `ui_folder`).
 
-Each entry in `UI/owner/` is a folder that one web UI submission wrote: a run, a study or a draft, side by side. Your configuration copies are not among them: they are `.toml` files in the workspace folder above.
+`UI/owner/` holds one folder per kind of work: `runs`, `studies`, `optimizations` and `surrogates` for what you submitted, and `examples` for the examples you copied, each copy in a folder of its own.
 
-List the folder, newest first, one name per line (`-t` sorts by modification time, `-1` prints only the names):
+List your runs, newest first, one name per line (`-t` sorts by modification time, `-1` prints only the names):
 
 ```bash
-ls -1t ~/.apex/service/configs/UI/owner/
+ls -1t ~/.apex/service/configs/UI/owner/runs/
 ```
 
 The output looks like this (the names are stand-ins):
@@ -305,23 +317,23 @@ run_b
 run_a
 ```
 
-The first line, here `run_b`, is the entry changed most recently. If you have submitted only one thing since you started, that is your run. Append the name to the folder path. Once the job has ended, confirm it:
+The first line, here `run_b`, is the run changed most recently. If you have submitted only one run since you started, that is yours. Append the name to the folder path. Once the job has ended, confirm it:
 
 ```bash
-uv run apex report ~/.apex/service/configs/UI/owner/run_b
+uv run apex report ~/.apex/service/configs/UI/owner/runs/run_b
 ```
 
 - **If it prints the data mismatch history**, the entry is a run directory.
-- **If it prints an error and no history**, the entry may be something else (a study or a draft, for example), or a run that failed. Try the next name in the list.
-- A prediction is also accepted by `apex report`, but it is not a separate entry of `UI/owner/`: it lives in `predictions/<name>` inside its run directory.
+- **If it prints an error and no history**, the run may have failed before its first result. Read its events on the `job` page, or try the next name in the list.
+- A prediction is also accepted by `apex report`, but it is not in this list: it lives in `predictions/<name>` inside its run directory.
 
-**Using the path.** In a terminal, `~` works because your shell expands it. In a TOML file write the whole path, starting from `/`, for example `/home/alice/.apex/service/configs/UI/owner/run_b`. To print the expanded path, use the shell command `realpath` (not an APEX command):
+**Using the path.** In a terminal, `~` works because your shell expands it. In a TOML file write the whole path, starting from `/`, for example `/home/alice/.apex/service/configs/UI/owner/runs/run_b`. To print the expanded path, use the shell command `realpath` (not an APEX command):
 
 ```bash
-realpath ~/.apex/service/configs/UI/owner/run_b
+realpath ~/.apex/service/configs/UI/owner/runs/run_b
 ```
 
-**A run started from a terminal** is not under `UI/owner/`. It is written to the folder its own configuration names. If you do not remember it, `apex summary` accepts a folder holding runs and searches it. `FOLDER_WITH_RESULTS` is that folder; use your own path:
+**A run started from a terminal** is written to the folder its own configuration names. For a configuration of your own that is not under `UI/owner/`; a copy that the web UI made of an example may name that folder. If you do not remember it, `apex summary` accepts a folder holding runs and searches it. `FOLDER_WITH_RESULTS` is that folder; use your own path:
 
 ```bash
 uv run apex summary FOLDER_WITH_RESULTS
@@ -346,21 +358,21 @@ The path is `examples` (copy) -> `editor` (validate, save, submit) -> `jobs` -> 
 7. Optional: Stop on `job` asks the run to stop at its next checkpoint, and Resume continues from the last checkpoint. From a terminal the same is done with `apex stop` and `apex resume` on your run directory. Find it with the `ls -1t` command in "Finding your run directory" above; while the run is going, take the newest entry.
 
    ```bash
-   uv run apex stop ~/.apex/service/configs/UI/owner/run_b
-   uv run apex resume ~/.apex/service/configs/UI/owner/run_b
+   uv run apex stop ~/.apex/service/configs/UI/owner/runs/run_b
+   uv run apex resume ~/.apex/service/configs/UI/owner/runs/run_b
    ```
 
    `apex stop` only works on a run that is still running. `apex resume` also accepts `--max-steps`, to stop again after that many further analysis steps:
 
    ```bash
-   uv run apex resume ~/.apex/service/configs/UI/owner/run_b --max-steps 2
+   uv run apex resume ~/.apex/service/configs/UI/owner/runs/run_b --max-steps 2
    ```
 
 8. Follow a link from `job` to `run`.
 9. On `run`, the performance metrics are drawn as charts, one point per step. The charts are named after the metrics, so the exact titles depend on your case. To see the data mismatch as numbers, print its history for your run directory:
 
    ```bash
-   uv run apex report ~/.apex/service/configs/UI/owner/run_b
+   uv run apex report ~/.apex/service/configs/UI/owner/runs/run_b
    ```
 
    It lists the data mismatch at each step. In a healthy run the data mismatch generally goes down: compare the first step with the last. For illustration, a first-step value of 5.0 that ends near 1.2 is a clear fall; small wobbles between neighbouring steps are normal. Your numbers will differ.
@@ -372,20 +384,20 @@ The path is `examples` (copy) -> `editor` (validate, save, submit) -> `jobs` -> 
 11. Optional, in a terminal, summarise a run:
 
     ```bash
-    uv run apex summary ~/.apex/service/configs/UI/owner/run_b --output report.md --title "My run"
+    uv run apex summary ~/.apex/service/configs/UI/owner/runs/run_b --output report.md --title "My run"
     ```
 
     The Markdown goes to `report.md` with a CSV next to it. Without `--output` it prints; without `--title` the title is "Results summary".
 12. Optional, write figures:
 
     ```bash
-    uv run apex report ~/.apex/service/configs/UI/owner/run_b --plots
+    uv run apex report ~/.apex/service/configs/UI/owner/runs/run_b --plots
     ```
 
     It prints the data mismatch history and metrics, and `--plots` also writes PNG and PDF figures into the `report` folder of the run directory. To choose the folder:
 
     ```bash
-    uv run apex report ~/.apex/service/configs/UI/owner/run_b --plots --output my_figures
+    uv run apex report ~/.apex/service/configs/UI/owner/runs/run_b --plots --output my_figures
     ```
 
     `--font-size` sets the font size (default 12). `--output` is a file for `apex summary` but a folder for `apex report`.
@@ -396,6 +408,7 @@ The path is `examples` (copy) -> `editor` (validate, save, submit) -> `jobs` -> 
 A prediction does not appear by itself after a history-matching run: it is its own piece of work, forecast from a finished run, with its own configuration. First find the run's directory (see "Finding your run directory"), then:
 
 1. **Create the prediction file.** In `examples`, go to the prediction group and look for an entry that names the same case as the history-matching example you submitted (for illustration, if you submitted an example called `field_a_esmda`, look for a prediction entry with `field_a` in its name). Copy it and open the copy in the `editor`. Then:
+   - set `name = "forecast_1"` in `[prediction]`, the name the later steps use;
    - set `run_dir` to the whole path of your run directory;
    - set `ensembles = ["prior", "posterior"]` for a first forecast;
    - keep the `vectors` in `[prediction.outputs]` as they are, because the example is for your case.
@@ -413,22 +426,24 @@ A prediction does not appear by itself after a history-matching run: it is its o
    ```toml
    [prediction]
    name = "forecast_1"
-   run_dir = "/home/alice/.apex/service/configs/UI/owner/run_b"
+   run_dir = "/home/alice/.apex/service/configs/UI/owner/runs/run_b"
    ensembles = ["prior", "posterior"]
    include_mean_model = false
    check_history = true
    percentile_convention = "percentile"
 
    [prediction.outputs]
-   vectors = ["WOPR:*"]
+   vectors = ["*"]
    times = "report"
    ```
 
-   Replace `run_dir` with your own path, written out from `/` (no `~`, no `$APEX_HOME`; `realpath` prints it). Replace `WOPR:*` with vectors your case reports. If your case uses an Eclipse-style input deck, these are the vectors requested in the deck's `SUMMARY` section.
+   Replace `run_dir` with your own path, written out from `/` (no `~`, no `$APEX_HOME`; `realpath` prints it).
+
+   The pattern `*` matches every vector name, so you do not need to know the names for a first forecast. To forecast only some, list their names or narrower patterns, such as `WOPR:*`. If your case uses an Eclipse-style input deck, the vector names are those requested in the deck's `SUMMARY` section.
 
    The options:
    - `ensembles` entries are `posterior` (after history matching), `prior` (before it), `iteration:<k>` (the ensemble at iteration `k` of the run) and, in synthetic cases only, `truth`. Listing both `prior` and `posterior` lets you compare them.
-   - `include_mean_model` (default `false`): when `true`, each ensemble's mean model is forecast as well.
+   - `include_mean_model` (default `false`): when `true`, each ensemble's mean model is forecast as well. The mean model is the single model whose uncertain inputs are the average of those of the ensemble's members. Its forecast is not the same thing as the average of the members' forecasts.
    - `check_history` (default `true`): the prediction fails unless the forecast reproduces the run's stored forecasts over the history period. If it fails, first check that `run_dir` is the finished run you meant to forecast from and that `vectors` are series that run reported; correct them and submit again. Keep the check on, so that a forecast that does not match the history is never presented as good.
    - `percentile_convention` is `percentile` (p10 is the 10th percentile) or `exceedance` (SPE-PRMS labels: P90 is the value exceeded with 90 % probability).
    - `scores` is for synthetic cases only: a list of forecast scores against the truth, used together with `truth` in `ensembles`. Skip it unless you are working on a synthetic case; then copy a prediction example from `examples` and keep the score names it already uses.
@@ -437,7 +452,7 @@ A prediction does not appear by itself after a history-matching run: it is its o
      ```toml
      [prediction]
      name = "forecast_dates"
-     run_dir = "/home/alice/.apex/service/configs/UI/owner/run_b"
+     run_dir = "/home/alice/.apex/service/configs/UI/owner/runs/run_b"
      ensembles = ["posterior"]
 
      [prediction.outputs]
@@ -448,17 +463,25 @@ A prediction does not appear by itself after a history-matching run: it is its o
 2. **Validate it** with the `editor`'s validate control (or `uv run apex validate` on the file). Fix anything it reports, and validate again.
 3. **Save and submit it** from the `editor`, then follow it in `jobs`; its kind is `prediction`. Once its events say it has ended, open `#/prediction`.
 
-   **Is it your forecast?** Once you have more than one prediction, do not assume that the page shows the latest one. Each prediction with its own `name` has its own directory, so write the figures of the one you mean:
+   **Reading one particular prediction.** Once you have more than one, do not assume that `#/prediction` shows the latest. Each prediction with its own `name` has its own directory, so report on the directory of the one you mean:
 
    ```bash
-   uv run apex report ~/.apex/service/configs/UI/owner/run_b/predictions/forecast_1 --plots
+   uv run apex report ~/.apex/service/configs/UI/owner/runs/run_b/predictions/forecast_1 --plots
    ```
 
-   The figures go to the `report` folder of that prediction directory. Compare their vectors, dates and values with what `#/prediction` shows. If they differ, the page is showing another prediction, and the figures are the ones that belong to `forecast_1`.
+   The figures go to the `report` folder of that prediction directory. They belong to `forecast_1`, so read that prediction from them.
 
 4. **Read it.** A prediction that worked shows percentiles of the forecast for each vector over time and, in a synthetic case where you forecast `truth` and set `scores`, forecast scores. With both `prior` and `posterior` listed, compare their percentiles: over the history period the posterior should follow the observed data more closely, and beyond it the posterior's p10 to p90 band is usually narrower than the prior's. If the page shows nothing, check that the prediction job ended without an error and that the `editor` did not hold or refuse the submission.
 
-A natural next step is to vary one thing, such as `percentile_convention`, or to add `iteration:1` to `ensembles`. For `iteration:1`, first run `uv run apex report` on the history-matching run and check that its data mismatch history goes beyond the starting value, so that the run has made an update. Do not overwrite the file you just used: save the edited file under a new file name, give it a new `name`, validate, and submit it as a new prediction.
+A natural next step is to vary one thing, such as `percentile_convention`, or to add `iteration:1` to `ensembles`. For `iteration:1`, first run `uv run apex report` on the history-matching run and check that its data mismatch history lists at least one step after the starting one, so that the run has made an update.
+
+To keep your first file, make a copy of it in the workspace folder and edit the copy. Use your own file name if it differs from `forecast_1.toml`, and your own root if `roots` is set:
+
+```bash
+cp ~/.apex/service/configs/forecast_1.toml ~/.apex/service/configs/forecast_2.toml
+```
+
+Reload the `editor`, open `forecast_2.toml`, set `name = "forecast_2"`, make your change, then save, validate and submit it as a new prediction.
 
 ## Pitfalls
 
@@ -469,7 +492,7 @@ A natural next step is to vary one thing, such as `percentile_convention`, or to
 - **A terminal on the wrong machine or account.** `~` then points to a different home folder, and your runs are not there.
 - **A failing history check.** Check `run_dir` and `vectors` before anything else.
 - **A new file that the `editor` does not list.** Copy an example from `examples`, or save the `.toml` file in the workspace folder, then reload.
-- **Vectors from another case.** Keep an example's `vectors` only if the example is for your case; otherwise use the ones your case reports.
+- **Vectors from another case.** Keep an example's `vectors` only if the example is for your case; otherwise use the ones your case reports, or `*`.
 - **Different services roots.** The approval is kept under a services root, so a terminal on a different root may not find the token. Use the same `APEX_HOME` or pass `--root`.
 - **A costly first example.** If the plan is above `max_runs` or `max_simulator_runs` (either one), the submission is held. Pick a cheaper example rather than editing a large one.
 - **A held submission** does not run until `apex approve TOKEN` has been run; then press submit again on the unchanged file.
@@ -480,7 +503,7 @@ A natural next step is to vary one thing, such as `percentile_convention`, or to
 - **Wrong folder in the terminal.** Type `uv run apex ...` from the APEX folder.
 - **Saving without validating.** Validate in the `editor` first.
 - **Guessing option names.** Check `plugins` for exact names, types and defaults.
-- **A method option in the wrong section.** Shared keys such as `max_iterations` go in `[method]`; the method's own options go in `[method.options]`.
+- **A method option in the wrong section.** Keys such as `strategy` and `max_iterations` go in `[method]`; the method's own options go in `[method.options]`.
 - **A strategy that does not fit the method.** `full` is refused by `esmda`; use `approx` there.
 - **Examples are copies.** Edit your copy, not the catalogue.
 - **Stop is not instant.** A run stops at its next checkpoint.

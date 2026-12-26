@@ -43,6 +43,14 @@ from apex.storage.run_directory import RunDirectory
 NUMBER_RTOL = 0.005
 #: A number written in a fact's text: "0.0338", "78.8", "-1.5e+04" (a sign only before digits).
 _NUMBER = re.compile(r"(?<![\w.])[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?(?![\w])")
+#: Fields that say which run or study it was, and where, when and with what it ran. Their digits
+#: (a folder or a name ``run-123412``, a version, a time) are no results: no number may cite them.
+_NOT_RESULTS = frozenset(
+    {"path", "run_dir", "run_id", "job_id", "provenance", "name", "study", "case"}
+)
+#: An absolute path within a fact's text ("/srv/run-123412/case", "~/cases/run-7"); a number
+#: after a slash ("5/20") is none.
+_PATH = re.compile(r"(?<![\w./~])~?/(?=[^\s'\"`,;:()]*[^\W\d]|\.)[^\s'\"`,;:()]+")
 #: The longest setup value a report shows, in characters (the facts keep it whole).
 SETUP_CHARS = 300
 #: Paired differences below this p-value are called significant in the rules' report.
@@ -536,8 +544,18 @@ def fact_numbers(facts: BaseModel) -> list[float]:
 
     Numbers written in the facts' text count too: the monitor's findings and the diagnosis'
     causes state theirs in their evidence ("permx 0.0338", "78.8%"), and a key number
-    citing them is true (release-tester N30).
+    citing them is true (release-tester N30). What identifies the run is left out
+    (:data:`_NOT_RESULTS`, also where a text repeats it, and absolute paths): an invented
+    number within :data:`NUMBER_RTOL` of a folder's digits would pass for a fact
+    (release-tester H47).
     """
+    document = facts.model_dump(mode="json")
+    labels = _labels(document)
+    named = (
+        re.compile(rf"(?<![\w.-])(?:{'|'.join(map(re.escape, labels))})(?![\w-]|\.\d)")
+        if labels
+        else None
+    )
     found: list[float] = []
 
     def walk(value: object) -> None:
@@ -547,19 +565,50 @@ def fact_numbers(facts: BaseModel) -> list[float]:
             if math.isfinite(value):
                 found.append(float(value))
         elif isinstance(value, str):
-            for match in _NUMBER.finditer(value):
+            text = _PATH.sub(" ", value)
+            for match in _NUMBER.finditer(named.sub(" ", text) if named else text):
                 number = float(match.group())
                 if math.isfinite(number):
                     found.append(number)
         elif isinstance(value, dict):
-            for item in value.values():
-                walk(item)
+            for key, item in value.items():
+                if key not in _NOT_RESULTS:
+                    walk(item)
         elif isinstance(value, list | tuple):
             for item in value:
                 walk(item)
 
-    walk(facts.model_dump(mode="json"))
+    walk(document)
     return found
+
+
+def _labels(document: object) -> list[str]:
+    """Return the names, ids and folders in the facts whose digits read as numbers, longest first.
+
+    The facts' texts repeat them ("gies run run-123412 is complete"). One without a letter is
+    left out: it cannot be told from a number of the text ("100 members" in a run "100").
+    """
+    found: set[str] = set()
+
+    def walk(value: object, label: bool) -> None:
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if key != "provenance":
+                    walk(item, key in _NOT_RESULTS)
+        elif isinstance(value, list | tuple):
+            for item in value:
+                walk(item, label)
+        elif label and isinstance(value, str):
+            found.update(
+                part
+                for part in {value, *value.split("/")}
+                if _NUMBER.search(part)
+                and not _NUMBER.fullmatch(part)
+                and any(c.isalpha() for c in part)
+            )
+
+    walk(document, False)
+    return sorted(found, key=lambda label: (-len(label), label))
 
 
 # ---------------------------------------------------------------------- rules
