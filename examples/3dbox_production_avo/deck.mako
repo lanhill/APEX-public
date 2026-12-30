@@ -131,10 +131,9 @@ SCHEDULE =============================================================
 RPTSCHED
  'NEWTON=2' /
 
--- A restart at the start (the baseline of 4-D and gravity data): OPM Flow writes report
--- step 0's restart by the control in force before the first report time, so BASIC=2 holds
--- until the first DATES (which also gives one at 2022-02-01); then none but at the AVO
--- vintages (set around their dates below).
+-- A restart at the start (the baseline of 4-D and gravity data): SOLUTION asks OPM Flow for
+-- report step 0's. BASIC=2 here holds until the first DATES (which gives one at 2022-02-01);
+-- then none but at the AVO vintages (set around their dates below).
 RPTRST
  BASIC=2 DEN RPORV /
 

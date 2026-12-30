@@ -86,6 +86,7 @@ from pydantic import (
 
 from apex.core.agents import AgentContribution, contributed_agents
 from apex.core.errors import ConfigError
+from apex.core.figures import Viewers
 from apex.core.llm import LLMSection as LLMSection  # moved to core
 from apex.domain.config import _Strict
 
@@ -258,6 +259,30 @@ class PlotterSection(_Strict):
     # every run and user: each loads iterates and renders large figures, beside the
     # simulations. A drawing beyond it is refused, not queued.
     max_drawings: int = Field(default=2, ge=1, le=16)
+    # The external 3D viewers of the figures resinsight and paraview, by name on the PATH
+    # or by path (never a figure's option: no request names a program). resinsight needs a
+    # build with its Python server, xvfb the X server without a screen it draws into.
+    # Empty: that viewer is switched off, also if it is installed.
+    resinsight: str = "ResInsight"
+    xvfb: str = Field(default="Xvfb", min_length=1)
+    pvbatch: str = "pvbatch"
+    # The Pythons that have rips (ResInsight's client) and PyVista; default: APEX's own.
+    # pyvista_python empty: PyVista is switched off.
+    resinsight_python: str | None = None
+    pyvista_python: str | None = None
+    # What one figure's viewer may take: cores, memory per process and time.
+    viewer_cores: int = Field(default=4, ge=1)
+    viewer_memory_gb: float = Field(default=8.0, gt=0)
+    viewer_timeout_s: float = Field(default=900.0, gt=0)
+
+    def viewers(self) -> Viewers:
+        """Return the external viewers and their limits, as figures read them."""
+        return Viewers(
+            resinsight=self.resinsight, resinsight_python=self.resinsight_python,
+            xvfb=self.xvfb, pvbatch=self.pvbatch, pyvista_python=self.pyvista_python,
+            cores=self.viewer_cores, memory_gb=self.viewer_memory_gb,
+            timeout_s=self.viewer_timeout_s,
+        )  # fmt: skip
 
 
 class GeomodelerSection(_Strict):

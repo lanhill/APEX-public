@@ -18,7 +18,10 @@ from typing import Any
 import numpy as np
 
 from apex.reporting.plots import FONT_SIZE, INK, POSTERIOR, PRIOR, _pyplot
-from apex.reporting.result_plots import _save
+from apex.reporting.result_plots import SERIES, _save
+
+_MARKERS = ("o", "s", "^", "D")
+_LINES = ("-", "--", ":", "-.")
 
 
 def objective_figure(
@@ -82,6 +85,51 @@ def front_figure(front: Mapping[str, Any], path: Path, *, font_size: float = FON
     ax.set_title("Pareto front (parallel coordinates)")
     ax.axhline(0, color=INK, linewidth=0.5)
     ax.legend(frameon=False)
+    return _save(fig, path)
+
+
+def fronts_figure(
+    fronts: Mapping[str, Sequence[Sequence[float]]],
+    names: Sequence[str],
+    path: Path,
+    *,
+    title: str = "Pareto fronts",
+    font_size: float = FONT_SIZE,
+) -> Path:
+    """Write several fronts of the same objectives in one figure; return the PNG.
+
+    ``fronts[arm]`` holds an arm's members (its replicates' together), each its objectives in
+    the order of ``names``. Two objectives give a scatter, more parallel coordinates over the
+    fronts' common range. Arms differ by colour and, after the palette's four, by marker or
+    line style too.
+    """
+    plt = _pyplot(font_size)
+    arms = {arm: np.asarray(members, dtype=float) for arm, members in fronts.items()}
+    if not arms or any(F.ndim != 2 or F.shape[1] != len(names) for F in arms.values()):
+        raise ValueError(f"every front needs members of {len(names)} objectives")
+    n = len(SERIES)
+    two = len(names) == 2
+    fig, ax = plt.subplots(figsize=(7, 5) if two else (1.6 * len(names) + 3, 4.5))
+    union = np.concatenate(list(arms.values()))
+    lo, hi = union.min(axis=0), union.max(axis=0)
+    for i, (arm, F) in enumerate(arms.items()):
+        colour, style = SERIES[i % n], (i // n) % len(_MARKERS)
+        if two:
+            ax.scatter(F[:, 0], F[:, 1], s=26, color=colour, marker=_MARKERS[style],
+                       edgecolors="white", linewidths=0.5, zorder=3, label=arm)  # fmt: skip
+            continue
+        scaled = (F - lo) / np.where(hi > lo, hi - lo, 1.0)
+        lines = ax.plot(np.arange(len(names)), scaled.T, color=colour, alpha=0.5, linewidth=1,
+                        linestyle=_LINES[style])  # fmt: skip
+        lines[0].set_label(arm)
+    if two:
+        ax.set_xlabel(f"{names[0]} (minimised)")
+        ax.set_ylabel(f"{names[1]} (minimised)")
+    else:
+        ax.set_xticks(np.arange(len(names)), names)
+        ax.set_ylabel("scaled to the fronts' range (0: best)")
+    ax.set_title(title)
+    ax.legend(frameon=False, loc="center left", bbox_to_anchor=(1.0, 0.5))
     return _save(fig, path)
 
 

@@ -1199,7 +1199,9 @@ def test_the_comparison_tells_another_methods_option_from_a_default() -> None:
     assert esmda["method.options.inflation"] == [4, 4]
     # A section no arm uses stays "none", and an option the method has but the arm leaves
     # out is still the plugin's default.
-    assert "method.localization" not in differs["c | chop"]
+    # CHOP's length scales are its own localization (#324), not an unused section.
+    assert chop["method.localization"].startswith("within the method chop (")
+    assert esmda["method.localization"] == "none"
     trials = {"max_trials_per_iteration": 3}
     with_option = [cell("g1", {"method": {"name": "gies", "options": trials}}),
                    cell("g2", {"method": {"name": "gies", "options": {}}})]  # fmt: skip
@@ -1936,6 +1938,66 @@ def test_a_cost_line_multiplies_equal_arms(tmp_path: Path, linear_case: CaseFact
                                    f"{result['cost']} simulator runs at most")  # fmt: skip
 
 
+def test_a_study_of_fixed_and_bounded_arms_says_which_is_which(
+    tmp_path: Path, linear_case: CaseFactory
+) -> None:
+    """#326: ES-MDA's fixed runs were matched to the most GIES may use, as an equal budget."""
+    _, _, store, assistant = _planning(tmp_path, linear_case, None)
+    chat = store.create("plan")
+    tools = {t.name: t for t in assistant.planning_tools(chat.id, None)}
+    plan = tools["plan_study"]
+    esmda = {"name": "esmda", "options": {"inflation": [2, 2]}}
+    gies = {"name": "gies", "max_iterations": 2}
+    lm = {"name": "lm_enrml", "max_iterations": 2}
+
+    def planned(name: str, **methods: Mapping[str, object]) -> dict[str, Any]:
+        result: dict[str, Any] = plan.handler(
+            plan.arguments(case="alpha/config.toml", goal="compare them", budget=20000,
+                           name=name, replicates=2, methods=methods)
+        )  # fmt: skip
+        return result
+
+    mixed = planned("mixed", esmda=esmda, gies=gies)
+    kinds = mixed["cost_basis"]["arms"]
+    assert {k.split(" | ")[1]: v for k, v in kinds.items()} == {
+        "esmda": "fixed", "gies": "at most"}  # fmt: skip
+    assert "may use far fewer" in mixed["cost_basis"]["say"]
+    assert "actually used" in mixed["cost_basis"]["say"]
+    esmda_part, gies_part, total = mixed["cost_line"].split("; ")
+    assert esmda_part.endswith(" (fixed)")
+    assert gies_part.endswith(" (at most)")
+    assert total == f"in total {mixed['cost']} simulator runs at most"
+    assert "'cost_basis'" in mixed["next"]
+    # The draft read or revised later says it too: the budgets were matched in a revision.
+    read = tools["read_draft"]
+    assert read.handler(read.arguments(draft=mixed["draft"]))["cost_basis"]["arms"] == kinds
+    for alike in (planned("bounds", gies=gies, lm=lm),
+                  planned("schedules", esmda=esmda, es={"name": "es"})):  # fmt: skip
+        assert "cost_basis" not in alike
+        assert "(fixed)" not in alike["cost_line"]
+
+
+def test_arms_of_equal_cost_but_different_kinds_are_told_apart() -> None:
+    """#326: 'n arms x r replicates x 60 runs' would hide that one arm's 60 is a bound."""
+    from types import SimpleNamespace
+
+    from apex.agents.chat import _cost_line, _runs_kind
+
+    def cell(name: str, method: str, engine: str | None = None, **config: object) -> object:
+        dumped = {"method": {"name": method, "options": {}}}
+        shown = SimpleNamespace(model_dump=lambda mode: dumped, **config)
+        return SimpleNamespace(case="c", method=name, variant="", engine=engine, config=shown)
+
+    assert _cost_line([cell("a", "esmda"), cell("b", "gies")], [60, 60], 120) == (
+        "c | a: 1 x 60 = 60 (fixed); c | b: 1 x 60 = 60 (at most); "
+        "in total 120 simulator runs at most"
+    )
+    assert _runs_kind(cell("chop", "chop")) == "at most"  # by its inner method, GIES
+    assert _runs_kind(cell("ert", "gies", engine="ert")) == "fixed"  # the case's own method
+    assert _runs_kind(cell("s", "gies", surrogate=object())) is None  # its checks
+    assert _runs_kind(cell("other", "no_such_method")) is None
+
+
 def test_a_comparison_with_the_cases_own_algorithm_is_planned_not_asked() -> None:
     """Reported issues #254/#255: asked to compare ES-MDA with the case's own algorithm,
     also ES-MDA, the assistant stopped after case_info and asked, so nothing was costed or
@@ -2339,6 +2401,54 @@ def test_a_strategy_that_localizes_by_itself_shows_its_localization() -> None:
     held = _comparison([cell("a", "local_analysis", given), cell("b", "local_analysis", given)])
     assert held["held_fixed"]["method.localization.name"] == "distance"
     assert "caveat you add about a plan concerns a setting the plan shows" in SYSTEM
+
+
+def test_chops_own_localization_is_shown_and_its_absence_beside_it_said() -> None:
+    """A reported issue (#324): CHOP estimates length scales, a localization, and ES-MDA beside
+    it had none; the plan read "no localization" for both and the answer did not say it."""
+    from types import SimpleNamespace
+
+    from apex.agents.chat import _comparison, _Matching
+
+    def cell(
+        name: str, options: dict[str, object], localization: object = None, variant: str = ""
+    ) -> SimpleNamespace:
+        dumped = {"method": {"name": name, "options": options, "localization": localization}}
+        config = SimpleNamespace(run=SimpleNamespace(seed=1), model_dump=lambda mode: dumped)
+        return SimpleNamespace(config=config, replicate=0, case="c", method=name, variant=variant)
+
+    def said(cells: list[SimpleNamespace], intended: dict[str, frozenset[str]]) -> list[str]:
+        result = _comparison(cells, _Matching([None] * len(cells), {}, intended))
+        return [u for u in result.get("unmatched", []) if u.startswith("localization:")]
+
+    esmda = cell("esmda", {"inflation": [4, 4]})
+    given = {"name": "distance", "options": {}}
+    differs = _comparison([cell("chop", {}), esmda])["differs"]
+    within = differs["c | chop"]["method.localization"]
+    assert within.startswith("within the method chop (its length_scale component, estimated")
+    assert differs["c | esmda"]["method.localization"] == "none"
+
+    [difference] = said([cell("chop", {}), esmda], {})
+    assert "c | chop: within the method chop" in difference
+    assert "c | esmda: none" in difference
+    # Localized in both, or in neither (CHOP estimating only the gain's inflation): no word.
+    assert not said([cell("chop", {}), cell("esmda", {"inflation": [4]}, given)], {})
+    inflated = cell("chop", {"components": [{"name": "gain_inflation"}]})
+    assert not said([inflated, esmda], {})
+    assert _comparison([inflated, esmda])["held_fixed"].get("method.localization") is None
+    # Another engine's arm holds the case's method, which it does not run: nothing is said.
+    ert = cell("chop", {})
+    ert.engine = object()
+    assert not said([ert, esmda], {})
+    # Both methods with and without a localization: that is what the study compares.
+    pairs = [cell("gies", {}), cell("gies", {}, given), esmda, cell("esmda", {}, given)]
+    for arm, label in zip(pairs, ("g", "g-loc", "e", "e-loc"), strict=True):
+        arm.method = label
+    assert not said(pairs, {})
+    # A localization given to one method only is said too; one a variant adds is intended.
+    assert said([cell("gies", {}, given), esmda], {})
+    added = [cell("gies", {}, given, "loc"), cell("esmda", {}, None, "loc")]
+    assert not said(added, {"loc": frozenset({"method.localization.name"})})
 
 
 def test_the_assistant_takes_a_runs_stop_reason_from_the_tools() -> None:

@@ -386,6 +386,24 @@ class MetricComparison(_Document):
     differences: list[PairedDifference]
 
 
+class StudyFront(_Document):
+    """One finished cell's Pareto front in a study of optimizations."""
+
+    case: str
+    method: str | None = None
+    variant: str
+    replicate: int
+    objective_names: list[str]
+    objectives: list[list[float]] = Field(
+        description="Each feasible member's objectives (all minimised), sorted by the first; "
+        "empty when no member is feasible."
+    )
+
+    def arm(self) -> str:
+        """Return ``method/variant`` (``variant`` without methods)."""
+        return self.variant if self.method is None else f"{self.method}/{self.variant}"
+
+
 class Comparison(_Document):
     """A study's comparison of its variants, at each run's posterior."""
 
@@ -402,6 +420,13 @@ class Comparison(_Document):
         default_factory=list,
         description="Cells the study does not run, each {label, reason} (e.g. a "
         "localization variant of an ERT method).",
+    )
+    fronts: list[StudyFront] = Field(
+        default_factory=list,
+        # Left out when empty: clients from before it refuse keys they do not know.
+        exclude_if=lambda fronts: not fronts,
+        description="The finished cells' Pareto fronts, several objectives only: those of one "
+        "case with the same objectives may be drawn together.",
     )
 
 

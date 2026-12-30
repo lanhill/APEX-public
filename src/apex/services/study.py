@@ -30,6 +30,7 @@ from apex.domain.services import (
     MetricComparison,
     PairedDifference,
     RunPlan,
+    StudyFront,
     Validation,
     VariantStats,
 )
@@ -917,6 +918,7 @@ def comparison_from_values(
     missing: list[str],
     skipped: list[dict[str, str]],
     engines: Mapping[str, str] | None = None,
+    fronts: Sequence[StudyFront] = (),
 ) -> Comparison:
     """Return (and write to ``directory``) a study's comparison from its cells' values.
 
@@ -1006,6 +1008,7 @@ def comparison_from_values(
         notes=notes,
         missing=missing,
         skipped=skipped,
+        fronts=list(fronts),
     )
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "comparison.json").write_text(comparison.model_dump_json(indent=2))

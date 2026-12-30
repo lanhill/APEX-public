@@ -114,8 +114,8 @@ class DiagnosisFacts(BaseModel):
     strategy_localizes: bool = Field(
         default=False,
         description="Whether the update strategy localizes by itself (adaptive_rows, the "
-        "local analyses, ERT's ert_adaptive and ert_localized), with or without a "
-        "localization plugin (#261).",
+        "local analyses, ERT's ert_adaptive and ert_localized), or the method does (chop "
+        "with a length_scale component), with or without a localization plugin (#261).",
     )
     has_validation: bool = Field(description="Whether [validation] holds data out.")
     synthetic: bool
@@ -259,9 +259,12 @@ def diagnose_facts(
         strategy=config.method.strategy.name if config.method.strategy else None,
         localization=config.method.localization.name if config.method.localization else None,
         # #261: a strategy that localizes by itself (adaptive_rows) is not "no localization",
-        # so the rules do not recommend adding one.
+        # so the rules do not recommend adding one; nor is CHOP with its length scales, which
+        # refuses one (#324).
         strategy_localizes=strategy_localization(
-            {"name": config.method.strategy.name} if config.method.strategy else None, None
+            {"name": config.method.strategy.name} if config.method.strategy else None,
+            None,
+            {"name": config.method.name, "options": config.method.options},
         )
         is not None,
         has_validation=config.validation is not None,
@@ -370,9 +373,12 @@ def rules(
 
 def _recommend(facts: DiagnosisFacts, codes: set[str]) -> list[Recommendation]:
     """Return the rules' recommendations for the causes found."""
+    from apex.services.plugins import takes_localization
+
     out: list[Recommendation] = []
     spurious = codes & {"ensemble_collapse", "overcorrection", "mismatch_increased"}
-    if spurious and facts.localization is None and not facts.strategy_localizes:
+    localizable = not facts.strategy_localizes and takes_localization(facts.observation.method)
+    if spurious and facts.localization is None and localizable:
         name = default_localization(facts.observation.method)
         out.append(Recommendation(
             change=f"Localize the update with adaptive localization ({name})",
@@ -386,7 +392,7 @@ def _recommend(facts: DiagnosisFacts, codes: set[str]) -> list[Recommendation]:
         out.append(Recommendation(
             change="Use more members, or smaller steps (for ES-MDA, more steps with larger "
             "inflation factors), and check that the data errors are not too small",
-            rationale="the localized update still moved the ensemble away from the data: "
+            rationale="the update still moved the ensemble away from the data: "
             "the steps are too large for what the ensemble can estimate",
             addresses=["mismatch_increased"],
         ))  # fmt: skip

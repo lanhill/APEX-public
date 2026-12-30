@@ -365,11 +365,15 @@ class RemoteClient:
         """Return a study's status: its job, with every cell's state."""
         return JobStatus.model_validate(self._call("GET", f"/studies/{name}"))
 
-    def compare(self, study: str, *, metrics: Sequence[str] | None = None) -> Comparison:
-        """Compare a study's variants at each run's posterior."""
-        params = {"metric": list(metrics)} if metrics else None
+    def compare(
+        self, study: str, *, metrics: Sequence[str] | None = None, fronts: bool = False
+    ) -> Comparison:
+        """Compare a study's variants at each run's posterior (``fronts``: with Pareto fronts)."""
+        params: dict[str, Any] = {"metric": list(metrics)} if metrics else {}
+        if fronts:
+            params["fronts"] = "true"
         return Comparison.model_validate(
-            self._call("GET", f"/studies/{study}/comparison", params=params)
+            self._call("GET", f"/studies/{study}/comparison", params=params or None)
         )
 
     def run_summary(self, run: str) -> RunSummary:

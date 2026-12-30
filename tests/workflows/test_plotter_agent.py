@@ -532,3 +532,90 @@ def test_the_assistants_plot_run_queues_behind_a_drawing(
     finally:
         os.close(held)
         os.close(drawer)
+
+
+def test_the_background_drawer_runs_the_settings_viewers(
+    tmp_path: Path, linear_case: CaseFactory
+) -> None:
+    """The detached process gets the programs of ``[agents.plotter]`` with its plan."""
+    import time
+
+    from apex.core.figures import FigureRequest
+    from apex.services.figures import drawing_state, start_drawing
+
+    run_dir = _run(linear_case)
+    settings = PlotterSection(dpi_scale=0.05, resinsight="my-own-viewer")
+    output = start_drawing(run_dir, [FigureRequest("resinsight")], viewers=settings.viewers())
+    for _ in range(600):
+        if (state := drawing_state(output))["state"] != "drawing":
+            break
+        time.sleep(0.1)
+    assert state["state"] == "done"
+    assert "my-own-viewer is not installed" in state["figures"][0]["skipped"]
+
+
+def test_a_runs_grid_file_is_found_or_the_reason_said(
+    tmp_path: Path, linear_case: CaseFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``--grid-file``, else the one a kept simulation folder holds."""
+    import shutil
+
+    from apex.core.figures import GridGeometryError, GridView
+    from apex.services.figure_view import StoredRunView, run_view
+    from apex.storage.egrid import EgridGeometry
+
+    example = Path(__file__).resolve().parents[2] / "examples" / "3dbox_production_avo"
+    egrid = example / "REF.EGRID"
+    run_dir = _run(linear_case)
+    dims = run_view(run_dir, grid_file=egrid)
+    monkeypatch.setattr(StoredRunView, "grid", lambda self, name: GridView((2, 2, 1)))
+    with pytest.raises(GridGeometryError, match=r"is of a .* grid, m of a"):
+        dims.geometry("m")
+    with pytest.raises(GridGeometryError, match="no grid file"):
+        run_view(run_dir).geometry("m")
+    with pytest.raises(GridGeometryError, match=r"no grid file GONE\.EGRID"):
+        run_view(run_dir, grid_file=tmp_path / "GONE.EGRID").geometry("m")
+    broken = tmp_path / "BROKEN.EGRID"
+    broken.write_text("not a grid")
+    with pytest.raises(GridGeometryError, match="cannot be read"):
+        run_view(run_dir, grid_file=broken).geometry("m")
+
+    # Of a run that kept simulations: a failed member's damaged file is passed over.
+    for member, source in (("member_0", broken), ("member_1", egrid)):
+        kept = run_dir / "simulations" / "iter_1" / member
+        kept.mkdir(parents=True, exist_ok=True)
+        shutil.copy(source, kept / "CASE.EGRID")
+    size = EgridGeometry(egrid).dims
+    monkeypatch.setattr(StoredRunView, "grid", lambda self, name: GridView(size))
+    found = run_view(run_dir).geometry("m")
+    assert (found.source.name, found.source.parent.name) == ("CASE.EGRID", "member_1")
+
+
+def test_a_grid_file_in_a_closed_folder_does_not_stop_other_plots(
+    tmp_path: Path, linear_case: CaseFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``is_file`` raises ``PermissionError`` there: every plot of the run failed."""
+    from apex.agents.plotter import plot_facts, rules
+    from apex.core.figures import GridView
+    from apex.services.figure_view import StoredRunView, run_view
+
+    run_dir = _run(linear_case)
+    closed = tmp_path / "closed" / "CASE.EGRID"
+    really = Path.is_file
+
+    def is_file(self: Path) -> bool:
+        if self == closed:
+            raise PermissionError(13, "Permission denied", str(self))
+        return really(self)
+
+    monkeypatch.setattr(Path, "is_file", is_file)
+    monkeypatch.setattr(StoredRunView, "grid", lambda self, name: GridView((2, 2, 1)))
+    pvbatch = tmp_path / "pvbatch"
+    pvbatch.write_text("#!/bin/sh\n")
+    pvbatch.chmod(0o755)
+    view = run_view(run_dir, viewers=PlotterSection(pvbatch=str(pvbatch)).viewers(),
+                    grid_file=closed)  # fmt: skip
+    said = plot_facts(view)["figures"]["paraview"]["applies"]
+    assert "CASE.EGRID cannot be read as a grid (Permission denied)" in str(said)
+    assert str(tmp_path) not in str(said)
+    assert rules("the objective", view).figures

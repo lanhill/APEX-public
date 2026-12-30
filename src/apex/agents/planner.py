@@ -432,9 +432,12 @@ def method_differences(facts: PlanFacts, proposal: StudyProposal) -> list[str]:
         default = " (its default)" if entry.strategy is None else ""
         if their_name != our_name:
             # Information, not a proposal: a method may not take the case's strategy.
-            notes.append(f"{label}'s strategy is {their_name or 'its default'}{default}; the "
-                         f"case's is {our_name or 'its default'} (the case's localization, "
-                         f"{facts.localization or 'none'}, is every arm's)")  # fmt: skip
+            notes.append(
+                f"{label}'s strategy is {their_name or 'its default'}{default}; the "
+                f"case's is {our_name or 'its default'} (the case's localization, "
+                f"{facts.localization or _own_localization(facts) or 'none'}, is "
+                + ("its method's own)" if _own_localization(facts) else "every arm's)")
+            )
         elif theirs is not None and ours is not None and (
             (theirs.get("options") or {}) != (ours.get("options") or {})
         ):  # fmt: skip
@@ -442,6 +445,13 @@ def method_differences(facts: PlanFacts, proposal: StudyProposal) -> list[str]:
                          f"{theirs.get('options') or 'its defaults'} against "
                          f"{ours.get('options') or 'its defaults'}")  # fmt: skip
     return notes
+
+
+def _own_localization(facts: PlanFacts) -> str | None:
+    """Return how the case's method localizes by itself (CHOP), if it does."""
+    from apex.services.plugins import strategy_localization
+
+    return strategy_localization(None, facts.localization, facts.case_method)
 
 
 #: Strategy options a compared arm takes from the case when both strategies have them: the
@@ -640,6 +650,8 @@ def rules(facts: PlanFacts, goal: str, thresholds: PlannerSection | None = None)
     Replicates are as many as the budget allows, capped by ``max_replicates``, never fewer
     than one (a plan over budget is then flagged by :meth:`Planner.check`).
     """
+    from apex.services.plugins import takes_localization
+
     t = thresholds or PlannerSection()
     variants = [VariantProposal(name="baseline", patch={}, rationale="the case as configured")]
     if ert_localization_goal(facts, goal) and ert_localization_obstacle(facts) is None:
@@ -647,7 +659,9 @@ def rules(facts: PlanFacts, goal: str, thresholds: PlannerSection | None = None)
     if "ert" in facts.engines and _wants_ert(goal):
         return _ert_rules(facts, goal, t)
     small: list[VariantProposal] = []
-    if facts.localization is None:
+    # CHOP refuses any localization but its own components' (#324).
+    refused = not takes_localization(facts.method)
+    if facts.localization is None and not refused:
         variants += _localization_variants(facts, goal)
         small = _smaller_ensemble(facts, goal, variants)
     both = len(variants) + len(small)
@@ -681,7 +695,8 @@ def rules(facts: PlanFacts, goal: str, thresholds: PlannerSection | None = None)
         hypothesis=_rules_hypothesis(
             facts.case,
             variants,
-            facts.localization,
+            facts.localization or _own_localization(facts),
+            refused=refused,
             limited=bool(left_out) and (facts.max_cells is None or cells > 1),
         ),
         variants=variants,
@@ -708,6 +723,7 @@ def _rules_hypothesis(
     localization: str | None,
     *,
     limited: bool = False,
+    refused: bool = False,
 ) -> str:
     """Say what the rules' study of variants compares (never the goal's question: H32).
 
@@ -720,6 +736,9 @@ def _rules_hypothesis(
         why = (
             f"it already has localization ({localization}), so the rules have no variant to compare"
             if localization is not None
+            else "its method takes no [method.localization], so the rules have no variant to "
+            "compare"
+            if refused
             else "[agents.planner] max_variants allows no second variant"
             if limited
             else "not even one replicate of a second variant fits the budget"

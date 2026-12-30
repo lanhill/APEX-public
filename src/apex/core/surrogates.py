@@ -63,6 +63,22 @@ Optional capabilities, read with ``getattr`` as the simulators' are:
   take no graph): a build whose plugin instance does not take it records none. A refit in
   history matching hands the new model the one the active model was fitted on, when the
   plugin gives it (``fitted_connectivity()``);
+- ``control_variables``, a ``tuple[str, ...]`` of the instance (optional): the
+  inputs it takes as controls although they are variables of the case's state. A plugin
+  that takes controls should say, ``()`` for none: without the attribute, or with ``None``,
+  a history-matching case's runs of the same model cannot be told, which a build says; a
+  plugin that wraps another passes its word on (:func:`control_variables_of`). The other
+  inputs are what makes a run's model: runs that agree in them exactly share it
+  (:func:`equal_columns`);
+- ``leaves_out_models``, a ``bool`` of the instance (``False`` by default): its fitting
+  procedure may only be validated on models it has not seen, so a build's folds keep all runs
+  of a model together (``[design] fold_by = "model"``), and held-out runs that share a
+  model with training runs are refused;
+- ``refuses_build`` (:class:`BuildRefuser`): why the plugin, as its options make it, cannot be
+  fitted on a build's data, asked before the build's runs;
+- ``fit_fields``, a ``tuple[str, ...]`` of the instance (``()`` by default): state fields its
+  fit reads and it does not predict. A build saves those its ``[case] fields`` lists for the
+  fit; they are not gated, nor in the model's manifest (:func:`fit_fields_of`);
 - ``requires``, a ``tuple[str, ...]`` of simulator capabilities the plugin needs to be
   trained (the intrusive reduced models); none by default;
 - ``version``, a ``str`` recorded in the manifest;
@@ -169,6 +185,10 @@ class RefitOptions(Protocol):
     fit estimated that the configuration asked to keep through the refits). The refitter
     accepts only options of the plugin that name nothing (numbers, flags, text): an option
     declared as a file, code, a program, its arguments, a host or a mapping is refused.
+
+    A model may also have ``version_options``, a tuple naming those of them the next version
+    of a registered model keeps where its configuration does not give them: what the
+    model is, such as an option whose default has changed since, not what its fit estimated.
     """
 
     def refit_options(self) -> Mapping[str, object]:
@@ -299,6 +319,59 @@ class WorkflowRefuser(Protocol):
 
         A build for an optimization asks before the fit: a model not fitted yet returns
         ``None`` for what it cannot tell, and never raises.
+        """
+        ...
+
+
+@dataclass(frozen=True)
+class BuildRequest:
+    """What a build will give a plugin's fit, known before any run (:class:`BuildRefuser`).
+
+    Attributes
+    ----------
+    keys
+        The data the surrogate will answer.
+    fit_only_keys
+        The data the runs return for the fit alone (``[case] fit_only``).
+    fields, field_times
+        The state fields saved with every run, and their times.
+    runs
+        The training runs of the smallest fit: the build's, or a fold's. (A plan that chooses
+        its runs as it goes also fits on its first, smaller batches.)
+    optimization
+        Whether the build is an optimization's, which takes no fields.
+    models
+        At most how many different models (state variables but the controls) the smallest fit
+        has; ``None`` while it is not known. A build asks again once its design is drawn.
+    runs_made
+        Whether the runs exist already (another run's or build's, or a store's): a refusal
+        saves none, and their data cannot be changed.
+    """
+
+    keys: tuple[DataKey, ...]
+    fit_only_keys: tuple[DataKey, ...] = ()
+    fields: tuple[str, ...] = ()
+    field_times: tuple[str, ...] = ()
+    runs: int = 0
+    optimization: bool = False
+    models: int | None = None
+    runs_made: bool = False
+
+
+@runtime_checkable
+class BuildRefuser(Protocol):
+    """A surrogate that cannot be fitted on every build's runs (optional).
+
+    A build asks an unfitted model before any run: what its fit would refuse afterwards costs
+    the runs, all of them where the remedy changes the data they return.
+    """
+
+    def refuses_build(self, request: BuildRequest) -> str | None:
+        """Return why the plugin cannot be fitted on the build's runs, or ``None``.
+
+        The reason completes "the surrogate cannot be fitted on this build's runs: ..." and
+        says what to change. What cannot be told yet is not refused, unless the remedy costs no
+        run and the runs are still to be made; nothing is raised.
         """
         ...
 
@@ -758,6 +831,18 @@ def _derived_note(plugin: str) -> None:
     logger.debug("surrogate plugin %s declares no capabilities: derived from its methods", plugin)
 
 
+def control_variables_of(model: object) -> tuple[str, ...] | None:
+    """Return the state's variables ``model`` takes as controls; ``None`` if it does not say.
+
+    Its ``control_variables``. Without the attribute: none for a plugin
+    that takes no controls, unknown for one that does.
+    """
+    if hasattr(model, "control_variables"):
+        declared = model.control_variables
+        return None if declared is None else tuple(str(name) for name in declared)
+    return None if "controls" in capabilities_of(model).inputs else ()
+
+
 def capabilities_of(model: object) -> SurrogateCapabilities:
     """Return the capabilities of a surrogate plugin's class or of a model (an instance).
 
@@ -810,6 +895,35 @@ def capabilities_of(model: object) -> SurrogateCapabilities:
         outputs=frozenset({"responses", "fields"} if fields else {"responses"}),
         uncertainty=_has(model, "predict_std"),
     )
+
+
+def equal_columns(
+    inputs: Mapping[str, NDArray[np.float64]], names: Sequence[str]
+) -> NDArray[np.int64]:
+    """Return a label per run, the same for runs whose variables ``names`` are equal.
+
+    ``inputs`` holds ``(size, n_runs)`` arrays; values are compared exactly, every variable
+    of ``names`` stacked. Labels count from 0 in the order of the runs. A plugin that leaves
+    runs out in its own fit groups them with this, as a build's folds do
+    (16).
+
+    Raises
+    ------
+    ValueError
+        If ``names`` is empty: there is nothing to compare.
+    """
+    if not names:
+        raise ValueError("no variable is named to compare the runs by")
+    stacked = np.concatenate([np.asarray(inputs[n], dtype=np.float64) for n in names])
+    seen: dict[bytes, int] = {}
+    # + 0.0: a negative zero is the same value.
+    return np.array([seen.setdefault(np.ascontiguousarray(stacked[:, j] + 0.0).tobytes(), len(seen))
+                     for j in range(stacked.shape[1])], dtype=np.int64)  # fmt: skip
+
+
+def fit_fields_of(model: object) -> tuple[str, ...]:
+    """Return the state fields a model's fit reads without predicting them (``fit_fields``)."""
+    return tuple(getattr(model, "fit_fields", ()))
 
 
 def predicts_fields(model: object) -> TypeGuard[FieldSurrogate]:

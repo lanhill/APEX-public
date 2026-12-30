@@ -23,7 +23,7 @@ import math
 import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Annotated, Any, Literal, Self
@@ -511,6 +511,33 @@ class SnapshotSet:
             else self.fit_only_outputs[:, index],
         )  # fmt: skip
 
+    def with_extra_runs(
+        self, calibration: Sequence[int], coarse_only: Sequence[int]
+    ) -> "SnapshotSet":
+        """Return the set with only these of its calibration runs and coarse-only members.
+
+        Both by position; none left is a set without them.
+        """
+        changes: dict[str, Any] = {}
+        if self.calibration_inputs is not None and self.calibration_outputs is not None:
+            index = np.asarray(calibration, dtype=np.intp)
+            kept = index.size > 0
+            changes |= {
+                "calibration_inputs": {k: v[:, index] for k, v in self.calibration_inputs.items()}
+                if kept else None,
+                "calibration_outputs": self.calibration_outputs[:, index] if kept else None,
+                "calibration_ids": tuple(self.calibration_ids[i] for i in index),
+            }  # fmt: skip
+        if self.coarse_only_inputs is not None and self.coarse_only_outputs is not None:
+            index = np.asarray(coarse_only, dtype=np.intp)
+            kept = index.size > 0
+            changes |= {
+                "coarse_only_inputs": {k: v[:, index] for k, v in self.coarse_only_inputs.items()}
+                if kept else None,
+                "coarse_only_outputs": self.coarse_only_outputs[:, index] if kept else None,
+            }  # fmt: skip
+        return replace(self, **changes) if changes else self
+
     def digest(self) -> str:
         """Return the SHA-256 of the set's content: arrays, keys, ids and provenance.
 
@@ -996,6 +1023,9 @@ FOLDS_NOTE = (
     "its procedure was"
 )
 
+#: What :data:`FOLDS_NOTE` gets added when the folds keep a model's runs together.
+FOLDS_BY_MODEL_NOTE = "; each fold left out all runs of its models (fold_by = 'model')"
+
 
 class FoldGate(_Frozen):
     """One fold of a build validated by folds: its runs and its own errors (recorded only)."""
@@ -1021,7 +1051,22 @@ class FoldValidation(_Frozen):
     folds: int = Field(ge=2, description="K, the number of folds.")
     fold_seed: int = Field(ge=0, description="The seed of the split.")
     per_fold: list[FoldGate]
+    fold_by: Literal["run", "model"] = Field(
+        default="run", description="What a fold leaves out: single runs, or whole models."
+    )
+    models_per_fold: list[int] | None = Field(
+        default=None, description="fold_by = 'model': the number of models in each fold."
+    )
     note: str = FOLDS_NOTE
+
+    @model_serializer(mode="wrap")
+    def _without_defaults(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        # Folds of single runs keep the bytes they had before folds of models existed.
+        document: dict[str, Any] = handler(self)
+        if self.fold_by == "run":
+            document.pop("fold_by", None)
+            document.pop("models_per_fold", None)
+        return document
 
 
 # ----------------------------------------------------------------------------- manifest
@@ -1388,7 +1433,8 @@ class DesignSection(_Frozen):
     ``folds`` (K, default 5) near-equal folds (``numpy.array_split``); each fold is predicted
     by the plugin fitted on the other folds' runs, the gate is evaluated once over every
     run's out-of-fold prediction, and the shipped model is fitted on every run, so it is not
-    itself gated. Not for a plan of the registry that fits as it goes.
+    itself gated. Not for a plan of the registry that fits as it goes. With ``fold_by =
+    "model"`` the models are cut into folds instead, each with all its runs.
     """
 
     plan: str = Field(
@@ -1422,6 +1468,12 @@ class DesignSection(_Frozen):
         default=None,
         ge=0,
         description="validation = 'folds': the seed of the split (default: [surrogate] seed).",
+    )
+    fold_by: Literal["run", "model"] | None = Field(
+        default=None,
+        description="validation = 'folds': what a fold leaves out. run: single runs; model: "
+        "all runs of the same model (runs whose inputs other than the controls are equal). "
+        "Unset: run, unless the plugin needs model.",
     )
     box: dict[str, tuple[float, float]] = Field(
         default_factory=dict,
@@ -1498,7 +1550,7 @@ class DesignSection(_Frozen):
         # keep their configurations' and fingerprints' bytes.
         if document.get("validation") == "held_out":
             document.pop("validation", None)
-        for name in ("folds", "fold_seed"):
+        for name in ("folds", "fold_seed", "fold_by"):
             if document.get(name) is None:
                 document.pop(name, None)
         # And the run store's folder: builds of other plans keep their bytes.
@@ -1531,7 +1583,7 @@ class DesignSection(_Frozen):
                     "(or set validation = 'folds' to gate its fitting procedure by K-fold "
                     "cross-validation on the training runs)"
                 )
-            given = [n for n in ("folds", "fold_seed") if getattr(self, n) is not None]
+            given = [n for n in ("folds", "fold_seed", "fold_by") if getattr(self, n) is not None]
             if given:
                 raise ValueError(f"{', '.join(given)} is for validation = 'folds'")
             return self
@@ -1784,6 +1836,12 @@ class SurrogateBuildPlan(_Frozen):
     plan: str
     training: int
     held_out: int
+    fold_by: Literal["run", "model"] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="validation = 'folds': what a fold leaves out, single runs or all runs of "
+        "a model (absent: gated on held-out runs, or the plugin is not installed to say).",
+    )
     folds: int | None = Field(
         default=None,
         exclude_if=lambda value: value is None,

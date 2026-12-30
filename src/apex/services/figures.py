@@ -9,12 +9,12 @@ was drawn and what was skipped, and why.
 import json
 import logging
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from apex.core.errors import ConfigError, PluginError
-from apex.core.figures import FigureRequest, RunView
+from apex.core.figures import FigureRequest, RunView, Viewers
 from apex.core.plugins import figure_presets, figures
 from apex.services.figure_view import run_view
 
@@ -207,6 +207,21 @@ def _shown(reason: str, run_path: Path) -> str:
     return reason.replace(str(Path(run_path).resolve()), "<run>").replace(str(run_path), "<run>")
 
 
+def pictures(folder: Path) -> list[Path]:
+    """Return the finished PNG figures under ``folder``, sorted.
+
+    Not those in hidden folders: a drawing keeps its unfinished pictures in one, which is
+    gone when it ends. A folder that vanishes meanwhile is passed over.
+    """
+    import os
+
+    found = []
+    for parent, folders, files in os.walk(folder):
+        folders[:] = [name for name in folders if not name.startswith(".")]
+        found += [Path(parent) / name for name in files if name.endswith(".png")]
+    return sorted(found)
+
+
 #: Held by the drawing process (``start_drawing``) until it exits, crash or not.
 LOCK_FILE = "plot.lock"
 
@@ -291,6 +306,7 @@ def start_drawing(
     output_dir: Path | None = None,
     dpi_scale: float = 1.0,
     max_drawings: int = 2,
+    viewers: Viewers | None = None,
 ) -> Path:
     """Draw ``requests`` in a detached process, and return the output folder at once.
 
@@ -311,7 +327,7 @@ def start_drawing(
     # Under the queue's lock as a queued start (review): a start failing after a request
     # queued behind it would strand that request.
     output, _ = queue_drawing(run_path, requests, output_dir=output_dir, dpi_scale=dpi_scale,
-                              max_drawings=max_drawings, queue=False)  # fmt: skip
+                              max_drawings=max_drawings, queue=False, viewers=viewers)  # fmt: skip
     return output
 
 
@@ -331,6 +347,7 @@ def queue_drawing(
     dpi_scale: float = 1.0,
     max_drawings: int = 2,
     queue: bool = True,
+    viewers: Viewers | None = None,
 ) -> tuple[Path, bool]:
     """Start a drawing as :func:`start_drawing`, or queue it behind the one running.
 
@@ -369,6 +386,8 @@ def queue_drawing(
                 raise ConfigError(
                     "this run's figures are being drawn: try again when they are done"
                 )
+            # Without the viewers: the running drawer keeps those it was started with, and
+            # reads no program from a file that waits in the run's folder.
             _write_queued(output, _plan(run_path, requests, output, dpi_scale))
             return output, True
         try:
@@ -377,7 +396,7 @@ def queue_drawing(
         except OSError as error:
             os.close(fd)  # never kept: the run would read as drawing for the service's life
             raise ConfigError(f"the drawing could not start: {error.strerror}") from None
-        _spawn(run_path, requests, output, fd, dpi_scale, max_drawings)
+        _spawn(run_path, requests, output, fd, dpi_scale, max_drawings, viewers)
         return output, False
     finally:
         os.close(lock)
@@ -441,6 +460,7 @@ def _spawn(
     fd: int,
     dpi_scale: float,
     max_drawings: int,
+    viewers: Viewers | None,
 ) -> None:
     """Start the detached drawer with the folder's lock ``fd`` (closed here either way)."""
     import os
@@ -475,6 +495,7 @@ def _spawn(
         # The locks' descriptor numbers survive pass_fds: the drawer releases them by
         # number before it lets go of the queue (main).
         plan_file.write_text(json.dumps({**_plan(run_path, requests, output, dpi_scale),
+                                         "viewers": asdict(viewers or Viewers()),
                                          "lock_fd": fd, "drawer_fd": drawer,
                                          "slot_fd": slot},
                                         default=str))  # fmt: skip
@@ -528,6 +549,7 @@ def main(plan_file: str) -> int:
     lock_fd: int | None = None
     drawer_fd: int | None = None
     slot_fd: int | None = None
+    viewers: Viewers | None = None
 
     def failed(error: str) -> None:
         # Server paths masked: the run's, the output's and the plan's (it reaches the web UI).
@@ -548,10 +570,12 @@ def main(plan_file: str) -> int:
                 drawer_fd = plan.get("drawer_fd", drawer_fd)
                 slot_fd = plan.get("slot_fd", slot_fd)
                 run_path = Path(plan["run"])
+                if viewers is None:  # the plan this process was started with
+                    viewers = replace(Viewers(), **plan.get("viewers", {}))
                 draw(run_path, [FigureRequest(r["figure"], r["options"], r["subdir"])
                                 for r in plan["requests"]],
                      output_dir=output, dpi_scale=float(plan["dpi_scale"]),
-                     locked=True)  # fmt: skip
+                     view=run_view(run_path, viewers=viewers), locked=True)  # fmt: skip
             except (Exception, SystemExit) as error:  # noqa: BLE001 (recorded for the reader)
                 failed(f"{type(error).__name__}: {error}")
                 code = 1

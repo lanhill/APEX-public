@@ -327,8 +327,114 @@ def test_invalid_storage_options_are_refused(options: dict[str, Any], message: s
         PriorAdaptiveLocalization([4], **options)
 
 
+def test_keep_taper_must_be_a_boolean() -> None:
+    with pytest.raises(ValueError, match="keep_taper must be true or false"):
+        PriorAdaptiveLocalization([4], keep_taper=1)  # type: ignore[arg-type]
+
+
 def test_auto_packs_a_hard_taper_and_recomputes_a_smooth_one() -> None:
     assert PriorAdaptiveLocalization([4]).storage == "packed"
     assert PriorAdaptiveLocalization([4], taper="soft").storage == "recompute"
     assert PriorAdaptiveLocalization([4], taper="sigmoid").storage == "recompute"
     assert PriorAdaptiveLocalization([4], taper_storage="dense").storage == "dense"
+
+
+def _steps(loc: PriorAdaptiveLocalization, seed: int = 5) -> list[bytes]:
+    """Three updates' steps, for the shared and the per-member gains."""
+    found = []
+    for k in range(3):
+        state, _, gain, innov = _ensemble(seed + k, sum(SIZES), N_DATA, N_ENS)
+        gains = [gain * (1 + 0.1 * j) for j in range(N_ENS)]
+        found.append(_bits(loc.localized_step(state, gain, innov, None)))
+        found.append(_bits(loc.localized_member_steps(state, gains, innov, None)))
+    return found
+
+
+@pytest.mark.parametrize("variant", VARIANTS, ids=lambda v: "-".join(map(str, v.values())))
+@pytest.mark.parametrize("block_rows", [0, 5, 4096])
+@pytest.mark.parametrize("restricted", [False, True])
+def test_a_kept_taper_gives_the_same_bits(
+    variant: dict[str, Any], block_rows: int, restricted: bool
+) -> None:
+    options = {**variant, "taper_storage": "recompute", "block_rows": block_rows}
+    again, *_ = _prepared({**options, "keep_taper": False}, restricted)
+    kept, *_ = _prepared({**options, "keep_taper": True}, restricted)
+    unset, *_ = _prepared(options, restricted)
+    expected = _steps(again)
+    assert _steps(kept) == expected
+    assert _steps(unset) == expected
+    assert not again._kept
+    assert sum(rows.shape[0] for rows in kept._kept.values()) == sum(SIZES)
+    # The checkpoint does not know of it.
+    ours, theirs = kept.export_state(), again.export_state()
+    assert ours.keys() == theirs.keys()
+    assert all(_bits(ours[k]) == _bits(theirs[k]) for k in ours)
+
+
+def test_a_kept_taper_is_built_once_and_forgotten_with_its_prior(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[int] = []
+    original = module._taper_values
+
+    def counted(*args: Any) -> NDArray[np.float64]:  # noqa: ANN401
+        calls.append(1)
+        return original(*args)
+
+    monkeypatch.setattr(module, "_taper_values", counted)
+    options = {"taper": "soft", "block_rows": 7}
+    loc, *_ = _prepared(options, True)
+    assert not calls
+    _steps(loc)
+    once = len(calls)
+    _steps(loc)
+    assert len(calls) == once
+
+    # Another prior: the kept rows must not survive prepare() or restore_state().
+    other, *_ = _prepared(options, True, seed=8)
+    expected = _steps(other)
+    state, predicted, _, _ = _ensemble(8, sum(SIZES), N_DATA, N_ENS)
+    restored, *_ = _prepared(options, True)
+    _steps(restored)
+    restored.restore_state(other.export_state())
+    assert _steps(restored) == expected
+    loc.prepare(state, predicted, _keys(N_DATA), np.random.default_rng(11))
+    assert _steps(loc) == expected
+
+
+def test_kept_rows_through_blas_and_with_fewer_members() -> None:
+    """Sizes of BLAS's blocked kernels; members lost between the updates."""
+    state, predicted, gain, innov = _ensemble(4, 3003, 400, 60)
+    found = []
+    for keep in (False, True):
+        loc = PriorAdaptiveLocalization([3003], taper="soft", block_rows=1000, keep_taper=keep)
+        loc.prepare(state, predicted, _keys(400), np.random.default_rng(1))
+        steps = [loc.localized_step(state[:, :n], gain[:n], innov[:, :n], None)
+                 for n in (60, 60, 51)]  # fmt: skip
+        assert len(loc._kept) == (4 if keep else 0)
+        found.append([_bits(step) for step in steps])
+    assert found[0] == found[1]
+
+
+def test_only_an_unset_option_has_a_size_limit(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    n_bytes = sum(SIZES) * N_DATA * 8
+    for limit, kept in ((n_bytes, True), (n_bytes - 1, False)):
+        monkeypatch.setattr(module, "KEPT_TAPER_BYTES", limit)
+        loc, *_ = _prepared({"taper": "soft"}, False)
+        _steps(loc)
+        assert bool(loc._kept) is kept
+        # Said aloud, and once, although every block of every update asks.
+        assert caplog.text.count("keep_taper = true keeps it in memory") == int(not kept)
+    asked, *_ = _prepared({"taper": "soft", "keep_taper": True}, False)
+    _steps(asked)
+    assert asked._kept
+    # "recompute" given by name asks for little memory.
+    named, *_ = _prepared({"taper": "soft", "taper_storage": "recompute"}, False)
+    _steps(named)
+    assert not named._kept
+    # A packed taper is in memory already.
+    packed, *_ = _prepared({"taper": "hard", "keep_taper": True}, False)
+    _steps(packed)
+    assert not packed._kept

@@ -14,6 +14,8 @@
   two-way time; the attributes on traces with known values.
 """
 
+import tracemalloc
+
 import numpy as np
 import pytest
 from numpy.typing import NDArray
@@ -29,6 +31,7 @@ from apex.algorithms.geophysics import (
     TimeAxis,
     Zoeppritz,
     avo_attributes,
+    seismic,
     time_window,
 )
 
@@ -295,3 +298,75 @@ def test_the_time_shift_attribute_is_not_a_reduction_of_the_traces() -> None:
     assert attribute.is_map
     with pytest.raises(TypeError, match="computed from the columns"):
         attribute(np.zeros((1, 1, 3)), np.ones(3, dtype=bool))
+
+
+@pytest.mark.parametrize("sampled", [False, True])
+@pytest.mark.parametrize("n_angle", [1, 2, 3, 5])
+@pytest.mark.parametrize("n_z", [1, 12, 31])
+def test_the_chunk_size_changes_no_bit_of_the_traces(
+    n_z: int, n_angle: int, sampled: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run's forecasts must not depend on the chunk: it may resume across a change."""
+    rng = np.random.default_rng([n_z, n_angle])
+    shape = (45, n_z)
+    vp = rng.uniform(2500.0, 3300.0, shape)
+    thickness = rng.uniform(1.0, 8.0, shape)
+    thickness[rng.random(shape) < 0.15] = 0.0  # pinched out
+    columns = Columns.of(
+        top_depth=rng.uniform(2400.0, 2450.0, shape[0]),
+        thickness=thickness,
+        vp=vp,
+        vs=vp / rng.uniform(1.7, 2.0, shape),
+        rho=rng.uniform(2100.0, 2400.0, shape),
+    )
+    options: dict[str, object] = {"angles_deg": tuple(np.linspace(5.0, 25.0, n_angle))}
+    if sampled:
+        lag: Floats = 0.001 * np.arange(-40.0, 41.0)
+        samples = RickerWavelet(45.0, 0.1)(lag) * np.hanning(lag.size)
+        options["wavelet"] = SampledWavelet(samples, 0.001, 40)
+    model = _model(**options)
+    traces = []
+    # Whole, as before 2**17 (these are small), the default, one trace at a time, uneven.
+    for elements in (2**24, seismic._CHUNK_ELEMENTS, 1, 7 * (n_z + 1) * model.time.times.size):
+        monkeypatch.setattr(seismic, "_CHUNK_ELEMENTS", elements)
+        traces.append(model.traces(columns).tobytes())
+    assert len(set(traces)) == 1
+
+
+def test_the_synthesis_needs_little_memory_beside_the_traces() -> None:
+    rng = np.random.default_rng(0)
+    shape = (2000, 9)
+    vp = rng.uniform(2500.0, 3300.0, shape)
+    columns = Columns.of(rng.uniform(2400.0, 2450.0, shape[0]), np.full(shape, 5.0), vp, vp / 1.8,
+                      np.full(shape, 2300.0))  # fmt: skip
+    model = _model()
+    tracemalloc.start()
+    try:
+        traces = model.traces(columns)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    wavelets = shape[0] * (shape[1] + 1) * traces.shape[-1] * 8
+    assert peak < wavelets  # the whole wavelet matrix is never held
+
+
+@pytest.mark.parametrize("n_time", [1, 2, 60])
+def test_the_chunk_size_changes_no_bit_for_mixed_memory_layouts(
+    n_time: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """einsum picks its summation order from the strides, seen with one output time."""
+    rng = np.random.default_rng(3)
+    shape = (17, 9)
+    vp = rng.uniform(2500.0, 3300.0, shape)
+    columns = Columns.of(
+        rng.uniform(2400.0, 2450.0, shape[0]), np.asfortranarray(rng.uniform(1.0, 8.0, shape)),
+        np.asfortranarray(vp), vp / 1.8, rng.uniform(2100.0, 2400.0, shape),
+        np.asfortranarray(rng.random(shape) > 0.2),
+    )  # fmt: skip
+    model = _model(angles_deg=(10.0,), time=TimeAxis(2.0, 2.0 + 0.001 * (n_time - 0.5), 0.001))
+    traces = []
+    for elements in (2**24, 1, 7 * (shape[1] + 1) * n_time):
+        monkeypatch.setattr(seismic, "_CHUNK_ELEMENTS", elements)
+        traces.append(model.traces(columns).tobytes())
+    assert model.time.times.size == n_time
+    assert len(set(traces)) == 1

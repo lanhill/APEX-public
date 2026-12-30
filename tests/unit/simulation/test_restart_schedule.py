@@ -150,6 +150,39 @@ def test_rptsol_restart_writes_the_start(tmp_path: Path) -> None:
     assert restart_schedule(deck).restart_steps == (0,)
 
 
+@pytest.mark.parametrize("solution", ["RPTRST\n BASIC=2 DEN /", "RPTSOL\n RESTART=2 /"])
+def test_solutions_restart_is_written_though_the_schedule_starts_with_none(
+    tmp_path: Path, solution: str
+) -> None:
+    """A regression: the 3dBox AVO deck asks for the start's restart in SOLUTION and for
+    none at the top of the schedule. OPM Flow 2026.10 writes X0000 (100 stored runs), as
+    opm-common's ``must_write_rst_file(0)`` reads SOLUTION's control alone; it was refused.
+    """
+    deck = _deck(tmp_path, solution, "RPTRST\n BASIC=0 /\nDATES\n 1 FEB 2020 /\n/")
+    schedule = restart_schedule(deck)
+    assert schedule.restart_steps == (0,)
+    assert schedule.unresolved == ()
+
+
+def test_solutions_basic_0_after_rptsol_drops_the_starts_restart(tmp_path: Path) -> None:
+    """opm-common's ``handleRPTRSTSOLUTION``: BASIC=0 withdraws the restart asked before it."""
+    deck = _deck(tmp_path, "RPTSOL\n RESTART=2 /\nRPTRST\n BASIC=0 /", "DATES\n 1 FEB 2020 /\n/")
+    assert restart_schedule(deck).restart_steps == ()
+
+
+@pytest.mark.parametrize(
+    "solution", ["RPTRST\n BASIC=0 /", "RPTRST\n BASIC=0 /\nRPTRST\n BASIC=2 /"]
+)
+def test_a_start_solution_turned_off_is_not_said_to_have_a_restart(
+    tmp_path: Path, solution: str
+) -> None:
+    """opm-common's ``must_write_rst_file(0)`` reads SOLUTION's control, which BASIC=0 turns
+    off for good: BASIC=2 after it, there or in the schedule, governs the later steps only.
+    It was said to be written, so that a run reading it would have failed late."""
+    deck = _deck(tmp_path, solution, "RPTRST\n BASIC=2 /\nDATES\n 1 FEB 2020 /\n/")
+    assert restart_schedule(deck).restart_steps == (1,)
+
+
 def test_reading_stops_at_end_and_notes_what_it_does_not_follow(tmp_path: Path) -> None:
     deck = _deck(
         tmp_path,

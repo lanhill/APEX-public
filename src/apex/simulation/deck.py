@@ -1414,12 +1414,15 @@ def restart_schedule(template_path: Path, case_dir: Path | None = None) -> Resta
       6 are BASIC and FREQ) and ``RPTSCHED`` ``RESTART=n`` (BASIC ``min(2, n)``, FREQ 1,
       unless BASIC is over 2) set the control; FREQ keeps its last value when not given.
       ``RPTSCHED NOTHING`` clears it.
-    - Report step 0 (``START``) has a restart when the control in force before the first
-      report time (``SOLUTION``'s ``RPTRST`` and the schedule's first block) has BASIC 1
-      or 2, or ``RPTSOL`` ``RESTART`` > 1. (Measured on 5Spots: OPM Flow writes ``X0000``
-      for ``RPTRST BASIC=2`` at the top of the schedule; the ``SOLUTION`` case follows
-      opm-common's ``RSTConfig::first``, not a run.) BASIC 3 to 5 write none there (OPM's
-      ``must_write_rst_file(0)`` reads only ``write_rst_file``); ``SAVE`` there is noted.
+    - Report step 0 (``START``): OPM's ``must_write_rst_file(0)`` reads ``SOLUTION``'s
+      control alone, and writes unless ``RPTRST BASIC=0`` there turned it off (no later
+      BASIC turns it on again, ``RPTSOL`` ``RESTART`` > 1 does). So a restart ``SOLUTION``
+      asks for (BASIC 1 or 2, ``RPTSOL``) is written whatever the schedule then sets, and
+      one it turned off is not. (Measured: OPM Flow 2026.10 writes ``X0000`` for BASIC=2
+      in ``SOLUTION`` with BASIC=0 at the top of the schedule, the 3dBox AVO case.) Where
+      ``SOLUTION`` says neither, OPM's default is not relied on, since Eclipse has none:
+      the start then counts as written with BASIC 1 or 2 before the first report time.
+      ``SAVE`` there writes it in any case.
     - Report step k ≥ 1, at the k-th report time, is decided by the control in force
       when that time is reached, i.e. after the keywords before it (opm-common's
       ``Schedule::must_write_rst_file`` reads ``snapshots[k - 1].rst_config()``): BASIC 0
@@ -1448,15 +1451,15 @@ def restart_schedule(template_path: Path, case_dir: Path | None = None) -> Resta
     times: list[dt.datetime] = []
     steps: list[int] = []  # restart events (OPM's restart_output)
     saved: set[int] = set()  # steps SAVE writes
-    initial = False
+    # What SOLUTION says of the start's restart: asked for, turned off, or nothing (None).
+    initial: bool | None = None
+    section = ""
 
     def decide(k: int) -> None:
         """Decide report step k's restart from the control in force before its time."""
         if k == 0:
-            if control.write is True or (initial and control.write is not False):
+            if control.write is True if initial is None else initial:
                 steps.append(0)
-            elif initial:
-                note("RPTSOL RESTART and RPTRST BASIC=0 before the first report time")
             return
         basic, freq = control.basic or 0, control.freq or 1
         if control.write is True:
@@ -1492,6 +1495,9 @@ def restart_schedule(template_path: Path, case_dir: Path | None = None) -> Resta
 
     restarts_from: bool | None = False
     for keyword, records, mako in events:
+        if keyword in _SECTIONS:
+            section = keyword
+            continue
         if keyword in _UNFOLLOWED:
             note(f"{keyword} is not followed")
             if keyword == "RESTART" and restarts_from is not True:
@@ -1524,7 +1530,8 @@ def restart_schedule(template_path: Path, case_dir: Path | None = None) -> Resta
                 restart = _mnemonic(record, "RESTART")
                 if integer_form:
                     note("RPTSOL in its integer form is not read")
-                initial = initial or (restart is not None and restart > 1)
+                if restart is not None and restart > 1:
+                    initial = True
             elif keyword == "RPTSCHED":
                 if re.search(r"\bNOTHING\b", record, re.IGNORECASE):
                     control.basic, control.write = None, None
@@ -1538,6 +1545,11 @@ def restart_schedule(template_path: Path, case_dir: Path | None = None) -> Resta
                 control.update(int(fields[0]), int(freq) if freq else None)
             else:
                 control.update(_mnemonic(record, "BASIC"), _mnemonic(record, "FREQ"))
+            if keyword == "RPTRST" and section == "SOLUTION":
+                if control.basic == 0:
+                    initial = False
+                elif control.write is True and initial is None:
+                    initial = True
         elif keyword == "SAVE" and times:
             # OPM's updateSAVE marks the block it is in: a restart at that block's report
             # time (write_rst_file(k) or snapshots[k].save()), not a restart event, so

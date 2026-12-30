@@ -747,6 +747,13 @@ def plot(
     output: Annotated[
         Path | None, typer.Option(help="Output folder (default <run>/report/plots).")
     ] = None,
+    grid_file: Annotated[
+        Path | None,
+        typer.Option(
+            help="The run's Eclipse grid file (EGRID), for 3D figures (resinsight, paraview) "
+            "of a run that kept none."
+        ),
+    ] = None,
     root: Root = None,
     no_llm: NoLLM = False,
     provider: Provider = None,
@@ -770,6 +777,7 @@ def plot(
             preset=preset,
             preset_options=dict.fromkeys(with_ or [], True),
             output_dir=output,
+            grid_file=grid_file,
         )
     except ApexError as error:
         raise _fail(error) from error

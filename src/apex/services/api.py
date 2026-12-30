@@ -1753,17 +1753,22 @@ class ApexService:
 
         return self.status(str(study_record(self, name)["job"]))
 
-    def compare(self, study: str, *, metrics: Sequence[str] | None = None) -> "Comparison":
+    def compare(
+        self, study: str, *, metrics: Sequence[str] | None = None, fronts: bool = False
+    ) -> "Comparison":
         """Compare a study's variants at each run's posterior (``comparison.json``/``.csv``).
 
-        A study of optimizations compares final and best objectives instead.
+        A study of optimizations compares final and best objectives instead; with
+        ``fronts``, the finished cells' Pareto fronts come with it.
         """
         from apex.services.study import compare_study, study_record
 
         if study_record(self, study).get("kind") == "optimization":
             from apex.services.optimization_study import compare_optimization_study
 
-            return compare_optimization_study(self, study, list(metrics) if metrics else None)
+            return compare_optimization_study(
+                self, study, list(metrics) if metrics else None, fronts=fronts
+            )
         return compare_study(self, study, metrics)
 
     # ------------------------------------------------------------------ results

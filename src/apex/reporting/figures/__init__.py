@@ -3,6 +3,6 @@
 ``services`` imports it to register the plugins, as for every plugin family.
 """
 
-from apex.reporting.figures import classic, geophysics
+from apex.reporting.figures import classic, geophysics, viewers
 
-__all__ = ["classic", "geophysics"]
+__all__ = ["classic", "geophysics", "viewers"]

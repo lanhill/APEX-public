@@ -7,11 +7,17 @@ rounding only; an older snapshot is pinned to ``taper_storage = "dense"``,
 """
 
 import json
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
 
+from apex.algorithms.data_assimilation.localization import PriorAdaptiveLocalization
+from apex.core import machine
+from apex.core.errors import ConfigError
+from apex.domain.config import MethodSection
+from apex.domain.state import StateLayout, StateVariable
 from apex.services import composition
 from apex.storage.run_directory import SNAPSHOT_VERSION, RunDirectory
 from apex.testing import CaseFactory
@@ -109,3 +115,114 @@ def test_an_older_run_resumes_as_the_dense_computation(linear_case: CaseFactory)
 
     np.testing.assert_array_equal(resumed.posterior, reference.posterior)
     assert resumed.history == reference.history
+
+
+def test_a_computers_default_changes_neither_the_run_nor_its_resume(
+    linear_case: CaseFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``machine-options.toml`` decides unasked; a stop and a resume under another one agree."""
+    built: list[bool | None] = []
+    original = PriorAdaptiveLocalization._keeps_rows
+
+    def recorded(self: PriorAdaptiveLocalization) -> bool:
+        built.append(self.keep_taper)
+        return original(self)
+
+    monkeypatch.setattr(PriorAdaptiveLocalization, "_keeps_rows", recorded)
+
+    def computer(keeps: bool | None) -> None:
+        folder = tmp_path / str(keeps) / "apex"
+        folder.mkdir(parents=True, exist_ok=True)
+        if keeps is not None:
+            text = f"[localization]\nkeep_taper = {str(keeps).lower()}\n"
+            (folder / machine.OPTIONS_FILE).write_text(text, encoding="utf-8")
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(folder.parent))
+
+    def case(name: str, more: str = "") -> Any:  # noqa: ANN401
+        method = (
+            'name = "esmda"\noptions = { inflation = [3, 3, 3] }\n'
+            'strategy = { name = "approx", options = { energy = 1.0 } }\n'
+            f'localization = {{ name = "adaptive_prior", options = {{ taper = "soft"{more} }} }}'
+        )
+        return linear_case(name=name, method=method, ensemble_size=20)
+
+    computer(keeps=False)
+    whole = case("whole")
+    composition.start(whole.config)
+    assert built
+    assert set(built) == {False}
+    built.clear()
+
+    computer(keeps=None)
+    parted = case("parted")
+    composition.start(parted.config, max_steps=1)
+    assert set(built) == {None}
+    built.clear()
+    run_dir = parted.directory / "runs" / "parted"
+    assert "keep_taper" not in (run_dir / "config.json").read_text()
+    computer(keeps=False)
+    composition.resume(run_dir)
+    assert set(built) == {False}
+    built.clear()
+
+    last = "checkpoints/iter_3.npz"
+    with (
+        np.load(whole.directory / "runs" / "whole" / last) as a,
+        np.load(run_dir / last) as b,
+    ):
+        assert a.files == b.files
+        assert all(a[k].tobytes() == b[k].tobytes() for k in a.files)
+
+    # The configuration's own choice wins.
+    composition.start(case("asked", ", keep_taper = true").config)
+    assert set(built) == {True}
+
+
+def _soft(name: str) -> dict[str, Any]:
+    localization = {"name": "adaptive_prior", "options": {"taper": "soft"}}
+    return {"name": name, "strategy": {"name": "rlmmac"}, "localization": localization}
+
+
+@pytest.mark.parametrize(
+    ("section", "one_update", "expected"),
+    [
+        (_soft("gies"), False, True),
+        (_soft("gies"), True, False),  # nothing to keep it for
+    ],
+)
+def test_the_computers_default_reaches_the_methods(
+    section: dict[str, Any],
+    one_update: bool,
+    expected: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    found: list[object] = []
+    original = composition._default_keep_taper
+
+    def recorded(localization: object, one_update: bool) -> None:
+        original(localization, one_update)
+        found.append(localization)
+
+    monkeypatch.setattr(composition, "_default_keep_taper", recorded)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    file = tmp_path / "apex" / machine.OPTIONS_FILE
+    file.parent.mkdir()
+    file.write_text("[localization]\nkeep_taper = true\n", encoding="utf-8")
+    layout = StateLayout([StateVariable("x", 5)])
+
+    def build(raw: dict[str, Any]) -> PriorAdaptiveLocalization:
+        method = MethodSection.model_validate(raw)
+        composition.build_method(method, layout, one_update=one_update)
+        assert isinstance(found[-1], PriorAdaptiveLocalization)
+        return found[-1]
+
+    assert build(section).keep_taper is expected
+
+    # A broken file stops a run that would read it, with its path, and no other.
+    file.write_text("[localization]\nkeep_taper = 1\n", encoding="utf-8")
+    if not one_update:
+        with pytest.raises(ConfigError, match=machine.OPTIONS_FILE):
+            build(section)
+    hard = json.loads(json.dumps(section).replace("soft", "hard"))
+    assert build(hard).keep_taper is None

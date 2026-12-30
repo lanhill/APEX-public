@@ -20,6 +20,7 @@ import typer
 from apex.core.errors import ApexError
 from apex.domain.services import OptimizationPlan, RunPlan
 from apex.services.api import SCHEMA_KINDS, ApexService, config_schema
+from apex.services.optimization_study import write_front_figures
 from apex.services.plugins import all_plugins
 from apex.storage.run_directory import RunDirectory
 
@@ -427,14 +428,27 @@ def study_compare(
     name: Annotated[str, typer.Argument(help="The study's name.")],
     metric: Annotated[list[str] | None, typer.Option(help="'metric:label'; repeatable.")] = None,
     as_json: Annotated[bool, typer.Option("--json", help="The comparison, as JSON.")] = False,
+    plots: Annotated[
+        bool, typer.Option(help="Draw the cells' Pareto fronts together (several objectives).")
+    ] = False,
     root: Root = None,
 ) -> None:
     """Compare a study's variants at each run's posterior."""
     service = ApexService(root)
     try:
-        comparison = service.compare(name, metrics=metric)
+        comparison = service.compare(name, metrics=metric, fronts=plots)
+        figures = write_front_figures(comparison, service.root / "studies" / name) if plots else []
     except ApexError as error:
         raise _fail(error) from error
+    for figure in figures:
+        typer.echo(str(figure), err=as_json)
+    for front in comparison.fronts:
+        if not front.objectives:
+            typer.secho(f"no feasible member, so not drawn: {front.case}/{front.arm()}/"
+                        f"r{front.replicate}", fg=typer.colors.YELLOW, err=True)  # fmt: skip
+    if plots and not comparison.fronts:
+        typer.secho("no Pareto fronts to draw: only a study's finished optimizations with "
+                    "several objectives have them", fg=typer.colors.YELLOW, err=True)  # fmt: skip
     if as_json:
         typer.echo(comparison.model_dump_json(indent=2))
         return

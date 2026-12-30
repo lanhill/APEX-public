@@ -174,3 +174,49 @@ sys.stdout.write(hashlib.sha256(out.tobytes()).hexdigest())
     first, second = _process(code, on).split(), _process(code, off).split()
     assert (first[0], second[0]) == ("None", "0")
     assert first[1] == second[1]
+
+
+def _options(folder: Path, text: str | None) -> dict[str, str]:
+    if text is not None:
+        (folder / "apex").mkdir(exist_ok=True)
+        (folder / "apex" / machine.OPTIONS_FILE).write_text(text, encoding="utf-8")
+    return {"XDG_CONFIG_HOME": str(folder)}
+
+
+@pytest.mark.parametrize(
+    ("text", "kept"),
+    [
+        (None, None),
+        ("", None),
+        ("[localization]\n", None),
+        ("[localization]\nkeep_taper = true\n", True),
+        ("[localization]\nkeep_taper = false\n", False),
+    ],
+)
+def test_the_machine_may_say_that_tapers_do_not_stay_in_memory(
+    tmp_path: Path, text: str | None, kept: bool | None
+) -> None:
+    assert machine.keeps_taper(_options(tmp_path, text)) is kept
+
+
+def test_an_unknown_default_is_ignored_aloud(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A newer version's entry must not stop this one."""
+    text = "[later]\nx = 1\n[localization]\nkeep_taper = false\ny = 2\n"
+    assert machine.keeps_taper(_options(tmp_path, text)) is False
+    assert "later" in caplog.text
+    assert "localization.y" in caplog.text
+
+
+@pytest.mark.parametrize("text", ["localization = 1", "[localization]\nkeep_taper = 0", "x = ["])
+def test_a_wrong_default_is_refused(tmp_path: Path, text: str) -> None:
+    with pytest.raises(ValueError, match=machine.OPTIONS_FILE):
+        machine.keeps_taper(_options(tmp_path, text))
+
+
+def test_the_options_file_does_not_disturb_the_settings_file(tmp_path: Path) -> None:
+    environ = _config(tmp_path, OFF)
+    _options(tmp_path, "[localization]\nkeep_taper = false\n")
+    machine.apply(environ)
+    assert environ[machine.HUGE_PAGES] == "0"

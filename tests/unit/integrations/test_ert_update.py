@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 
 from apex.algorithms.data_assimilation.data_error import DataErrorCovariance
+from apex.algorithms.data_assimilation.localization import PriorAdaptiveLocalization
 from apex.core.errors import ConfigError
 from apex.domain.observations import DataKey
 from apex.integrations.ert.update import (
@@ -114,6 +115,25 @@ def test_a_prior_localization_keeps_the_first_updates_taper(tmp_path: Path) -> N
     assert set(prepared) == {"taper_shape", "taper_ones", "taper_bits"}
     assert not np.array_equal(with_first["PERMX"], with_own["PERMX"])  # the taper is kept
     assert all(np.isfinite(v).all() for v in with_first.values())
+
+
+def test_an_update_keeps_no_taper_for_a_later_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each update builds its method anew: kept rows would only cost memory."""
+    kept: list[bool | None] = []
+    original = PriorAdaptiveLocalization._keeps_rows
+
+    def recorded(self: PriorAdaptiveLocalization) -> bool:
+        kept.append(self.keep_taper)
+        return original(self)
+
+    monkeypatch.setattr(PriorAdaptiveLocalization, "_keeps_rows", recorded)
+    localization = '{ name = "adaptive_prior", options = { taper = "soft" } }'
+    config = read_update_config(_apex_toml(tmp_path, f"{APPROX}localization = {localization}\n"))
+    apex_update(_input(), config, seed=7)
+    assert kept
+    assert set(kept) == {False}
 
 
 def test_streams_are_per_step_and_reproducible(tmp_path: Path) -> None:

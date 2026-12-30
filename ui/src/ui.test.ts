@@ -27,6 +27,7 @@ import { fmt, metricLabels,
   stepNumbers, niceTicks, scale, series } from "./chart";
 import {
   examplesByWorkflow,
+  frontGroups,
   frontMembers,
   hypervolumePoints,
   frontInfeasible,
@@ -1223,6 +1224,33 @@ describe("the assistant's optimization drafts (ADR 0048)", () => {
       "optimization draft written: UI/owner/drafts/c/esmda_npv.toml",
     );
     expect(stepText(event({ draft: "UI/owner/drafts/c/study_x.toml" }))).toBe("draft written: UI/owner/drafts/c/study_x.toml");
+  });
+});
+
+describe("a study's fronts together (ADR 0054)", () => {
+  const cell = { case: "c", method: "nsga2", variant: "base", objective_names: ["npv", "water"] };
+  it("pools an arm's replicates and names the cells without a feasible member", () => {
+    const [group, other, ...rest] = frontGroups([
+      { ...cell, replicate: 0, objectives: [[1, 2]] },
+      { ...cell, replicate: 1, objectives: [[0, 3]] },
+      { ...cell, method: "moead", replicate: 0, objectives: [[2, 1]] },
+      { ...cell, method: "moead", replicate: 1, objectives: [] },
+      { ...cell, method: null, case: "d", replicate: 0, objectives: [[5, 5]] },
+    ]);
+    expect(rest).toEqual([]);
+    expect(group?.arms).toEqual([
+      { label: "nsga2/base", objectives: [[1, 2], [0, 3]] },
+      { label: "moead/base", objectives: [[2, 1]] },
+    ]);
+    expect(group?.infeasible).toEqual(["moead/base/r1"]);
+    expect(other?.arms.map((a) => a.label)).toEqual(["base"]);
+  });
+  it("keeps other objectives apart, and has nothing to draw without fronts", () => {
+    expect(frontGroups([
+      { ...cell, replicate: 0, objectives: [[1, 2]] },
+      { ...cell, replicate: 0, objective_names: ["npv", "gas"], objectives: [[1, 2]] },
+    ])).toHaveLength(2);
+    expect(frontGroups([])).toEqual([]);
   });
 });
 

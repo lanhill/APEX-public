@@ -487,6 +487,12 @@ The comparison has each method and variant's mean and spread over the replicates
 - `objective:final` is the representative's first objective, by its statistic over the realizations (the mean unless `statistic` says otherwise).
 - `hypervolume:final` uses one reference point for the whole study: `[study] reference_point`, else the nadir of every finished cell's front plus 10 %. The cells must have the same objectives. It is computed only for fronts of up to four objectives; with more, its column stays empty.
 
+To see the methods' fronts together, open the study's page in the web UI, which draws the finished cells' feasible front members in one chart per case (click a method to hide it), or write the same figure, `fronts_<case>.png` and `.pdf` in the study's folder:
+
+```bash
+uv run apex study compare NAME --plots
+```
+
 ## Drafted from a history-matching case
 
 The web UI's assistant (tool `draft_optimization`), or `apex agent draft-optimization CASE --forecast-end DATE --wop ... --wwp ... --wwi ... --disc ... --producer-bhp LOW,HIGH` on the command line, drafts an optimization from a history-matching case on a deck simulator (`opm_flow`, `eclipse`). The case's history continues into a forecast with controls, and the objective is the forecast's NPV.

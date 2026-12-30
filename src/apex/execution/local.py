@@ -7,11 +7,10 @@ licences, the cores). Simulators without ``resources`` hold none.
 """
 
 import logging
-import multiprocessing
 import os
 import time
 from collections.abc import Mapping, Sequence
-from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, as_completed, wait
+from concurrent.futures import FIRST_COMPLETED, Future, as_completed, wait
 from dataclasses import dataclass
 from types import MappingProxyType
 
@@ -20,6 +19,7 @@ from numpy.typing import NDArray
 
 from apex.core.errors import MemberRefusal, SimulationError, TransientSimulationError
 from apex.core.plugins import executors
+from apex.core.process_pools import started_pool
 from apex.core.resources import ResourcePools
 from apex.core.simulation import (
     LaunchRule,
@@ -34,14 +34,6 @@ from apex.domain.observations import DataKey
 from apex.execution.resources import FilePools
 
 logger = logging.getLogger(__name__)
-
-#: How worker processes start. ``forkserver`` forks them from a small server process that
-#: imports nothing heavy, so they never inherit threads that a library started in the run's
-#: own process (OpenBLAS, pyarrow through pandas, ...): forking a multi-threaded process may
-#: deadlock the child. It is Python 3.14's default; results do not depend on it. Workers
-#: get the parent's import path, but not its loaded modules: a simulator must be importable
-#: by its module name (any installed plugin is; so is a script's module on sys.path).
-_START_METHOD = "forkserver" if "forkserver" in multiprocessing.get_all_start_methods() else "spawn"
 
 
 def _needs(simulator: Simulator) -> Mapping[str, int]:
@@ -269,8 +261,7 @@ class LocalProcessExecutor:
         pending = iter(candidates)
         exhausted = False
         in_flight: dict[Future[MemberResult], MemberInput] = {}
-        context = multiprocessing.get_context(_START_METHOD)
-        with ProcessPoolExecutor(max_workers=workers, mp_context=context) as pool:
+        with started_pool(workers) as pool:
             while True:
                 while not exhausted and len(in_flight) < workers:
                     ids = frozenset(m.member_id for m in in_flight.values())
@@ -304,8 +295,7 @@ class LocalProcessExecutor:
         if not members:
             return []
         workers = self._width(simulator, len(members))
-        context = multiprocessing.get_context(_START_METHOD)
-        with ProcessPoolExecutor(max_workers=workers, mp_context=context) as pool:
+        with started_pool(workers) as pool:
             futures = [
                 pool.submit(run_one, simulator, member, keys, self.pools, self.retry)
                 for member in members

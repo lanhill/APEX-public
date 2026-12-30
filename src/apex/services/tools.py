@@ -1082,6 +1082,7 @@ def _validate_surrogate(
             "held_out": plan.held_out,
             # Validated by folds: K; absent when gated on held-out runs.
             **({} if plan.folds is None else {"folds": plan.folds}),
+            **({} if plan.fold_by != "model" else {"fold_by": plan.fold_by}),
             "simulator_runs": plan.simulator_runs,
             "simulator": plan.simulator,
             "keys": plan.keys,
@@ -1435,7 +1436,9 @@ DESCRIPTIONS = {
     "checkpoint.",
     "resume_job": "Continue a stopped job. Needs the token from validate(resume_job=...).",
     "run_summary": "Get a run's results: iterations, data mismatch mean and std, metrics.",
-    "compare_study": "Compare a study's methods and variants at each run's posterior.",
+    "compare_study": "Compare a study's methods and variants at each run's posterior. A study "
+    "of optimizations with several objectives also has its cells' Pareto fronts drawn together "
+    "on its page in the web UI, and by 'apex study compare NAME --plots' (not in this answer).",
     "prediction_summary": "Get a finished prediction's statistics and scores.",
     "list_runs": "List runs, newest first (the first is the latest), optionally by "
     "annotation or name; next_offset gives the next page. "

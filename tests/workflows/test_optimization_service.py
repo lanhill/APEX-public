@@ -4,6 +4,7 @@ The objective is NPV on the ``toy_reservoir`` simulator (analytic, in the worker
 """
 
 import copy
+import json
 from pathlib import Path
 from typing import Any
 
@@ -282,6 +283,88 @@ def test_a_study_compares_fronts_by_hypervolume(service: ApexService, tmp_path: 
     assert set(hv) == {"small/base", "large/base"}
     assert all(0.0 < value < 1.1 * 10.0 for value in hv.values())
     assert by_metric["front_size:final"]["large/base"] >= 1
+
+    # The fronts together (#322): only when asked for, a model's prompt has no use for them.
+    from apex.services.optimization_study import write_front_figures
+
+    assert comparison.fronts == []
+    asked = service.compare("fronts", fronts=True)
+    assert [f.arm() for f in asked.fronts] == ["small/base", "large/base"]
+    for front in asked.fronts:
+        assert len(front.objective_names) == 2
+        assert len(front.objectives) == by_metric["front_size:final"][front.arm()]
+        assert front.objectives == sorted(front.objectives)
+    stored = json.loads((service.root / "studies" / "fronts" / "comparison.json").read_text())
+    assert len(stored["fronts"]) == 2
+    pytest.importorskip("matplotlib")
+    [figure] = write_front_figures(asked, tmp_path / "figures")
+    assert figure.name == "fronts_zdt1.png"
+    assert figure.with_suffix(".pdf").exists()
+    assert write_front_figures(comparison, tmp_path / "none") == []
+    from typer.testing import CliRunner
+
+    from apex.cli.main import app
+
+    cli = CliRunner().invoke(app, ["study", "compare", "fronts", "--plots", "--root",
+                                   str(service.root)])  # fmt: skip
+    assert cli.exit_code == 0, cli.output
+    assert (service.root / "studies" / "fronts" / "fronts_zdt1.pdf").exists()
+
+    # Over HTTP: the same with fronts=True, and no key an older client would refuse without.
+    testclient = pytest.importorskip("fastapi.testclient")
+    from apex.api.app import create_app
+    from apex.client import RemoteClient
+
+    http = testclient.TestClient(create_app(service.root, token="t"))
+    with RemoteClient("http://testserver", "t", http=http) as remote:
+        assert remote.compare("fronts", fronts=True).fronts == asked.fronts
+        assert remote.compare("fronts").fronts == []
+        answer = http.get("/v1/studies/fronts/comparison", headers={"Authorization": "Bearer t"})
+        assert answer.status_code == 200
+        assert "fronts" not in answer.json()
+
+
+def test_fronts_of_cases_with_dots_do_not_overwrite_each_other(tmp_path: Path) -> None:
+    pytest.importorskip("matplotlib")
+    from apex.domain.services import Comparison, StudyFront
+    from apex.services.optimization_study import write_front_figures
+
+    comparison = Comparison(study="s", replicates=1, reference="base", metrics=[], fronts=[
+        StudyFront(case=case, variant="base", replicate=0, objective_names=["a", "b"],
+                   objectives=[[0.0, 1.0], [1.0, 0.0]])
+        for case in ("spe1.a", "spe1.b", "spe1_a")
+    ])  # fmt: skip
+    written = write_front_figures(comparison, tmp_path)
+    assert len({p.name for p in written}) == 3
+    assert all(p.exists() for p in written)
+
+
+def test_a_front_leaves_out_infeasible_and_dominated_members(tmp_path: Path) -> None:
+    """Members beyond a constraint, and those the simulator's values dominate."""
+    from apex.domain.optimization_study import OptimizationStudyCell
+    from apex.services.optimization_study import _labelled_fronts, _study_fronts
+
+    (tmp_path / layout.PARETO).write_text(json.dumps({
+        "objective_names": ["a", "b"],
+        "objectives": [[3.0, 0.0], [1.0, 2.0], [0.0, 9.0], [2.0, 2.0]],
+        "violation": [0.0, 0.0, 0.5, 0.0], "dominated_by_simulator": [3],
+    }))  # fmt: skip
+    cell = OptimizationStudyCell(case="c", variant="base", replicate=0, seed=1,
+                                 optimization_id="i", run_dir=tmp_path, job="j")  # fmt: skip
+    [front] = _labelled_fronts([cell], _study_fronts([cell]))
+    assert front.objectives == [[1.0, 2.0], [3.0, 0.0]]
+
+
+@pytest.mark.parametrize("n_objectives", [2, 3])
+def test_more_arms_than_colours_are_drawn_together(tmp_path: Path, n_objectives: int) -> None:
+    pytest.importorskip("matplotlib")
+    from apex.reporting.optimization_plots import fronts_figure
+
+    names = [f"f{j}" for j in range(n_objectives)]
+    fronts = {f"arm{i}": [[float(i + j)] * n_objectives for j in range(3)] for i in range(6)}
+    assert fronts_figure(fronts, names, tmp_path / "many").stat().st_size > 0
+    with pytest.raises(ValueError, match="members of"):
+        fronts_figure({"a": [[1.0]]}, names, tmp_path / "bad")
 
 
 def test_a_studys_reference_point_is_refused_for_unlike_fronts(tmp_path: Path) -> None:

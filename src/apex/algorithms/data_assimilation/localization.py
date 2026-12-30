@@ -1015,6 +1015,9 @@ class AdaptiveLocalization(_AdaptiveBase):
         """No state to restore."""
 
 
+#: The largest taper kept in memory unasked (``keep_taper`` left out), in bytes: 8 GB.
+KEPT_TAPER_BYTES = 8 * 10**9
+
 #: Rows of a taper packed or unpacked at a time (bounds the temporaries).
 _TAPER_CHUNK = 4096
 
@@ -1145,6 +1148,10 @@ class _GainTaper(EmitsDiagnostics):
             raise ValueError(f"{type(self).__name__}.prepare() must run before the first update")
         return self.taper_matrix[start:stop]
 
+    def _step_rows(self, start: int, stop: int) -> NDArray[np.float64]:
+        """Return the taper's rows for a block of the step; a subclass may keep them."""
+        return self._taper_rows(start, stop)
+
     def _add_taper_diagnostic(self) -> None:
         """Offer the dense taper to the diagnostics (built only if wanted and within size).
 
@@ -1194,7 +1201,7 @@ class _GainTaper(EmitsDiagnostics):
         step = np.empty((n_state, whitened_innovations.shape[1]))
         for start, stop in self._blocks(n_state):
             gain = state_anomalies[start:stop] @ gain_factor  # (rows, n_data)
-            step[start:stop] = (self._taper_rows(start, stop) * gain) @ whitened_innovations
+            step[start:stop] = (self._step_rows(start, stop) * gain) @ whitened_innovations
         return step
 
     def localized_member_steps(
@@ -1231,7 +1238,7 @@ class _GainTaper(EmitsDiagnostics):
                 self._check_shape(n_state, gain_factor.shape[1])
             for start, stop in self._blocks(n_state):
                 rows = state_anomalies[start:stop]
-                taper = self._taper_rows(start, stop)
+                taper = self._step_rows(start, stop)
                 for j, gain_factor in enumerate(gains):
                     step[start:stop, j] = (taper * (rows @ gain_factor)) @ whitened_innovations[
                         :, j
@@ -1490,8 +1497,17 @@ class PriorAdaptiveLocalization(_AdaptiveBase, _GainTaper):
           ``soft`` and ``sigmoid``);
         - ``"recompute"``: the prior's normalised state and data and each variable's
           threshold, the taper's rows rebuilt for each block at every update (one more
-          product of the size of the gain per update);
+          product of the size of the gain per update) unless ``keep_taper`` keeps them;
         - ``"auto"`` (default): ``"packed"`` for a ``hard`` taper, ``"recompute"`` otherwise.
+    keep_taper
+        Whether the rows ``"recompute"`` builds at the first update stay in memory for the
+        later ones, ``(n_state, n_data)`` doubles: ``true``, whatever their size; ``false``,
+        rebuilt at every update; left out, as the computer's own settings say
+        (``machine-options.toml``), else kept up to 8 GB, but not kept with
+        ``taper_storage = "recompute"`` given by name, which asks for little memory. The rows
+        stay in memory during the forecasts too, for each run. The results are the same bit
+        for bit, and the checkpoints too, so it may change at a resume. The other storages do
+        not use it.
     block_rows
         State rows per block when the taper is built and the gain is formed and tapered
         (default 4096: about 0.3 GB per temporary against 8,736 data); 0 forms each whole,
@@ -1547,6 +1563,7 @@ class PriorAdaptiveLocalization(_AdaptiveBase, _GainTaper):
         tapered_rows: Annotated[Mapping[str, int], TEXT] | None = None,
         frozen: TextList = (),
         noise_rows: NoiseRows = "varying",
+        keep_taper: bool | None = None,
     ) -> None:
         super().__init__(
             block_sizes, threshold_scale, taper, threshold, cutoff, unlocalized, variable_names,
@@ -1565,8 +1582,14 @@ class PriorAdaptiveLocalization(_AdaptiveBase, _GainTaper):
             )
         if isinstance(block_rows, bool) or not isinstance(block_rows, int) or block_rows < 0:
             raise ValueError(f"block_rows must be a whole number >= 0, got {block_rows!r}")
+        if keep_taper is not None and not isinstance(keep_taper, bool):
+            raise ValueError(f"keep_taper must be true or false, got {keep_taper!r}")
         self.taper_storage: TaperStorage = taper_storage
         self.block_rows = block_rows
+        self.keep_taper = keep_taper
+        self._told = False
+        #: The recomputed rows kept between updates, by block ``(start, stop)``.
+        self._kept: dict[tuple[int, int], NDArray[np.float64]] = {}
         self._stored: _PackedTaper | _TaperBuilder | None = None
         self._dense: NDArray[np.float64] | None = None
 
@@ -1633,6 +1656,46 @@ class PriorAdaptiveLocalization(_AdaptiveBase, _GainTaper):
             return self._stored.rows(start, stop)
         return super()._taper_rows(start, stop)
 
+    def _keeps_rows(self) -> bool:
+        """Whether the step's rows stay in memory (``keep_taper``)."""
+        if not isinstance(self._stored, _TaperBuilder) or self.keep_taper is False:
+            return False
+        if self.keep_taper is None and self.taper_storage != "auto":
+            return False  # "recompute" asked for by name: to save memory
+        n_state, n_data = self._stored.shape
+        n_bytes = n_state * n_data * 8
+        keeps = bool(self.keep_taper) or n_bytes <= KEPT_TAPER_BYTES
+        if not self._told:
+            self._told = True
+            if keeps:
+                logger.info(
+                    "localization: the taper stays in memory between updates (%.2g GB; "
+                    "keep_taper = false computes it again instead)", n_bytes / 1e9,
+                )  # fmt: skip
+            else:
+                logger.warning(
+                    "localization: the taper is computed again at every update, since it needs "
+                    "%.1f GB, more than the %.0f GB kept unasked; keep_taper = true keeps it in "
+                    "memory, which makes later updates faster, if there are any",
+                    n_bytes / 1e9, KEPT_TAPER_BYTES / 1e9,
+                )  # fmt: skip
+        return keeps
+
+    def _step_rows(self, start: int, stop: int) -> NDArray[np.float64]:
+        """Return the taper's rows for a block of the step, kept if ``keep_taper`` says so.
+
+        The same blocks come back at every update, so what is kept is what would be computed
+        again, bit for bit.
+        """
+        kept = self._kept.get((start, stop))
+        if kept is not None:
+            return kept
+        rows = self._taper_rows(start, stop)
+        if self._keeps_rows():
+            rows.setflags(write=False)
+            self._kept[start, stop] = rows
+        return rows
+
     @property
     def prepared(self) -> bool:
         """Whether the taper has been built (:meth:`prepare`) or restored."""
@@ -1658,6 +1721,7 @@ class PriorAdaptiveLocalization(_AdaptiveBase, _GainTaper):
     ) -> None:
         """Build the taper from the prior ensemble and its forecast (and any masks)."""
         self.taper_matrix, self._stored, self._dense = None, None, None
+        self._kept = {}
         if self.storage != "dense":
             builder = self._builder(prior_state, prior_predicted, keys, rng)
             if self.storage == "recompute":
@@ -1758,6 +1822,7 @@ class PriorAdaptiveLocalization(_AdaptiveBase, _GainTaper):
     def restore_state(self, arrays: Mapping[str, NDArray[Any]]) -> None:
         """Restore the taper from :meth:`export_state`'s arrays (or an older dense one)."""
         self.taper_matrix, self._stored, self._dense = None, None, None
+        self._kept = {}
         if "recompute_state" in arrays:
             self._stored = self._restored_builder(arrays)
         elif "taper_shape" in arrays and self.storage != "dense":

@@ -1,7 +1,7 @@
 // A multi-objective run's front and the catalogue of examples: pure functions, so
 // they are unit-tested. Display only: the service computes everything.
 
-import type { Example, OptimizationStep, ParetoFront } from "./api";
+import type { Example, OptimizationStep, ParetoFront, StudyFront } from "./api";
 import type { Point } from "./chart";
 import { OTHER, WORKFLOWS } from "./plugins";
 
@@ -159,4 +159,39 @@ export function examplesByWorkflow(examples: Example[]): ExampleTab[] {
       examples: examples.filter((e) => e.entries.some((x) => x.workflow === key)),
     }))
     .filter((tab) => tab.examples.length > 0);
+}
+
+/** One arm (method and variant) of a study's fronts drawn together, its replicates pooled. */
+export interface FrontArm {
+  label: string;
+  objectives: number[][];
+}
+
+/** The fronts of a study that share a figure: one case, the same objectives. */
+export interface FrontGroup {
+  key: string;
+  case: string;
+  names: string[];
+  arms: FrontArm[];
+  /** Cells whose front has no feasible member: named, for they are not in the figure. */
+  infeasible: string[];
+}
+
+/** A study's fronts by case and objectives, each arm's replicates together, in the study's order. */
+export function frontGroups(fronts: StudyFront[]): FrontGroup[] {
+  const groups = new Map<string, FrontGroup>();
+  for (const f of fronts) {
+    const key = JSON.stringify([f.case, f.objective_names]);
+    const group = groups.get(key) ?? { key, case: f.case, names: f.objective_names, arms: [], infeasible: [] };
+    groups.set(key, group);
+    const label = f.method ? `${f.method}/${f.variant}` : f.variant;
+    if (!f.objectives.length) {
+      group.infeasible.push(`${label}/r${f.replicate}`);
+      continue;
+    }
+    const arm = group.arms.find((a) => a.label === label);
+    if (arm) arm.objectives.push(...f.objectives);
+    else group.arms.push({ label, objectives: [...f.objectives] });
+  }
+  return [...groups.values()];
 }

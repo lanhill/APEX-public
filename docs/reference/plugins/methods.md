@@ -95,7 +95,7 @@ name = "lm_enrml"
 
 | option | type | default | description |
 |---|---|---|---|
-| `max_inner_iterations` | integer | 10 | Rejected trials in a row after which the run stops (`max_inner_iter`, default 10); with the `lm` scheme `maximum` usually stops it first (`rlmmac` has none: then the tolerance, the iteration budget or these rejections do). |
+| `max_inner_iterations` | integer | 10 | Rejected trials in a row after which the run stops (`max_inner_iter`, default 10). The `lm` scheme's `maximum` stops the run too, but from the default `initial` of 100 `lambda` reaches it only after 12 rejections in a row (`rlmmac` has none). |
 
 ## `multilevel_esmda`
 

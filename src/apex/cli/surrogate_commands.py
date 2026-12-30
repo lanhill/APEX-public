@@ -47,6 +47,7 @@ def surrogate_plan_lines(plan: SurrogateBuildPlan) -> list[str]:
         f"{plan.training} training and {plan.held_out} held-out runs"
         if plan.folds is None
         else f"{plan.training} training runs, validated by {plan.folds} folds"
+        + (" of whole models" if plan.fold_by == "model" else "")
     )
     lines = [
         f"surrogate {plan.name}: {plan.model} on a {plan.plan} design of {runs_text}",

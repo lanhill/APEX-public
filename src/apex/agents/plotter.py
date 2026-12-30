@@ -61,7 +61,9 @@ SYSTEM = (
     "asks for, no more; with no specific request, choose the preset. The data mismatch "
     "is data_mismatch (the objective); draw normalized_data_mismatch only when the request "
     "names it (the preset's option normalized), and model_change only when the request asks "
-    "for the model change (the preset's option model_change). Give a one-sentence reason."
+    "for the model change (the preset's option model_change). For the reservoir's cells in 3D "
+    "or along sections use paraview, or resinsight when the request names ResInsight; "
+    "field_layers draws layers as plain maps. Give a one-sentence reason."
 )
 
 
@@ -218,6 +220,9 @@ _KEYWORDS: tuple[tuple[tuple[str, ...], str, dict[str, Any], str], ...] = (
     (("seismic", "avo", "gravity", "displacement", "subsidence", "time shift", "time-shift",
       "timeshift", "4d", "4-d"),
      "field_maps", {}, "geophysics"),
+    (("resinsight",), "resinsight", {}, "resinsight"),
+    (("paraview", "pyvista", "3d", "3-d", "three-dimensional", "section", "cross-section"),
+     "paraview", {}, "paraview"),
     (("histogram", "hist", "nn_params", "neural"), "state_histogram",
      {"variable": "nn_params"}, "nn_hist"),
 )  # fmt: skip
@@ -238,6 +243,31 @@ def _mentions(text: str, words: tuple[str, ...]) -> bool:
     return any(re.search(rf"\b{re.escape(word)}(?:s|es)?\b", text) for word in words)
 
 
+#: Request words and the view of the 3D viewers' figures they ask for.
+_VIEW_WORDS = (("3d", ("3d", "3-d", "three-dimensional")), ("layers", ("map", "layer")),
+               ("sections", ("section", "cross-section")))  # fmt: skip
+
+
+def _viewer_choices(text: str, chosen: list[FigureChoice]) -> list[FigureChoice]:
+    """Return ``chosen`` with the views the words ask of the 3D viewers' figures.
+
+    A viewer draws the layers itself, so the plain layer maps are left out; ParaView is
+    left out when the words name ResInsight only ("3D" alone means ParaView).
+    """
+    if any(c.figure == "resinsight" for c in chosen) and not _mentions(
+        text, ("paraview", "pyvista")
+    ):
+        chosen = [c for c in chosen if c.figure != "paraview"]
+    if not any(c.figure in ("resinsight", "paraview") for c in chosen):
+        return chosen
+    views = [view for view, words in _VIEW_WORDS if _mentions(text, words)]
+    return [
+        c.model_copy(update={"options": {"views": views}})
+        if views and c.figure in ("resinsight", "paraview") else c
+        for c in chosen if c.figure != "field_layers"
+    ]  # fmt: skip
+
+
 def rules(request: str | None, view: RunView) -> PlotPlan:
     """Return the rules' plan: the request's keywords, else the default preset.
 
@@ -255,8 +285,12 @@ def rules(request: str | None, view: RunView) -> PlotPlan:
     for words, figure, options, subdir in _KEYWORDS:
         if not _mentions(text, words):
             continue
-        request_ = FigureRequest(figure, options, subdir)
-        problem = check_request(request_, view)
+        problem = check_request(FigureRequest(figure, options, subdir), view)
+        if (problem is not None and figure == "paraview"
+                and not _mentions(text, ("paraview", "pyvista", "resinsight"))
+                and check_request(FigureRequest("resinsight"), view) is None):  # fmt: skip
+            # "3D" and "section" name no viewer: the one that is there draws them.
+            figure, subdir, problem = "resinsight", "resinsight", None
         if problem is None:
             chosen.append(FigureChoice(figure=figure, options=options, subdir=subdir))
         else:
@@ -274,6 +308,7 @@ def rules(request: str | None, view: RunView) -> PlotPlan:
         # normalized mismatch per data type as well.
         chosen = [c for c in chosen if c.subdir != "obj"
                   and (c.subdir != "normalized_data_mismatch" or named)]  # fmt: skip
+    chosen = _viewer_choices(text, chosen)
     skipped = f"; left out: {'; '.join(left_out)}" if left_out else ""
     if chosen:
         reason = f"rules: the figures the request's words name{skipped}"
@@ -361,8 +396,12 @@ class Plotter:
         request: str | None = None,
         preset: str | None = None,
         preset_options: Mapping[str, Any] | None = None,
+        grid_file: Path | None = None,
     ) -> PlotChoice:
         """Choose a run's figures: ``preset`` as given, else what ``request`` asks for.
+
+        ``grid_file`` is an EGRID of the run's grid, for the 3D figures of a run that kept
+        none.
 
         Raises
         ------
@@ -371,7 +410,8 @@ class Plotter:
         """
         run_path, _ = RunMonitor(self.service, None).resolve(run)
         try:
-            view = run_view(run_path)
+            view = run_view(run_path, viewers=self.settings.viewers(),
+                            grid_file=grid_file)  # fmt: skip
         except ConfigError as error:  # its message names the server's path
             raise ConfigError(str(error).replace(str(run_path), "<run>")) from None
         supervised = AgentContext(self.service.root, NAME, run_path)
@@ -412,6 +452,7 @@ class Plotter:
         preset: str | None = None,
         preset_options: Mapping[str, Any] | None = None,
         output_dir: Path | None = None,
+        grid_file: Path | None = None,
     ) -> PlotOutcome:
         """Choose and draw a run's figures, waiting for them.
 
@@ -420,7 +461,8 @@ class Plotter:
         ConfigError
             If the run cannot be read, or the preset is unknown or too large.
         """
-        choice = self.choose(run, request=request, preset=preset, preset_options=preset_options)
+        choice = self.choose(run, request=request, preset=preset, preset_options=preset_options,
+                             grid_file=grid_file)  # fmt: skip
         result = draw(choice.run_path, choice.requests, output_dir=output_dir,
                       dpi_scale=choice.dpi_scale, view=choice.view)  # fmt: skip
         return PlotOutcome(result, choice.plan, choice.decided_by, choice.reason, choice.trace)
@@ -450,9 +492,11 @@ class Plotter:
         if queue:
             output, queued = queue_drawing(choice.run_path, choice.requests,
                                            dpi_scale=choice.dpi_scale,
-                                           max_drawings=self.settings.max_drawings)  # fmt: skip
+                                           max_drawings=self.settings.max_drawings,
+                                           viewers=self.settings.viewers())  # fmt: skip
         else:
             output = start_drawing(choice.run_path, choice.requests, dpi_scale=choice.dpi_scale,
-                                   max_drawings=self.settings.max_drawings)  # fmt: skip
+                                   max_drawings=self.settings.max_drawings,
+                                   viewers=self.settings.viewers())  # fmt: skip
         return PlotStarted(output, len(choice.requests), choice.plan, choice.decided_by,
                            choice.reason, choice.trace, queued)  # fmt: skip

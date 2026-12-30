@@ -26,6 +26,7 @@ from apex.domain.run_store import input_digest
 from apex.domain.surrogate import DesignSection, SurrogateConfig
 from apex.storage.locks import exclusive
 from apex.storage.surrogate_directory import SurrogateDirectory, load_snapshots
+from apex.storage.surrogate_files import read_surrogate
 from apex.storage.surrogate_registry import SurrogateRegistry, Version
 
 #: Updates wait for this many new runs unless forced (the user, 2026-11-28).
@@ -156,19 +157,29 @@ def register(build_dir: Path, root: Path, name: str) -> Version:
     Raises
     ------
     ConfigError
-        If the build is not finished or did not pass, or the model has versions already.
+        If the build is not finished or did not pass, its summary is not its model's, or the
+        model has versions already.
     """
     summary_path = Path(build_dir) / "summary.json"
     if not summary_path.is_file() or not (Path(build_dir) / "model" / "surrogate.json").is_file():
         raise ConfigError(f"{build_dir} is no finished surrogate build")
     from apex.domain.surrogate import SurrogateBuildSummary
 
-    summary = SurrogateBuildSummary.model_validate_json(summary_path.read_text())
-    if not summary.passed:
-        raise ConfigError(f"{build_dir} did not pass its gate: it is not registered")
-    _refuse_unrefittable(_config(Path(build_dir)).surrogate.model)
     registry = SurrogateRegistry(root, name)
     with registry.locked(), exclusive(Path(build_dir), "surrogate register"):
+        # Read under the lock. A refit killed after writing its model leaves the last build's
+        # summary, whose verdict is another model's.
+        directory = SurrogateDirectory(Path(build_dir))
+        again = f"run apex surrogate build --resume {build_dir} first"
+        if not directory.read_state().get("complete"):
+            raise ConfigError(f"{build_dir} is not complete: {again}")
+        summary = SurrogateBuildSummary.model_validate_json(summary_path.read_text())
+        stored = read_surrogate(directory.model).identity
+        if summary.identity is not None and summary.identity != stored:
+            raise ConfigError(f"{build_dir}'s summary is another model's: {again}")
+        if not summary.passed:
+            raise ConfigError(f"{build_dir} did not pass its gate: it is not registered")
+        _refuse_unrefittable(_config(Path(build_dir)).surrogate.model)
         if registry.versions():
             raise ConfigError(f"{name} has versions already: update it instead")
         digests = _digests(Path(build_dir))
@@ -244,6 +255,31 @@ def _next_config(
         "surrogate": current.surrogate.model_copy(update={"output_dir": out}),
     })  # fmt: skip
     return config, following
+
+
+def _keeping_options(config: SurrogateConfig, model_file: Path) -> SurrogateConfig:
+    """Return ``config`` with the current model's ``version_options`` it does not give.
+
+    A configuration holds the options as given; one of them left out takes its default, which
+    may have changed since the current version was built (``core.surrogates.RefitOptions``).
+    """
+    from apex.core.plugins import surrogate_models
+    from apex.services.surrogates import load_surrogate, refit_options_of
+
+    options = config.surrogate.options
+    named = getattr(surrogate_models.factory(config.surrogate.model), "version_options", ())
+    names = set(named) - set(options)
+    if not names:
+        return config  # without loading: an update may replace a model that no longer loads
+    model = load_surrogate(model_file).model
+    kept = {k: v for k, v in refit_options_of(model, config.surrogate.model).items()
+            if k in names}  # fmt: skip
+    if not kept:
+        return config
+    logger.info("the next version keeps the current model's options %s", kept)
+    return config.model_copy(update={
+        "surrogate": config.surrogate.model_copy(update={"options": {**options, **kept}})
+    })  # fmt: skip
 
 
 def _check_roles(build_dir: Path, design: DesignSection) -> None:
@@ -358,6 +394,7 @@ def update(
         if len(new) < min_new_runs and not force:
             return UpdateResult(len(new), None, False)
         calibration = calibration_count(probe, case, len(usable)).runs
+        config = _keeping_options(config, current.model_file)
         out = registry.folder / f".build-{uuid.uuid4().hex}"
         try:
             following, divided = _next_config(config, Path(store_dir), usable, out, roles,

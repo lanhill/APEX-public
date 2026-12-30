@@ -13,6 +13,9 @@ export const COLOURS = {
   baseline: "#c3c2b7",
 } as const;
 
+/** The categorical palette of src/apex/reporting/result_plots.py (SERIES), in fixed order. */
+export const SERIES = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100"] as const;
+
 export interface Point {
   x: number;
   mean: number;

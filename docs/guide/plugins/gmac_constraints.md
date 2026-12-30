@@ -43,13 +43,13 @@ By the end of this lesson you will be able to:
 - pick the constraint plugin for a condition you want to impose;
 - write the options of `box`, `histogram`, `linear` and `tv` in TOML;
 - combine constraints in one run;
-- check how well the conditions are met;
+- run it, read the data mismatch and check the constraints;
 - avoid the common mistakes.
 
 ## Prerequisites
 
 - You have a run configuration in TOML, the file you pass to `apex run`.
-- You know the names of the variables to constrain: state variables, or properties that have a parameterization.
+- You know the names of the variables to constrain. These are state variables (the values the method updates) or, if your setup has a parameterization, the names of properties. A parameterization describes the model's properties through the state variables. Without one, use the state variables' names.
 - Its `[method]` section (`history_match:method`) uses the method `gies` or `lm_enrml`. A method is the ensemble algorithm that drives the run.
 - Its update strategy, set in `[method.strategy]`, is `gmac`. A strategy is the way each update is computed.
 - For `linear`, you need an `.npz` file holding the linear system. For `histogram`, you need a reference array (`.npy` or `.npz`) or a list of target counts.
@@ -66,17 +66,17 @@ Each entry of `constraints` has these parts:
 | --- | --- | --- |
 | `box` | `lower <= x <= upper` for each variable | inequality |
 | `histogram` | the histogram of a variable equals a reference one | equality |
-| `linear` | `A x - b` | equality or inequality, set by `kind` |
+| `linear` | `A x - b = 0` or `A x - b <= 0` | equality or inequality, set by `kind` |
 | `tv` | the total variation of gridded variables vanishes | equality |
 
 ### The weight
 
 | Rule | Written as | What the number does |
 | --- | --- | --- |
-| `trace` | `{ rule = "trace", w = 0.5 }` | `w` is a relative factor: the weight is scaled using the trace (the sum of the diagonal) of the matrices in the update |
-| `fixed` | `{ rule = "fixed", value = ... }` | `value` sets the weight directly |
+| `trace` | `{ rule = "trace", w = 0.5 }` | `w` scales a weight that is computed from the traces of the matrices (the sums of their diagonals) |
+| `fixed` | `{ rule = "fixed", value = 1.0 }` | `value` is the weight you set directly |
 
-With the default metrics, a larger number gives a stronger pull. A reasonable way to start is the `trace` rule with `w = 0.5`, as in the worked example. This is a starting point to tune, not a default. Check the result, then raise `w` if the violation is too large, or lower it if the fit to the data suffers. With `fixed`, a suitable `value` depends on the scale of your problem. [GMAC and C-GIES](../../gmac.md) explains the weight rules.
+With a positive number and the default metrics, a larger number is meant to pull harder towards the condition. Start with `trace`, as the examples here do. Then raise `w` if the condition is violated too much, or lower it if the data fit suffers. The numbers on this page are placeholders to tune, not defaults. [GMAC and C-GIES](../../gmac.md) explains the weight rules.
 
 ## The default metric
 
@@ -85,14 +85,14 @@ If you leave out a constraint's `metric`, the default depends on the kind of con
 - **Inequalities** use `log_barrier`, the barrier `D(x) = -sum log(x + a)` with `x = -h >= 0`, where the condition is written `h <= 0`. Its option `a` defaults to `0.1`.
 - **Equalities** use `log_channel`, `D(x) = sum log(|x| + b)`. Its options are `b` (default `0.1`), `epsilon` (default `0.001`; used by the `paper` curvature) and `curvature` (`absolute_hessian`, the default, `absolute_trace` or `paper`).
 
-The `gmac` strategy also has a metric of its own, separate from the constraints. It is the regularisation: the part of the update that keeps each step from going too far. The options `terms` (a list of metric terms) and `code` (a shorthand for such a list) choose it. If you set neither, it is the identity, written `code = "100"`, which is the `rlmmac` update.
+The `gmac` strategy also has a metric of its own, the regularisation, which is separate from the constraints. The options `terms` (a list of metric terms) and `code` (a shorthand for such a list) choose it. If you set neither, it is the identity, written `code = "100"`, which is the `rlmmac` update.
 
-For constraints you do not need to set `metric`, `terms` or `code`. Keep the defaults for a first run.
+For a first run with constraints, leave `metric`, `terms` and `code` unset.
 
 ## Steps
 
 1. Choose the condition from the table above.
-2. List the plugins with their options to check the exact names. Add `--json` for the full descriptions as JSON.
+2. List the plugins with their options to check the exact names (`apex plugins`). Add `--json` for the full descriptions as JSON.
 
 ```bash
 uv run apex plugins
@@ -101,8 +101,9 @@ uv run apex plugins --json
 
 3. Write the plugin's options, using the tables below. The four plugins reject unknown options, so a misspelled option name is an error.
 4. Add the entry, with its `weight`, to the `constraints` of the `gmac` strategy.
-5. Start the run with `uv run apex run` followed by the path of your configuration file.
-6. Check how well the final ensemble meets each condition, and adjust the weight if needed.
+5. Start the run.
+6. Read the data mismatch with `apex report`.
+7. Check the constraints on your results.
 
 ### `box`
 
@@ -121,6 +122,29 @@ uv run apex plugins --json
 | `counts` | list of numbers or null | `null` | or the target counts per bin |
 
 Give the target as `reference_file` or as `counts`. With `counts`, give one number per bin, made with the same `bins` and `range`.
+
+The condition is `counts(x) - counts_ref = 0`, so it compares numbers of values, not proportions. Make your `counts` add up to the number of values of the variable that you expect inside `range`. If you have proportions, multiply them by that number. For the same reason, use a reference array with as many values as the variable.
+
+To use a reference file, save the array in the `.npz` under the variable's name. Here `truth` is your own array of reference values, filled with sample numbers:
+
+```python
+import numpy as np
+
+truth = np.linspace(0.05, 0.35, 100)
+np.savez("truth.npz", porosity=truth)
+```
+
+```toml
+[method]
+name = "gies"
+
+[method.strategy]
+name = "gmac"
+
+[[method.strategy.options.constraints]]
+function = { name = "histogram", options = { variable = "porosity", range = [0.0, 0.4], bins = 10, reference_file = "truth.npz" } }
+weight = { rule = "trace", w = 0.5 }
+```
 
 ### `linear`
 
@@ -183,49 +207,83 @@ function = { name = "tv", options = { variables = ["field"] } }
 weight = { rule = "trace", w = 0.5 }
 ```
 
-Keep only the entries you need. If your run uses a localization, the constraint terms are tapered too; `localize_constraints = false` tapers only the data's terms.
+Keep only the entries you need.
+
+### With a localization
+
+A localization limits which data act on which values in an update, by scaling down (tapering) their influence. You choose it with `localization` in `[method]`. The `gmac` strategy then tapers the constraint terms too, each with its own taper. To taper only the data's terms, set `localize_constraints = false` in `[method.strategy.options]`:
+
+```toml
+[method]
+name = "gies"
+localization = "adaptive"
+
+[method.strategy]
+name = "gmac"
+
+[method.strategy.options]
+localize_constraints = false
+
+[[method.strategy.options.constraints]]
+function = { name = "box", options = { bounds = { temperature = [250.0, 320.0] } } }
+weight = { rule = "trace", w = 0.5 }
+```
 
 ### Run it and look at the results
 
-Start the run with `uv run apex run <config.toml>`, where `<config.toml>` is your file. Progress is shown on standard error; `--no-progress` turns it off, and `--max-steps` stops after that many analysis steps.
+Start the run (`apex run`), replacing `<config.toml>` with the path of your configuration file:
 
-The other run commands take `<run_dir>`, the directory of the run you started with `apex run`. Replace the placeholder with the path to that folder:
+```bash
+uv run apex run <config.toml>
+```
 
-- `uv run apex stop <run_dir>` (`apex stop`) asks a running run to stop at its next checkpoint.
-- `uv run apex resume <run_dir>` (`apex resume`) continues a stopped or interrupted run from its last checkpoint.
-- `uv run apex report <run_dir>` (`apex report`) prints the data mismatch history and performance metrics. `--plots` also writes figures.
+Progress is shown on standard error; `--no-progress` turns it off, and `--max-steps` stops after that many analysis steps.
 
-### Check the constraints
+In the commands below, replace `<run_dir>` with the directory of the run you started:
 
-`apex report` shows how well the run fits the data. To see how well it meets your conditions, take the final ensemble of each constrained variable from the run's results and measure the violation yourself. In the functions below, each array has one column per member (shape `(values, members)`).
+```bash
+uv run apex stop <run_dir>
+uv run apex resume <run_dir>
+uv run apex report <run_dir>
+uv run apex report <run_dir> --plots
+```
+
+- `apex stop` asks a running run to stop at its next checkpoint.
+- `apex resume` continues a stopped or interrupted run from its last checkpoint.
+- `apex report` prints the data mismatch history and performance metrics. `--plots` also writes figures (PNG and PDF) to `<run_dir>/report`. Use `--output` to choose another directory and `--font-size` to set the figures' font size (default 12 points).
+
+The data mismatch measures how far the simulated data are from the observed data. A lower value means a closer fit. To see what the constraints cost in data fit, compare it with that of a run without them.
+
+## Check the constraints
+
+A good data mismatch does not show that the conditions hold, and soft constraints can be violated. Check them yourself on the values of your results. The script below uses the conditions of the worked example. Its sample arrays stand for one ensemble member, so replace them with your own values.
 
 ```python
 import numpy as np
 
+temperature = np.array([260.0, 300.0, 325.0])
+porosity = np.linspace(0.05, 0.35, 100)
+x = np.array([4.0, 5.0, 6.0])  # [rate_a, rate_b[0], rate_b[1]]
+field = np.array([[1.0, 1.0], [1.0, 2.0]])
 
-def box_violation(x, lower, upper):
-    # fraction of each member's values outside the bounds
-    return np.mean((x < lower) | (x > upper), axis=0)
+# box: a positive number is the largest violation of the bounds
+print(np.maximum(250.0 - temperature, temperature - 320.0).max())
 
+# histogram: differences from the target counts, zero when matched
+target = np.array([2, 5, 10, 18, 25, 18, 10, 6, 4, 2])
+counts, _ = np.histogram(porosity, bins=10, range=(0.0, 0.4))
+print(counts - target)
 
-def histogram_violation(x, counts, value_range):
-    # total difference in counts per member; values outside the range are not counted
-    return np.array(
-        [
-            np.abs(np.histogram(m, bins=len(counts), range=value_range)[0] - counts).sum()
-            for m in x.T
-        ]
-    )
+# linear inequality: positive entries are violated rows
+matrix = np.array([[1.0, 1.0, 0.0], [0.0, 1.0, 1.0]])
+rhs = np.array([10.0, 12.0])
+print(matrix @ x - rhs)
 
-
-def linear_violation(x, matrix, rhs):
-    # largest excess over A x <= b per member (0 means satisfied)
-    return np.maximum(matrix @ x - rhs[:, None], 0.0).max(axis=0)
+# variation: sum of absolute neighbour differences, smaller is smoother
+print(sum(np.abs(np.diff(field, axis=a)).sum() for a in range(field.ndim)))
 ```
 
-For an equality `linear` constraint, look at `np.abs(matrix @ x - rhs[:, None])` instead. For `tv`, a simple measure on your grid is the sum of the absolute differences between neighbouring cells of each member.
-
-Compare these numbers with those of the prior ensemble, or of a run without the constraint. If a condition is still violated too much, raise that entry's `w` and run again. Then check in `apex report` that the data mismatch is still acceptable.
+These are simple checks of your own, meant for comparing runs. Make them on the same members of a run with and without the constraints. If the violation has not fallen enough, raise that entry's weight and run again.
 
 ## Pitfalls
 

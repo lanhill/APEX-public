@@ -10,6 +10,7 @@ import shutil
 from collections.abc import Callable
 from pathlib import Path
 from typing import Literal, Protocol
+from zipfile import BadZipFile
 
 import pytest
 from typer.testing import CliRunner
@@ -18,13 +19,18 @@ from apex.agents.common import close
 from apex.agents.providers.stub import StubProvider
 from apex.agents.reporter import (
     ComparedRun,
+    DataComparison,
     KeyNumber,
     NarrativeReport,
     Reporter,
+    RunChecks,
     RunReportFacts,
     Section,
+    StopReason,
     StudyReportFacts,
+    compare_data,
     fact_numbers,
+    hold_warnings,
     reconcile,
     run_facts,
     run_rules,
@@ -32,6 +38,7 @@ from apex.agents.reporter import (
     run_stop,
     run_warnings,
     study_rules,
+    warnings_section,
 )
 from apex.cli.main import app
 from apex.core.llm import LLMUnavailable
@@ -114,6 +121,9 @@ def test_a_run_report_opens_with_a_summary_and_gives_the_setup(
         "same prior ensemble."
     ) in text  # #237
     assert "- **rmse**:" in text
+    # One data type: its mismatch is the total's, listed once (#325).
+    assert "- **data_mismatch**:" in text
+    assert "data_mismatch (y)" not in text
 
     other = tmp_path / "other_run"
     shutil.copytree(run_dir, other)
@@ -137,6 +147,107 @@ def test_a_run_report_opens_with_a_summary_and_gives_the_setup(
     assert "- localization.name: not set here, adaptive_prior there." in text
     assert "- strategy.options.energy: " in text
     assert "0.9 there." in text
+
+
+def _comparison(result: NarrativeReport) -> str:
+    return next(s.text for s in result.sections if s.heading == "Comparison")
+
+
+def test_a_comparison_says_whether_the_runs_used_the_same_data(
+    tmp_path: Path, linear_case: CaseFactory
+) -> None:
+    """#325: a comparison left open whether both runs used the same observations."""
+    case = linear_case(ensemble_size=20)
+    composition.start(case.config)
+    ours = case.directory / "runs" / "case"
+    data = case.directory / "observations.csv"
+    rows = [row.split(",") for row in data.read_text().splitlines()]
+    reporter = Reporter(ApexService(tmp_path / "service"), None)
+
+    def against(name: str, changed: list[list[str]], extra: str = "") -> str:
+        (case.directory / f"{name}.csv").write_text("\n".join(map(",".join, changed)) + "\n")
+        text = case.config.read_text().replace('name = "case"', f'name = "{name}"', 1)
+        text = text.replace('"observations.csv"', f'"{name}.csv"') + extra
+        (case.directory / f"{name}.toml").write_text(text)
+        composition.start(case.directory / f"{name}.toml")
+        return _comparison(reporter.run_report(ours, case.directory / "runs" / name).report)
+
+    same = "Both runs used the same observations and error variances."
+    assert same in _comparison(reporter.run_report(ours, ours).report)
+    assert same in against("reordered", [rows[0], *reversed(rows[1:])])
+    other = [*rows[:1], [*rows[1][:2], "9.0", rows[1][3]], *rows[2:]]
+    assert "did not use the same observations" in against("values", other)
+    looser = [rows[0], *([*r[:3], "1.0"] for r in rows[1:])]
+    assert "with different error variances" in against("variances", looser)
+    held = '\n[validation]\ntest = { datatypes = ["y"], times = ["t0"] }\n'
+    assert "held out different data" in against("split", rows, held)
+
+    # The same observations in another space: said as what it is, not as other observations.
+    config = json.loads((ours / "config.json").read_text())
+    moved = case.directory / "runs" / "transformed"
+    shutil.copytree(ours, moved)
+    config["data_transforms"] = [{"name": "wavelet", "options": {"threshold": 0.1}}]
+    (moved / "config.json").write_text(json.dumps(config))
+    assert "transformed them differently" in _comparison(reporter.run_report(ours, moved).report)
+    (moved / "provenance.json").unlink()
+    text = _comparison(reporter.run_report(ours, moved).report)
+    assert "transformed has no record of what its observation files held" in text
+
+    # The file has changed since the run read it: no claim about what it was.
+    data.write_text(data.read_text().replace(rows[1][2], "9.0"))
+    text = _comparison(reporter.run_report(ours, ours).report)
+    assert "could not be checked: the observation file observations.csv has changed" in text
+    data.unlink()
+    assert "could not be read again" in _comparison(reporter.run_report(ours, ours).report)
+
+
+def test_a_damaged_field_file_does_not_stop_a_report(
+    tmp_path: Path, linear_case: CaseFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_dir = _run(linear_case)
+
+    def damaged(section: object) -> None:
+        raise BadZipFile("File is not a zip file")
+
+    monkeypatch.setattr("apex.agents.reporter.read_observation_section", damaged)
+    data = compare_data(run_dir, run_dir)
+    assert data.same_observations is None
+    assert data.unknown == "the observations of case could not be read again"
+    # A file's name is no result: a number in it cannot back a key number.
+    named = data.model_copy(update={"unknown": "the observation file obs-1994.csv has changed"})
+    assert 1994.0 not in set(fact_numbers(named))
+
+
+def test_mismatches_that_rank_the_runs_differently_are_explained(
+    tmp_path: Path, linear_case: CaseFactory
+) -> None:
+    """#325: a lower data_mismatch beside a higher normalized one was left unexplained."""
+    run_dir = _run(linear_case)
+    facts = run_facts(ApexService(tmp_path / "service"), run_dir)
+    there = facts.summary.model_copy(deep=True)
+    data = compare_data(run_dir, run_dir)
+    facts.compared_with = ComparedRun(summary=there, setup={}, data=data)
+    here = facts.summary.posterior_metrics
+    here["data_mismatch"]["all"] = 16.7
+    here["normalized_data_mismatch"]["all"] = 1.52
+    there.posterior_metrics["data_mismatch"]["all"] = 18.5
+    there.posterior_metrics["normalized_data_mismatch"]["all"] = 1.34
+
+    text = _comparison(run_rules(facts))
+
+    assert "The two mismatches rank the runs differently." in text
+    assert "each member's own perturbed observations" in text
+    advice = "On the same data, normalized_data_mismatch is the better one"
+    assert advice in text
+    facts.compared_with.data = DataComparison(same_observations=False, same_variances=None)
+    text = _comparison(run_rules(facts))
+    assert "rank the runs differently" in text
+    assert advice not in text
+    here["normalized_data_mismatch"]["all"] = float("nan")
+    assert "rank the runs differently" not in _comparison(run_rules(facts))
+    here["normalized_data_mismatch"]["all"] = 1.52
+    there.posterior_metrics["normalized_data_mismatch"]["all"] = 1.6
+    assert "rank the runs differently" not in _comparison(run_rules(facts))
 
 
 def test_a_run_setup_shows_no_server_paths_and_names_prior_groups(tmp_path: Path) -> None:
@@ -582,6 +693,112 @@ def test_a_running_run_is_not_reported_as_stopped(tmp_path: Path) -> None:
     assert run_stop(run, _summary("stopped", False)).code == "stopped"
 
 
+def test_the_warnings_say_what_was_checked(tmp_path: Path, linear_case: CaseFactory) -> None:
+    """#321: a saved report said "None", and only the chat said what that rested on (the
+    events, the spread). Code lists it, in a model's report too."""
+    run_dir = _run(linear_case)
+    service = ApexService(tmp_path / "service")
+    answer = NarrativeReport(
+        title="Report", sections=[Section(heading="Warnings", text="None were reported.")]
+    )
+
+    for provider in (None, StubProvider([answer.model_dump_json()])):
+        result = Reporter(service, provider).run_report(run_dir)
+        text = {s.heading: s.text for s in result.report.sections}["Warnings"]
+        assert text.startswith("None: the run ended as planned")
+        assert "**In the run's log**: no errors; no warnings." in text
+        assert "**Members**: 20 left at the last accepted step, of 20." in text
+        checks = run_facts(service, run_dir).checks
+        assert checks is not None
+        assert set(checks.spread_ratio) == {"x"}
+        assert f"relative to the prior's: x {checks.spread_ratio['x']:.4g}." in text
+        assert "fixed schedule" not in text  # how it ended is the overview's
+        overview = next(s.text for s in result.report.sections if s.heading == "Overview")
+        assert "It ran its fixed schedule of 4 update step(s)" in overview
+
+
+def test_logged_warnings_are_not_reported_as_none(tmp_path: Path, linear_case: CaseFactory) -> None:
+    """The run's own log holds warnings the rules do not judge; by name only, since a message
+    may hold a path a guest must not see."""
+    run_dir = _run(linear_case)
+    with (run_dir / "events.jsonl").open("a") as log:
+        for event in (
+            {"level": "WARNING", "event": "diagnostics_override", "message": "m"},
+            {"level": "WARNING", "event": "diagnostics_override", "message": "m"},
+            {"level": "WARNING", "message": "cannot read /srv/secret/file"},
+            {"level": "ERROR", "message": "final_ensemble_failed"},
+        ):
+            log.write(json.dumps(event) + "\n")
+
+    result = Reporter(ApexService(tmp_path / "service"), None).run_report(run_dir)
+
+    text = {s.heading: s.text for s in result.report.sections}["Warnings"]
+    assert "None" not in text
+    assert "the run logged warnings or errors (below)" in text
+    assert "1 error: final_ensemble_failed (1); " in text
+    assert "3 warnings: diagnostics_override (2), unnamed (1)." in text
+    assert "/srv/secret" not in result.text
+
+
+def test_errors_before_a_resume_are_told_apart(tmp_path: Path, linear_case: CaseFactory) -> None:
+    """A run that failed, was resumed and finished did not fail; a report says when."""
+    run_dir = _run(linear_case)
+    log = run_dir / "events.jsonl"
+    failed = [{"level": "ERROR", "event": "run_failed"}, {"level": "INFO", "event": "resume"}]
+    log.write_text("".join(json.dumps(e) + "\n" for e in failed) + log.read_text())
+
+    result = Reporter(ApexService(tmp_path / "service"), None).run_report(run_dir)
+
+    text = {s.heading: s.text for s in result.report.sections}["Warnings"]
+    assert "**In the run's log since it was last resumed**: no errors; no warnings." in text
+    assert "**In the log before that**: 1 error: run_failed (1); no warnings." in text
+    assert not text.startswith("None")
+
+
+def _checked_facts(checks: RunChecks) -> RunReportFacts:
+    stop = StopReason(code="converged", recorded=True, text="It met its test.", evidence=[])
+    return RunReportFacts(summary=_summary("complete", True), steps=_steps(), monitor={},
+                          causes=[], stop=stop, warnings=[], checks=checks)  # fmt: skip
+
+
+def test_what_could_not_be_checked_is_said() -> None:
+    checks = RunChecks(has_log=False, logged_warnings={}, logged_errors={}, members_prior=98,
+                       members_now=98, members_configured=False, spread_ratio={},
+                       spread_unknown=["z"])  # fmt: skip
+
+    text = warnings_section(_checked_facts(checks)).text
+
+    assert "The run's log** is missing or empty, so it was not checked." in text
+    assert "of 98 that the prior's forecast kept." in text
+    assert "z not known (no spread in the prior)" in text
+
+
+def test_how_often_the_log_names_an_event_is_no_fact() -> None:
+    checks = RunChecks(has_log=True, logged_warnings={"member_retry": 137}, logged_errors={},
+                       members_prior=50, members_now=49, spread_ratio={"x": 0.27})  # fmt: skip
+
+    numbers = fact_numbers(_checked_facts(checks))
+
+    assert 137.0 not in numbers
+    assert {49.0, 0.27} <= set(numbers)
+
+
+@pytest.mark.parametrize("said", ["Prose.", "- a\n  wrapped", "1. a\n2. b", "| 1 | 2 |", "  \n"])
+def test_the_stop_reason_is_a_paragraph_of_its_own(said: str) -> None:
+    """It read as the end of a list's last item; a blank section must not fail the report."""
+    checks = RunChecks(has_log=True, logged_warnings={}, logged_errors={}, members_prior=9,
+                       members_now=9, spread_ratio={})  # fmt: skip
+    report = NarrativeReport(title="T", sections=[
+        Section(heading="Warnings", text="None."),
+        Section(heading="Results", text=said)])  # fmt: skip
+
+    held, _ = hold_warnings(report, _checked_facts(checks))
+
+    warnings, results = held.sections
+    assert "It met its test." not in warnings.text
+    assert results.text == f"{said.rstrip()}\n\nIt met its test."
+
+
 def test_a_step_limited_run_says_so(tmp_path: Path, linear_case: CaseFactory) -> None:
     """The review of #259: a run stopped by --max-steps read "not recorded"; the workflow
     logs the limit as an event."""
@@ -636,6 +853,16 @@ def test_an_adaptive_rows_run_reports_its_localization(tmp_path: Path) -> None:
     assert setup["localization"] == "within the strategy adaptive_rows (it localizes by itself)"
 
 
+def test_a_chop_run_reports_its_own_localization(tmp_path: Path) -> None:
+    """#324: CHOP's length scales localize its update; its set-up showed no localization."""
+    run = tmp_path / "chop"
+    run.mkdir()
+    (run / "config.json").write_text(json.dumps({"method": {
+        "name": "chop", "options": {}, "strategy": None, "localization": None}}))  # fmt: skip
+
+    assert str(run_setup(run)["localization"]).startswith("within the method chop (")
+
+
 def test_a_model_report_saying_no_warnings_gets_the_recorded_ones(
     tmp_path: Path, linear_case: CaseFactory
 ) -> None:
@@ -684,7 +911,7 @@ def test_a_model_report_keeps_the_stop_reason_and_accurate_warnings(
     stub = StubProvider([answer("The run did not converge; more iterations may help.")])
     result = Reporter(service, stub).run_report(run_dir)
     sections = {s.heading: s.text for s in result.report.sections}
-    assert sections["Overview"] == f"A GIES run. {facts.stop.text}"
+    assert sections["Overview"] == f"A GIES run.\n\n{facts.stop.text}"
     assert sections["Warnings"].startswith("- The run did not converge. It used")
     # The model's warning prose is dropped, even when complete: it may carry an inferred
     # cause, the #259 failure (the re-review).

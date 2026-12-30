@@ -28,7 +28,13 @@ from apex.domain.optimization_study import (
     OptimizationStudySpec,
     metric_key,
 )
-from apex.domain.services import Comparison, JobHandle, OptimizationPlan, Validation
+from apex.domain.services import (
+    Comparison,
+    JobHandle,
+    OptimizationPlan,
+    StudyFront,
+    Validation,
+)
 from apex.domain.study import merge_patch
 from apex.services.optimization import optimization_summary, resolve_optimization_config
 from apex.services.study import (
@@ -315,7 +321,7 @@ def submit_optimization_study(
 
 
 def compare_optimization_study(
-    service: "ApexService", name: str, metrics: list[str] | None = None
+    service: "ApexService", name: str, metrics: list[str] | None = None, *, fronts: bool = False
 ) -> Comparison:
     """Compare a study's optimizations: final and best objective, evaluations, iterations.
 
@@ -328,6 +334,9 @@ def compare_optimization_study(
     ``front_size:final`` the front's members. Only finished cells count, so a finished
     cell's value does not move while others run; ``objective:final`` of such a run is its
     representative's first objective.
+
+    ``fronts`` returns the finished cells' Pareto fronts too (``comparison.json`` always has
+    them): many numbers, for a figure and not for a table or a model's prompt.
 
     Raises
     ------
@@ -349,9 +358,9 @@ def compare_optimization_study(
     values: dict[tuple[str, str, str | None, str], dict[int, float]] = {}
     missing = []
     finished = [cell for cell in cells if (cell.run_dir / layout.RESULT).exists()]
-    fronts = _study_fronts(finished)
+    found_fronts = _study_fronts(finished)
     wants_hv = any(m.split(":")[0] == "hypervolume" for m in wanted)
-    reference = _study_reference(fronts, spec.study.reference_point) if wants_hv else None
+    reference = _study_reference(found_fronts, spec.study.reference_point) if wants_hv else None
     for cell in cells:
         label = cell_label(cell.case, cell.method, cell.variant, cell.replicate)
         if not (cell.run_dir / layout.RESULT).exists():
@@ -366,7 +375,7 @@ def compare_optimization_study(
             "evaluations:all": float(summary.evaluations),
             "iterations:all": float(summary.result["iterations"]),
         }
-        front = fronts.get(cell.run_dir)
+        front = found_fronts.get(cell.run_dir)
         if front is not None:
             found["front_size:final"] = float(front.shape[1])
             if reference is not None and len(reference) <= MAX_HYPERVOLUME_OBJECTIVES:
@@ -378,7 +387,7 @@ def compare_optimization_study(
                 values.setdefault((cell.case, metric, cell.method, cell.variant), {})[
                     cell.replicate
                 ] = value
-    return comparison_from_values(
+    comparison = comparison_from_values(
         service.root / "studies" / name,
         name,
         cases=list(spec.study.cases),
@@ -389,7 +398,54 @@ def compare_optimization_study(
         values=values,
         missing=missing,
         skipped=[],
+        fronts=_labelled_fronts(finished, found_fronts),
     )
+    return comparison if fronts else comparison.model_copy(update={"fronts": []})
+
+
+def _labelled_fronts(
+    cells: Sequence[OptimizationStudyCell], fronts: Mapping[Path, FloatArray]
+) -> list[StudyFront]:
+    """Return each cell's front with its place in the study, its members in order."""
+    labelled = []
+    for cell in cells:
+        pareto = layout.read_pareto(cell.run_dir) if cell.run_dir in fronts else None
+        if pareto is None:
+            continue
+        front = fronts[cell.run_dir]
+        members = sorted(front[:, np.isfinite(front).all(axis=0)].T.tolist())
+        labelled.append(StudyFront(
+            case=cell.case, method=cell.method, variant=cell.variant, replicate=cell.replicate,
+            objective_names=[str(n) for n in pareto["objective_names"]], objectives=members,
+        ))  # fmt: skip
+    return labelled
+
+
+def write_front_figures(
+    comparison: Comparison, output: Path, *, font_size: float = 12.0
+) -> list[Path]:
+    """Write one figure per case (and set of objectives) with its cells' fronts together.
+
+    ``comparison`` has its ``fronts``. Returns the PNG paths, none without a feasible member.
+    """
+    from apex.reporting.optimization_plots import fronts_figure
+
+    groups: dict[tuple[str, tuple[str, ...]], dict[str, list[list[float]]]] = {}
+    for front in comparison.fronts:
+        if front.objectives:
+            arms = groups.setdefault((front.case, tuple(front.objective_names)), {})
+            arms.setdefault(front.arm(), []).extend(front.objectives)
+    written: list[Path] = []
+    for i, ((case, names), arms) in enumerate(groups.items()):
+        again = sum(1 for other, _ in list(groups)[:i] if other == case)
+        # No dots: the figure's writer would take what follows one for a suffix.
+        stem = f"fronts_{case}" + (f"_{again + 1}" if again else "")
+        name = stem.replace(".", "_")
+        while any(path.stem == name for path in written):
+            name += "_"
+        written.append(fronts_figure(arms, names, output / name, title=f"Pareto fronts: {case}",
+                                     font_size=font_size))  # fmt: skip
+    return written
 
 
 def _study_fronts(cells: Sequence[OptimizationStudyCell]) -> dict[Path, FloatArray]:

@@ -50,7 +50,7 @@ Differences from the code:
 
 import dataclasses
 from collections.abc import Mapping, Sequence
-from typing import Annotated, Any
+from typing import Annotated, Any, ClassVar
 
 import numpy as np
 from numpy.typing import NDArray
@@ -124,6 +124,30 @@ class Chop:
     """
 
     iterative = True
+
+    #: ``[method.localization]`` is refused, whatever the components (read by the agents).
+    takes_localization: ClassVar[bool] = False
+
+    @staticmethod
+    def own_localization(options: Mapping[str, Any]) -> str | None:
+        """Return what localizes the update of a CHOP with these ``[method.options]``.
+
+        ``None`` when no component does (``gain_inflation`` and ``data_weights`` scale the
+        gain), or an entry is not one the registry knows (the build refuses it).
+        """
+        entries = options.get("components", DEFAULT_COMPONENTS)
+        if not isinstance(entries, Sequence):
+            return None
+        given = (e.get("name") for e in entries if isinstance(e, Mapping))
+        names = dict.fromkeys(n for n in given if isinstance(n, str))
+        known = chop_components.names()
+        found = [
+            n for n in names if n in known
+            and getattr(chop_components.factory(n), "localizes", False)
+        ]  # fmt: skip
+        if not found:
+            return None
+        return f"its {', '.join(found)} component, estimated per member as the run goes"
 
     def __init__(
         self,

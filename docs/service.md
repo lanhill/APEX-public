@@ -232,6 +232,20 @@ Use `huge_pages = false` only on a computer whose free memory is fragmented. The
 - It applies to the computer the file is on. Members run on other hosts follow those hosts' own files. Remote members on this computer read the file in its default place only (`.config` in your home folder).
 - In a script of your own, import `apex` before `numpy`, or set the variable yourself: NumPy reads it only once.
 
+### Defaults of one machine (`machine-options.toml`)
+
+A second optional file beside it, `machine-options.toml`, holds a computer's own defaults of options that change memory and time but not the results:
+
+```toml
+[localization]
+keep_taper = false   # compute a localization's taper again at every update, to save memory
+```
+
+- `false` never keeps the taper in memory; `true` keeps it whatever its size.
+- It is the default of the option `keep_taper` of the localizations `adaptive` and `adaptive_prior` ([update strategies](update_strategies.md)), for `[method.localization]` of runs whose updates are computed on this computer. Without the file, a taper stays in memory if it needs at most 8 GB.
+- A configuration that gives `keep_taper` itself, or `taper_storage` by name, is followed.
+- An entry this version of APEX does not know is ignored with a warning.
+
 ## The catalogue
 
 ```bash

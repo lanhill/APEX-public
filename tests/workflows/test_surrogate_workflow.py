@@ -24,6 +24,7 @@ from apex.cli.main import app
 from apex.core.errors import ConfigError, WorkflowError
 from apex.core.plugins import surrogate_models
 from apex.core.surrogates import (
+    BuildRequest,
     SurrogateCapabilities,
     SurrogateInputs,
     SurrogateModel,
@@ -1351,7 +1352,7 @@ def test_a_model_fitted_on_fields_is_not_refitted_in_a_run_unless_it_says_it_can
     plugin that fits without them says so. Neither rule touches a model without fields."""
     from types import SimpleNamespace
 
-    def refused(fields: tuple[str, ...], **declared: bool) -> list[str]:
+    def refused(fields: tuple[str, ...], **declared: object) -> list[str]:
         model = SimpleNamespace(
             model=SimpleNamespace(**declared), manifest=None, path=Path("model.json"),
             domain=SimpleNamespace(fields=fields),
@@ -1362,6 +1363,8 @@ def test_a_model_fitted_on_fields_is_not_refitted_in_a_run_unless_it_says_it_can
     (reason,) = refused(("PRESSURE",))
     assert "was fitted on state fields, which a run's checks do not save" in reason
     assert refused(("PRESSURE",), refits_without_fields=True) == []
+    (reason,) = refused((), fit_fields=("PRESSURE",))  # read by the fit, not predicted
+    assert "was fitted on state fields" in reason
     assert refused(()) == []
 
 
@@ -1703,8 +1706,8 @@ def test_what_state_fields_refuse(tmp_path: Path) -> None:
 class _NarrowedFields(_AffineFields):
     """Has ``predict_fields``, but says of itself that its options leave the fields out."""
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, ridge: float = 0.0, fail: bool = False) -> None:
+        super().__init__(ridge, fail)
         self.capabilities = SurrogateCapabilities(
             inputs=frozenset({"state"}), outputs=frozenset({"responses"})
         )
@@ -1733,6 +1736,83 @@ def test_a_model_whose_options_leave_out_the_fields_is_refused_before_the_runs(
         assert bank.pending == 0
     finally:
         surrogate_models.remove("test_narrowed_fields")
+
+
+class _LearnsFromFields(_NarrowedFields):
+    """Reads ``PRESSURE`` for its fit alone; says before the runs what its fit would need."""
+
+    fit_fields = ("PRESSURE",)
+    seen: ClassVar[list[tuple[int, tuple[str, ...]]]] = []
+    asked: ClassVar[list[BuildRequest]] = []
+    absent: ClassVar[list[str]] = []
+
+    def fit(self, snapshots: SnapshotSet, rng: np.random.Generator) -> None:
+        self.seen.append((snapshots.n_runs, tuple(sorted(snapshots.fields))))
+        super().fit(snapshots, rng)
+
+    def refuses_build(self, request: BuildRequest) -> str | None:
+        self.asked.append(request)
+        if self.absent:
+            return self.absent[0]
+        return None if "PRESSURE" in request.fields else "it needs PRESSURE: add it to fields"
+
+
+@pytest.mark.parametrize("folds", [False, True])
+def test_fields_a_plugin_reads_for_its_fit_are_saved_and_not_gated(
+    tmp_path: Path, folds: bool
+) -> None:
+    """The fit (each fold's too) sees them; gate and manifest do not."""
+    surrogate_models.register("test_learns_from_fields")(_LearnsFromFields)
+    _LearnsFromFields.seen.clear()
+    _LearnsFromFields.asked.clear()
+    _LearnsFromFields.absent.clear()
+    try:
+        _field_case(tmp_path)
+        path = write_build(tmp_path, name="learns")
+        text = path.read_text().replace(
+            'model = "test_affine_build"', 'model = "test_learns_from_fields"'
+        )
+        config = surrogates.load_surrogate_config(path)
+        training, held = config.design.training, config.design.held_out
+        if folds:
+            text = text.replace(
+                f"held_out = {held}", 'held_out = 0\nvalidation = "folds"\nfolds = 3'
+            )
+        path.write_text(text)
+        with pytest.raises(ConfigError, match=r"cannot be fitted on this build's runs: it needs"):
+            surrogates.plan_build(surrogates.load_surrogate_config(path))
+        with pytest.raises(ConfigError, match=r"cannot be fitted on this build's runs: it needs"):
+            surrogates.build(path)
+        assert not list(tmp_path.rglob("config.json"))  # no folder claimed, no run made
+        path.write_text(
+            text.replace('config_file = "case.toml"', f'config_file = "case.toml"\n{FIELDS}')
+        )
+        surrogates.plan_build(surrogates.load_surrogate_config(path))
+        smallest = training - -(-training // 3) if folds else training
+        request = _LearnsFromFields.asked[-1]
+        assert request.models is None  # known once the design is drawn
+        assert (request.runs, request.field_times) == (smallest, ("1", "2"))
+        assert not request.optimization
+        result = surrogates.build(path)
+        assert result.complete
+        assert min(n for n, _ in _LearnsFromFields.seen) == smallest
+        assert all(names == ("PRESSURE",) for _, names in _LearnsFromFields.seen)
+        assert load_snapshots(result.path / "snapshots.npz").fields["PRESSURE"].shape[0] == 5
+        gate = json.loads((result.path / "gate.json").read_text())
+        assert all(d["datatype"] != "PRESSURE" for d in gate["datatypes"])
+        assert read_surrogate(result.path / "model" / "surrogate.json").manifest.fields == []
+        check = surrogates.check_surrogate(
+            result.path / "model" / "surrogate.json", tmp_path / "case.toml", runs=4, seed=9
+        )
+        assert check.summary.gate is not None  # its runs save no fields
+        assert all(d.datatype != "PRESSURE" for d in check.summary.gate.datatypes)
+        # A complete build is returned where the plugin would now refuse it.
+        _LearnsFromFields.absent.append("a package is not installed here")
+        again = surrogates.build(path)
+        assert again.complete
+        assert again.summary.identity == result.summary.identity
+    finally:
+        surrogate_models.remove("test_learns_from_fields")
 
 
 FILE_DESIGN = 'plan = "file"\ntraining = 30\nheld_out = 10\nensemble_file = "{}"'

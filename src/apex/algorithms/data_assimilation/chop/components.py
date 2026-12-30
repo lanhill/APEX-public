@@ -93,6 +93,8 @@ class ChopComponent:
 
     #: Whether the factors use correlations of the state with the data.
     needs_correlation: ClassVar[bool] = False
+    #: Whether the factors localize the update (a taper), not only scale it.
+    localizes: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -248,6 +250,7 @@ class LengthScale(ChopComponent):
     """
 
     needs_correlation = True
+    localizes: ClassVar[bool] = True
 
     def __init__(
         self,

@@ -359,6 +359,25 @@ def test_the_command(tmp_path: Path, linear_case: CaseFactory) -> None:
     assert document["facts"]["observation"]["method"] == "esmda"
 
 
+def test_a_chop_run_is_no_unlocalized_run(linear_case: CaseFactory) -> None:
+    """#324: CHOP's length scales localize, and it refuses [method.localization], so the rules
+    must not recommend adding one."""
+    case = linear_case(ensemble_size=20, method='name = "chop"\nmax_iterations = 1')
+    composition.start(case.config)
+
+    facts = diagnose_facts(case.directory / "runs" / "case")
+
+    assert facts.localization is None
+    assert facts.strategy_localizes
+    # Without length scales it does not localize, but still refuses [method.localization].
+    diverged = _observation(state="complete", method="chop",
+                            data_mismatch_means=[5.877e8, 8.51e8], data_mismatch_iterations=[0, 1],
+                            normalized_data_mismatch=5.95e4)  # fmt: skip
+    advice = rules(_facts(observation=diverged)).recommendations
+    assert advice
+    assert not [r for r in advice if "localization" in str(r.patch)]
+
+
 def test_a_strategy_that_localizes_by_itself_is_no_unlocalized_run(
     linear_case: CaseFactory,
 ) -> None:

@@ -27,7 +27,7 @@ saved as it ends, so a resume fits only the folds not done.
 import hashlib
 import logging
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property
 from typing import Any, NamedTuple
@@ -45,11 +45,13 @@ from apex.core.surrogates import (
     EarlyStartSurrogate,
     FoldAwareSurrogate,
     SurrogateModel,
+    fit_fields_of,
     predicts_fields,
 )
 from apex.core.warn_once import once_per_operation
 from apex.domain.observations import DataKey
 from apex.domain.surrogate import (
+    FOLDS_BY_MODEL_NOTE,
     FOLDS_NOTE,
     DomainExtent,
     FoldGate,
@@ -614,12 +616,14 @@ def _coarse_pair(
 def _field_names(model: SurrogateModel, training: SnapshotSet) -> tuple[str, ...]:
     """Return the state fields the snapshots hold, which the model must predict.
 
+    Those its fit alone reads (``core.surrogates.fit_fields_of``) are left out.
+
     Raises
     ------
     WorkflowError
-        If the snapshots hold fields and the model predicts none.
+        If the snapshots hold such fields and the model predicts none.
     """
-    names = tuple(sorted(training.fields))
+    names = tuple(sorted(set(training.fields) - set(fit_fields_of(model))))
     if names and not predicts_fields(model):
         raise WorkflowError(
             "the snapshots hold state fields, but the surrogate predicts none (predict_fields)"
@@ -750,6 +754,60 @@ def fold_split(run_ids: Sequence[int], folds: int, seed: int) -> list[tuple[int,
     ]
 
 
+@dataclass(frozen=True)
+class RunModels:
+    """Each run's model as a label, in a snapshot set's order.
+
+    ``calibration`` and ``coarse_only`` label the set's extra runs with the same labels.
+    """
+
+    runs: tuple[int, ...]
+    calibration: tuple[int, ...] = ()
+    coarse_only: tuple[int, ...] = ()
+
+    def shared_extras(self, held: Collection[int]) -> int:
+        """Return how many extra runs have one of the models ``held``."""
+        return sum(m in held for m in (*self.calibration, *self.coarse_only))
+
+    def without(self, snapshots: SnapshotSet, held: Collection[int]) -> SnapshotSet:
+        """Return ``snapshots`` without the extra runs of the models ``held``."""
+        return snapshots.with_extra_runs(
+            [p for p, m in enumerate(self.calibration) if m not in held],
+            [p for p, m in enumerate(self.coarse_only) if m not in held],
+        )
+
+
+def fold_split_by_model(
+    run_ids: Sequence[int], models: Sequence[int], folds: int, seed: int
+) -> list[tuple[int, ...]]:
+    """Return K folds that keep all runs of a model together: run ids, each in id order.
+
+    ``models[p]`` labels run ``run_ids[p]``'s model
+    (:func:`~apex.core.surrogates.equal_columns`). The models, in the order of
+    their first run id, are cut as :func:`fold_split` cuts runs. The folds are near-equal in
+    models, not in runs. With one run per model it is :func:`fold_split`'s split.
+
+    Raises
+    ------
+    WorkflowError
+        If there are fewer than two folds, or fewer models than folds.
+    """
+    runs: dict[int, list[int]] = {}
+    for run, model in sorted(zip(map(int, run_ids), map(int, models), strict=True)):
+        runs.setdefault(model, []).append(run)
+    if folds >= 2 and len(runs) < folds:
+        raise WorkflowError(
+            f"{folds} folds of whole models need at least {folds} different models, and the "
+            f"{len(run_ids)} successful runs have {len(runs)}"
+        )
+    # In the order of first run ids, since the runs were sorted.
+    named = {members[0]: members for members in runs.values()}
+    return [
+        tuple(sorted(run for first in fold for run in named[first]))
+        for fold in fold_split(list(named), folds, seed)
+    ]
+
+
 #: A fold's own rank check needs at least this many runs (its recorded measure only; the
 #: pooled gate's rank check is over every run).
 MIN_FOLD_RANK_RUNS = 3
@@ -800,6 +858,7 @@ def fit_folds_and_gate(
     save: Callable[[int, FoldPrediction], None] | None = None,
     stopped: Callable[[], bool] | None = None,
     derived: DerivedData | None = None,
+    models: RunModels | None = None,
     clock: Callable[[], float] = time.perf_counter,
 ) -> FitOutcome | None:
     """Gate a plugin's fitting procedure by K-fold cross-validation; fit the shipped model.
@@ -818,7 +877,10 @@ def fit_folds_and_gate(
     ``saved(k)`` returns fold ``k``'s predictions if an earlier attempt saved them (the fold
     is then not fitted again), and ``save(k, prediction)`` saves them as the fold ends.
     ``stopped`` is checked before each fold is fitted: once true, ``None`` is returned, the
-    folds done staying saved. The other parameters are :func:`fit_and_gate`'s.
+    folds done staying saved. ``models``: the split keeps whole models together
+    (:func:`fold_split_by_model`); a fold is then also fitted without the calibration runs
+    and the coarse-only members of its models, and the result records its models' number.
+    The other parameters are :func:`fit_and_gate`'s.
 
     Raises
     ------
@@ -844,7 +906,7 @@ def fit_folds_and_gate(
                     extra={"event": "surrogate_folds_stopped", "done": k, "folds": len(split)},
                 )  # fmt: skip
                 return None
-            found = _fit_fold(factory, snapshots, held, fold_rng(k), clock, fold=k)
+            found = _fit_fold(factory, snapshots, held, fold_rng(k), clock, fold=k, models=models)
             if save is not None:
                 save(k, found)
             logger.info(
@@ -913,8 +975,12 @@ def fit_folds_and_gate(
         scales=all_scales, derived=derived, field_times=snapshots.field_times,
     )  # fmt: skip
     validation = FoldValidation(
-        folds=len(split), fold_seed=fold_seed, per_fold=per_fold, note=FOLDS_NOTE
-    )
+        folds=len(split), fold_seed=fold_seed, per_fold=per_fold,
+        note=FOLDS_NOTE if models is None else FOLDS_NOTE + FOLDS_BY_MODEL_NOTE,
+        fold_by="run" if models is None else "model",
+        models_per_fold=None if models is None
+        else [len({models.runs[p] for p in held}) for held, _ in done],
+    )  # fmt: skip
     logger.info(
         "surrogate gated by folds",
         extra={"event": "surrogate_gate", "passed": verdict.passed, "folds": len(split),
@@ -933,13 +999,18 @@ def _fit_fold(
     clock: Callable[[], float],
     *,
     fold: int,
+    models: RunModels | None = None,
 ) -> FoldPrediction:
     """Fit a fresh model on the runs not at positions ``held``; predict those runs.
+
+    With ``models``, also without the extra runs of the left-out runs' models.
 
     A model that is :class:`~apex.core.surrogates.FoldAwareSurrogate` is told ``fold``.
     """
     left_out = set(held)
     training = snapshots.columns([p for p in range(snapshots.n_runs) if p not in left_out])
+    if models is not None:
+        training = models.without(training, {models.runs[p] for p in held})
     runs = snapshots.columns(list(held))
     model = factory()
     _refuse_without_coarse(model, snapshots)

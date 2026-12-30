@@ -37,7 +37,7 @@ By the end of this page you will know what each transform computes, how to choos
 ## Prerequisites
 
 - A working APEX installation.
-- A TOML run configuration that already runs. You will change only its `[method]` part (the `history_match:method` section) and keep every other section.
+- A TOML run configuration that already runs. You will change only its method settings and keep every other section. In the file, look for the `[method]` header and the headers that start with `[method.`. The name `history_match:method` refers to this same part; you do not type it in the file.
 - The `gies` or `lm_enrml` method. See [which methods work](#which-methods-work).
 - The names of the state variables you want to transform. The example uses `PORO` and `PERMX`; replace them with your own.
 - For `tv`: variables that live on a grid.
@@ -65,7 +65,7 @@ State variables can differ widely in size and spread, and they can vary together
 
 The **I term** is the paper's name for the term built on this whitened state. In `gmac` it is the `identity` transform, which has no options.
 
-You can describe the terms in two ways: with a list, `terms`, or with `code`, which is the paper's shorthand string (for example `"10100"`) used instead of `terms`. [GMAC and C-GIES](../../gmac.md) explains the shorthand. If you give neither, `gmac` uses one `identity` term with the `l2sq` norm, written `code = "100"`. This is the `rlmmac` metric.
+You can describe the terms in two ways: with a list, `terms`, or with `code`, which is the paper's shorthand string (for example `"10100"`) used instead of `terms`. [GMAC and C-GIES](../../gmac.md) explains the shorthand. If you give neither, `gmac` uses one `identity` term with the `l2sq` norm, written `code = "100"`. This is the metric of the `rlmmac` update strategy.
 
 ## Transform option defaults
 
@@ -101,9 +101,14 @@ The numbers in the example below only show the syntax; they are not tuned recomm
 
 Use `gmac` with `gies` or `lm_enrml`. It needs a forecast at the mean state, which these methods make.
 
-- `es` and `esmda` do not support it.
-- `gn_enrml` does not support it, because it runs at zero damping, which would leave the step unregularised.
-- `chop` needs the `rlmmac` strategy, and `multilevel_esmda` runs the hybrid strategy only.
+These methods cannot use `gmac`:
+
+- `es` and `esmda`, which do not make that forecast.
+- `gn_enrml`, because it runs at zero damping, which would leave the step unregularised.
+- `chop`, which needs the `rlmmac` update strategy.
+- `multilevel_esmda`, which runs the hybrid strategy only.
+
+`rlmmac` names two different plugins. The `rlmmac` **strategy** is set under `[method.strategy]`. The `rlmmac` **damping scheme** is set with `damping`. Setting `damping = "rlmmac"` does not give `chop` the strategy it needs.
 
 ## Steps
 
@@ -122,11 +127,11 @@ For the full descriptions as JSON:
 uv run apex plugins --json
 ```
 
-5. Replace the `[method]` part of your configuration and do a one-step trial run (below).
+5. Replace the method settings of your configuration and do a one-step trial run (below).
 
 ## Worked example
 
-This `[method]` part uses all four transforms. It runs `gies` for up to 10 iterations with the `rlmmac` damping scheme, which is the GIES default.
+These method settings use all four transforms. They run `gies` for up to 10 iterations with the `rlmmac` damping scheme, which is the GIES default.
 
 ```toml
 [method]
@@ -158,15 +163,15 @@ norm = { name = "l2sq" }
 weight = { rule = "fixed", value = 0.5 }
 ```
 
-In the commands below, `config.toml` stands for your own configuration file with this `[method]` part in it. First use `apex run` to stop after one analysis step:
+In the commands below, replace `path/to/config.toml` with your own configuration file that holds these settings. First use `apex run` to stop after one analysis step:
 
 ```bash
-uv run apex run config.toml --max-steps 1
+uv run apex run path/to/config.toml --max-steps 1
 ```
 
 Progress is shown on standard error by default: bars on a terminal, timestamped lines otherwise. Check that the run gets through the analysis step without a configuration or plugin error.
 
-Continue the stopped run with `apex resume`, replacing `path/to/run_dir` with the run's directory:
+Continue that run with `apex resume`. It takes the directory of the run, not the configuration file, so replace `path/to/run_dir` with the directory of the run you just started:
 
 ```bash
 uv run apex resume path/to/run_dir
@@ -175,10 +180,10 @@ uv run apex resume path/to/run_dir
 To run without a step limit from the start:
 
 ```bash
-uv run apex run config.toml
+uv run apex run path/to/config.toml
 ```
 
-To ask a running run to stop at its next checkpoint, use `apex stop` from another terminal. `apex resume` continues it later.
+To ask a running run to stop at its next checkpoint, use `apex stop` from another terminal, with the same run directory. `apex resume` continues it later.
 
 ```bash
 uv run apex stop path/to/run_dir
@@ -186,9 +191,16 @@ uv run apex stop path/to/run_dir
 
 ## If the run stops too early
 
-The `rlmmac` damping scheme stops at the first small improvement by default. With `confirm_convergence = true`, a small improvement stops the run only when the damping is at its `minimum` or the previous accepted trial was small too.
+These terms explain when a run stops:
 
-To set it, replace the line `damping = "rlmmac"` with a `[method.damping]` table:
+- A **trial** is a proposed update of the ensemble.
+- The **data mismatch** measures how far the simulated data are from the observed data.
+- An **accepted trial** improves the mean data mismatch. A worse trial is rejected.
+- The **damping** is a number that holds the step back: more damping gives a more cautious step. The `rlmmac` damping scheme raises it after a rejected trial and, by default, lowers it after an accepted one.
+
+With the `rlmmac` damping scheme, the run counts as converged at the first improving trial that changes the mean data mismatch by a relative amount below `data_mismatch_tolerance` (default `0.01`, that is, 1 %). The run can then end well before `max_iterations`.
+
+With `confirm_convergence = true`, such a small improvement stops the run only when the damping is at its `minimum` or the previous accepted trial was small too. To set it, replace the line `damping = "rlmmac"` with a `[method.damping]` table:
 
 ```toml
 [method]
@@ -204,6 +216,8 @@ name = "gmac"
 ```
 
 This short example leaves out `terms`, so it uses the default metric. Keep your own `[[method.strategy.options.terms]]` tables when you make the change.
+
+`lm_enrml` uses the `lm` damping scheme by default, not `rlmmac`. It also stops after `max_inner_iterations` rejected trials in a row (default `10`).
 
 ## Pitfalls
 

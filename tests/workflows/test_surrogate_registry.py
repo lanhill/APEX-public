@@ -11,6 +11,7 @@ import json
 from collections.abc import Iterator
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import numpy as np
 import pytest
@@ -90,6 +91,28 @@ def test_an_unregistered_model_and_an_unpassed_build_are_refused(tmp_path: Path)
         update(tmp_path / "registry", "none", tmp_path / "store")
     with pytest.raises(ConfigError, match="no finished surrogate build"):
         register(tmp_path, tmp_path / "registry", "x")
+
+
+def test_a_build_whose_summary_is_not_its_models_is_refused(tmp_path: Path) -> None:
+    """A refit killed after its model leaves the last build's summary, and its verdict."""
+    store, _ = plan._filled_store(tmp_path, 40)
+    built = surrogates.build(plan._build(tmp_path, store, training=30, held_out=10)).path
+    root = tmp_path / "registry"
+    state, summary = built / "state.json", built / "summary.json"
+    whole = {p: p.read_text() for p in (state, summary)}
+    state.write_text(json.dumps({**json.loads(whole[state]), "complete": False}))
+    with pytest.raises(ConfigError, match="is not complete"):
+        register(built, root, "lin")
+    state.write_text(whole[state])
+    summary.write_text(json.dumps({**json.loads(whole[summary]), "identity": "0" * 64}))
+    with pytest.raises(ConfigError, match="is another model's"):
+        register(built, root, "lin")
+    assert not SurrogateRegistry(root, "lin").versions()
+    # A build made before the summary named its model, or the state what it kept apart.
+    summary.write_text(json.dumps({k: v for k, v in json.loads(whole[summary]).items()
+                                   if k != "identity"}))  # fmt: skip
+    assert "models_kept_apart" not in json.loads(whole[state])
+    assert register(built, root, "lin").name == "v1"
 
 
 def test_a_plugin_not_refitted_from_pooled_runs_is_refused() -> None:
@@ -232,6 +255,60 @@ def _first_version(tmp_path: Path, training: int = 30, held_out: int = 10) -> tu
     first = surrogates.build(plan._build(tmp_path, store, training=training, held_out=held_out))
     register(first.path, tmp_path / "registry", "lin")
     return store, tmp_path / "registry"
+
+
+class _Kinds(plan.cases.Affine):  # type: ignore[misc,name-defined]
+    """A plugin whose option ``kind`` has a default that changes, and hands it to the next."""
+
+    default = 1
+    version_options = ("kind",)
+
+    def __init__(self, std: float = 0.0, kind: int = 0, level: float = 1.0) -> None:
+        super().__init__(std)
+        self.kind = kind or type(self).default
+        self.level = level
+
+    def refit_options(self) -> dict[str, object]:
+        return {"kind": self.kind, "level": 5.0}
+
+    def to_arrays(self) -> Any:  # noqa: ANN401
+        own, arrays = super().to_arrays()
+        return {**own, "kind": self.kind}, arrays
+
+    @classmethod
+    def from_arrays(cls, manifest: Any, arrays: Any) -> Any:  # noqa: ANN401
+        model = super().from_arrays(manifest, arrays)
+        model.kind = manifest["kind"]
+        return model
+
+
+@pytest.mark.parametrize("given", [False, True])
+def test_the_next_version_keeps_an_option_whose_default_has_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, given: bool
+) -> None:
+    """Only ``version_options``, not all of ``refit_options`` (the level), nor over the
+    configuration's own."""
+    surrogate_models.register("test_store_kinds")(_Kinds)
+    try:
+        store, _ = plan._filled_store(tmp_path, 40)
+        path = plan._build(tmp_path, store, training=30, held_out=10)
+        options = "\noptions = { kind = 3 }" if given else ""
+        path.write_text(path.read_text().replace(
+            'model = "test_store_affine"', f'model = "test_store_kinds"{options}'))  # fmt: skip
+        root = tmp_path / "registry"
+        first = register(surrogates.build(path).path, root, "lin")
+        if given:  # nothing to keep: a current model that no longer loads is still replaced
+            first.model_file.write_text("{}")
+        plan._filled_store_more(tmp_path, 24, seed=7)
+        monkeypatch.setattr(_Kinds, "default", 2)
+        assert update(root, "lin", store).promoted
+        v2 = SurrogateRegistry(root, "lin").current()
+        assert v2 is not None
+        built = json.loads((v2.path / "config.json").read_text())["surrogate"]["options"]
+        assert built == {"kind": 3 if given else 1}
+        assert surrogates.load_surrogate(v2.model_file).model.kind == built["kind"]  # type: ignore[attr-defined]
+    finally:
+        surrogate_models.remove("test_store_kinds")
 
 
 def test_a_model_of_chosen_stored_runs_is_updated(tmp_path: Path) -> None:

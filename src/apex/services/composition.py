@@ -65,6 +65,7 @@ from apex.algorithms.data_assimilation import (
 )
 from apex.algorithms.data_assimilation.localization import (
     LocalizedMethod,
+    PriorAdaptiveLocalization,
     RestrictableLocalization,
 )
 from apex.algorithms.field_operators import field_operators
@@ -77,6 +78,7 @@ from apex.algorithms.geophysics import (
     petro_elastic_models,
     reflectivity,
 )
+from apex.core import machine
 from apex.core.case_state import CaseStateReaderFactory, StateWriter, WellLayout, WellLimits
 from apex.core.diagnostics import DiagnosticsPlan
 from apex.core.errors import (
@@ -1848,7 +1850,8 @@ def _restart_warnings(
         message = (
             f"{where}: the deck writes no restart at {', '.join(reasons)}; give each "
             f"{noun} a report time (DATES) and a restart there (e.g. RPTRST BASIC=2, a "
-            "restart at every report time)"
+            "restart at every report time; for the start itself, ask in "
+            "SOLUTION, with no BASIC=0 there before it)"
         )
         if not schedule.unresolved:
             raise ConfigError(message)
@@ -2632,15 +2635,41 @@ def _wrapped_method(
         raise ConfigError(f"[method] {section.name}: {error}") from error
 
 
+def _default_keep_taper(localization: object, one_update: bool) -> None:
+    """Give a recomputed taper the default of ``keep_taper`` where the configuration has none.
+
+    This computer's (``core.machine``), or no for a method built for one update, which
+    would never read the kept rows. It is not written into the run's configuration: it changes
+    neither the results nor the checkpoints, and a resume on another computer follows that one.
+    """
+    if (
+        not isinstance(localization, PriorAdaptiveLocalization)
+        or localization.keep_taper is not None
+        or localization.taper_storage != "auto"  # chosen by name: as it says
+        or localization.storage != "recompute"
+    ):
+        return
+    if one_update:
+        localization.keep_taper = False
+        return
+    try:
+        localization.keep_taper = machine.keeps_taper(os.environ)
+    except ValueError as error:
+        raise ConfigError(str(error)) from error
+
+
 def build_method(
     section: MethodSection,
     layout: StateLayout,
     parameterizations: Sequence[Parameterization] = (),
+    *,
+    one_update: bool = False,
 ) -> EnsembleAlgorithm:
     """Build ``[method]`` (with its strategy, localization and damping) for ``layout``.
 
     For callers that run a method's analysis outside the workflow, such as ERT's
-    ``APEX_UPDATE``.
+    ``APEX_UPDATE``, which builds it anew for each update
+    (``one_update``: nothing is kept in memory for a later one).
 
     Raises
     ------
@@ -2668,9 +2697,11 @@ def build_method(
         localization_class = localizations.factory(section.localization.name)
         if "variable_names" in inspect.signature(localization_class).parameters:
             supplied_options["variable_names"] = [v.name for v in layout.variables]
-        strategy_options["localization"] = localizations.create(
+        localization = localizations.create(
             section.localization.name, **supplied_options, **section.localization.options
         )
+        _default_keep_taper(localization, one_update)
+        strategy_options["localization"] = localization
     if section.strategy is not None:
         # Strategies that scale per state variable (the full update) get the blocks.
         strategy_class = update_strategies.factory(section.strategy.name)

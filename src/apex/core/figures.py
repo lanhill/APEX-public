@@ -108,6 +108,72 @@ class FieldLayoutError(Exception):
     """A run's field layouts cannot be given: its geophysical model could not be rebuilt."""
 
 
+class GridGeometryError(Exception):
+    """A run's cell geometry cannot be given: no grid file, or one of another grid."""
+
+
+class GridGeometry(Protocol):
+    """The corners of a run's cells, for figures drawn by a 3D viewer."""
+
+    @property
+    def source(self) -> Path:
+        """The Eclipse grid file (EGRID) the geometry comes from."""
+        ...
+
+    @property
+    def dims(self) -> tuple[int, int, int]:
+        """``(nx, ny, nz)``."""
+        ...
+
+    def active(self) -> NDArray[np.bool_]:
+        """Return the file's active cells, ``(nx * ny * nz,)`` in Eclipse (F) order."""
+        ...
+
+    def corners(self, cells: NDArray[np.int64]) -> NDArray[np.float64]:
+        """Return the corners of ``cells`` (flat F-order indices), ``(n_cells, 8, 3)``.
+
+        x, y and depth (positive downwards) in the file's length unit and the grid's own
+        frame; the corners at (i, j), (i+1, j), (i, j+1), (i+1, j+1) of the top, then of
+        the base.
+        """
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class Viewers:
+    """The external 3D viewers a figure may run, and their limits.
+
+    They come from the service's settings (``[agents.plotter]``), never from a figure's
+    options, so that no request, model or web-UI guest names a program. An empty name
+    (``resinsight``, ``pvbatch``, ``pyvista_python``) switches that viewer off.
+
+    Attributes
+    ----------
+    resinsight
+        ResInsight, a build with its Python (gRPC) server.
+    resinsight_python
+        A Python that has ``rips``, ResInsight's client (``None``: this one).
+    xvfb
+        The X server without a screen that ResInsight draws into.
+    pvbatch
+        ParaView's batch interpreter.
+    pyvista_python
+        A Python that has PyVista, used when ``pvbatch`` is not found (``None``: this one).
+    cores, memory_gb, timeout_s
+        The most cores, memory per process and time a viewer may take; a figure runs it once
+        per variable.
+    """
+
+    resinsight: str = "ResInsight"
+    resinsight_python: str | None = None
+    xvfb: str = "Xvfb"
+    pvbatch: str = "pvbatch"
+    pyvista_python: str | None = None
+    cores: int = 4
+    memory_gb: float = 8.0
+    timeout_s: float = 900.0
+
+
 class RunView(Protocol):
     """What a figure may read of a history-matching run."""
 
@@ -197,6 +263,29 @@ class RunView(Protocol):
         FieldLayoutError
             If the run's geophysical model cannot be rebuilt (its grid file moved, say).
         """
+        ...
+
+
+class CellView(RunView, Protocol):
+    """A :class:`RunView` that also gives the grid's cells and the 3D viewers.
+
+    A protocol of its own, so that a view written before the revision 1 stays a
+    :class:`RunView`; the figures that need these members say so when a view has none.
+    """
+
+    def geometry(self, variable: str) -> GridGeometry:
+        """Return the cell geometry of a gridded state variable.
+
+        Raises
+        ------
+        GridGeometryError
+            If the run has no grid file, or its file is of another grid.
+        """
+        ...
+
+    @property
+    def viewers(self) -> Viewers:
+        """The external 3D viewers, as the service's settings name them."""
         ...
 
 

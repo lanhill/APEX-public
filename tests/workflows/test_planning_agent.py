@@ -483,6 +483,27 @@ def test_a_localization_goal_compares_every_adaptive_localization_the_method_tak
     assert len(plain.proposal.variants) == 2  # another goal: the method's one localization
 
 
+@pytest.mark.parametrize(
+    ("options", "why"),
+    [
+        ("", "it already has localization (within the method chop ("),
+        ('options = { components = [{ name = "gain_inflation" }] }', "its method takes no"),
+    ],
+)
+def test_the_rules_add_no_localization_to_a_chop_case(
+    tmp_path: Path, linear_case: CaseFactory, options: str, why: str
+) -> None:
+    """The review of #324: CHOP's length scales localize its update, and it refuses another
+    localization, so the rules' localization variant could not run."""
+    case = linear_case(ensemble_size=MEMBERS, method=(
+        f'name = "chop"\nmax_iterations = 2\n{options}'))  # fmt: skip
+
+    result = Planner(_service(tmp_path), None).plan(case.config, "is it good", budget=50_000)
+
+    assert not [v for v in result.proposal.variants if "localization" in str(v.patch)]
+    assert why in result.proposal.hypothesis  # not the budget, which is ample
+
+
 def test_an_unset_arm_strategy_is_named_with_its_methods_own_options(
     tmp_path: Path, linear_case: CaseFactory
 ) -> None:

@@ -1230,13 +1230,13 @@ def create_app(
             raise _Problem(404, "Not found", f"no run {run_id!r}")
         base = entry.path.resolve()
         report = base / "report"
-        if not report.is_dir():
-            return []
-        return sorted(
+        from apex.services.figures import pictures
+
+        return [
             str(f.relative_to(base))
-            for f in report.rglob("*.png")
+            for f in pictures(report)
             if f.is_file() and f.resolve().is_relative_to(base)
-        )
+        ]
 
     @app.get("/v1/runs/{run_id}/artifacts/{path:path}", response_model=None)
     def artifact(run_id: str, path: str, who: Who) -> FileResponse:
@@ -1257,10 +1257,13 @@ def create_app(
 
     @app.get("/v1/studies/{name}/comparison")
     def comparison(
-        name: str, who: Who, metric: Annotated[list[str] | None, Query()] = None
+        name: str,
+        who: Who,
+        metric: Annotated[list[str] | None, Query()] = None,
+        fronts: Annotated[bool, Query(description="With the cells' Pareto fronts.")] = False,
     ) -> Comparison:
         who.study(name)
-        return service.compare(name, metrics=metric)
+        return service.compare(name, metrics=metric, fronts=fronts)
 
     @app.get("/v1/predictions/summary")
     def prediction_summary(path: str, who: Who) -> PredictionSummary:

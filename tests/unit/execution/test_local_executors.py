@@ -1,15 +1,20 @@
 from collections.abc import Sequence
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
+from multiprocessing.synchronize import SemLock
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
 from numpy.typing import NDArray
 
+from apex.core import process_pools
 from apex.core.errors import ConfigError, MemberRefusal, SimulationError, SurrogateFieldError
 from apex.core.plugins import executors, simulators
 from apex.core.simulation import MemberFailure, MemberInput
 from apex.domain import DataKey
-from apex.execution.local import LocalProcessExecutor, SerialExecutor
+from apex.execution.local import LocalProcessExecutor, SerialExecutor, run_one
 from apex.simulation.analytic import LinearModel
 
 KEYS = [DataKey("t0", "y"), DataKey("t1", "y")]
@@ -269,3 +274,65 @@ def test_a_members_own_refusal_is_marked_and_a_surrogates_error_stops(
     with pytest.raises(SurrogateFieldError) as error:
         executor.run_all(_Refusing(stop=True), _members(4), KEYS)
     assert error.value.members == (2,)
+
+
+class _Lost(ProcessPoolExecutor):
+    """Pools whose semaphores lose their names in ``/dev/shm``, as at a logout.
+
+    The first ``at_start`` pools lose them at once; the others at the first member.
+    """
+
+    at_start = 0
+    made = 0
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:  # noqa: ANN401
+        cls = type(self)
+        names: list[str] = []
+        make = SemLock._make_name  # type: ignore[attr-defined]
+
+        def named() -> str:
+            names.append(make())
+            return names[-1]
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(SemLock, "_make_name", staticmethod(named))
+            super().__init__(*args, **kwargs)
+        assert names
+        self.files = [Path("/dev/shm", "sem." + name.lstrip("/")) for name in names]
+        cls.made += 1
+        if cls.made <= cls.at_start:
+            self._lose()
+
+    def _lose(self) -> None:
+        for file in self.files:
+            file.unlink(missing_ok=True)
+
+    def submit(self, fn: Any, /, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        if fn is run_one:
+            self._lose()
+        return super().submit(fn, *args, **kwargs)
+
+
+@pytest.mark.skipif(not Path("/dev/shm").is_dir(), reason="named semaphores are files on Linux")
+@pytest.mark.parametrize("at_start", [0, 2, 3])
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")  # sem_unlink
+def test_semaphores_removed_at_a_logout_do_not_break_a_run(
+    monkeypatch: pytest.MonkeyPatch, at_start: int
+) -> None:
+    """systemd-logind removes the user's semaphores when their last session ends; a run
+    outside any session (a CI runner's) then failed, "A process in the process pool was
+    terminated abruptly", if its workers were starting (the Docs check of 2026-12-26)."""
+    monkeypatch.setattr(_Lost, "at_start", at_start)
+    monkeypatch.setattr(_Lost, "made", 0)
+    monkeypatch.setattr(process_pools, "ProcessPoolExecutor", _Lost)
+    executor = LocalProcessExecutor(workers=3)
+    if at_start == 3:  # every start: said, not tried for ever
+        with pytest.raises(BrokenProcessPool):
+            executor.run_all(_model(), _members(6), KEYS)
+        assert _Lost.made == 3
+        return
+    outputs = executor.run_all(_model(), _members(6), KEYS)
+    for out, expected in zip(outputs, SerialExecutor().run_all(_model(), _members(6), KEYS),
+                             strict=True):  # fmt: skip
+        np.testing.assert_array_equal(out, expected)
+    assert _Lost.made == at_start + 1

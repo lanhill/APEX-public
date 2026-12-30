@@ -214,7 +214,7 @@ def apex_update(
     section = config.method.model_copy(
         update={"name": "esmda", "options": {"inflation": [float(a) for a in update.schedule]}}
     )
-    method = build_method(section, layout)
+    method = build_method(section, layout, one_update=True)
     assert isinstance(method, ESMDA)  # the section names esmda
     if update.iteration == 0:
         # As validation does for APEX's own runs; failed members later leave fewer.

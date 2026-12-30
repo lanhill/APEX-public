@@ -6,8 +6,9 @@ grids and active cells, the deck's ``START``) and gives each figure what it asks
 """
 
 import datetime as dt
+import itertools
 import logging
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from functools import cached_property
 from pathlib import Path
 from typing import Any
@@ -19,18 +20,23 @@ from apex.core.errors import ApexError, ConfigError
 from apex.core.figures import (
     FieldLayout,
     FieldLayoutError,
+    GridGeometryError,
     GridView,
     IterateView,
     ObservationsView,
+    Viewers,
 )
 from apex.domain.config import HistoryMatchConfig
 from apex.domain.observations import DataKey
+from apex.storage.egrid import EgridGeometry
 from apex.storage.priors import read_array
 from apex.storage.run_directory import RunDirectory
 from apex.storage.run_results import RunResults
 
 #: The metrics whose ``actnum_file`` option gives the grids' active cells.
 _ACTNUM_METRICS = ("rmse", "ssim", "model_change")
+#: The most grid files looked at for a sound one.
+_MAX_EGRIDS = 10
 
 
 logger = logging.getLogger(__name__)
@@ -45,8 +51,13 @@ class StoredRunView:
         If the directory has no configuration snapshot or no scored forecast yet.
     """
 
-    def __init__(self, run_path: Path) -> None:
+    def __init__(
+        self, run_path: Path, *, viewers: Viewers | None = None, grid_file: Path | None = None
+    ) -> None:
         from apex.services.composition import load_results, snapshot_config
+
+        self._viewers = viewers or Viewers()
+        self._grid_file = grid_file
 
         self._path = Path(run_path)
         self.config: HistoryMatchConfig = snapshot_config(RunDirectory(self._path))
@@ -187,6 +198,66 @@ class StoredRunView:
         nx, ny, _ = model.reference.shape
         return FieldLayout(kind, positions, (int(nx), int(ny)), model.column_steps(datatype))
 
+    @property
+    def viewers(self) -> Viewers:
+        """The external 3D viewers (the service's settings)."""
+        return self._viewers
+
+    def geometry(self, variable: str) -> EgridGeometry:
+        """Return a gridded variable's cell geometry, from the run's EGRID.
+
+        The file given to the view, else ``[geophysics] grid_file``, else the one of a
+        kept simulation folder.
+
+        Raises
+        ------
+        GridGeometryError
+            If there is none, it cannot be read, or its dimensions are not the variable's.
+        """
+        grid = self.grid(variable)
+        if grid is None:
+            raise GridGeometryError(f"{variable} has no grid")
+        dims = (*grid.dims, 1, 1)[:3]
+        found = self._box
+        if found.dims != dims:
+            raise GridGeometryError(
+                f"{found.source.name} is of a {found.dims} grid, {variable} of a {dims} one"
+            )
+        return found
+
+    @cached_property
+    def _box(self) -> EgridGeometry:
+        """The run's grid file, opened."""
+        if self._grid_file is not None:
+            return EgridGeometry(self._grid_file)  # asked for: no other one will do
+        section = self.config.geophysics
+        named = None if section is None else section.grid_file
+        problem: GridGeometryError | None = None
+        # Every member's grid is the case's: the first kept folder with a sound one will do
+        # (a failed member's may be incomplete).
+        for path in itertools.islice(self._egrids(named), _MAX_EGRIDS):
+            try:
+                return EgridGeometry(path)
+            except GridGeometryError as error:
+                problem = problem or error
+        raise problem or GridGeometryError(
+            "the run has no grid file (EGRID): none of its simulation folders was kept, or "
+            "their files are on another host; name one with 'apex agent plot --grid-file'"
+        )
+
+    def _egrids(self, named: str | Path | None) -> Iterator[Path]:
+        """Yield the run's grid files: the configuration's, then the kept folders'."""
+        if named is not None:
+            try:
+                there = Path(named).is_file()
+            except OSError:
+                there = True  # not allowed to look: opening it says why
+            if there:
+                yield Path(named)
+        for forecast in reversed(_entries(self._path / "simulations")):
+            for member in _entries(forecast):
+                yield from (path for path in _entries(member) if path.suffix == ".EGRID")
+
     @cached_property
     def _geophysics(self) -> tuple[Any, str | None]:
         """The run's GeophysicsModel (``None`` without ``[geophysics]``), or why not."""
@@ -217,8 +288,21 @@ class StoredRunView:
         return None
 
 
-def run_view(run_path: Path) -> StoredRunView:
+def _entries(folder: Path) -> list[Path]:
+    """Return a folder's entries, sorted; none if it is no folder, unreadable or just removed."""
+    try:
+        return sorted(folder.iterdir())
+    except OSError:
+        return []
+
+
+def run_view(
+    run_path: Path, *, viewers: Viewers | None = None, grid_file: Path | None = None
+) -> StoredRunView:
     """Return the figure view of a run directory.
+
+    ``viewers`` are the external 3D viewers of the service's settings; ``grid_file`` an
+    EGRID of the run's grid, for a run that kept none.
 
     Raises
     ------
@@ -226,7 +310,7 @@ def run_view(run_path: Path) -> StoredRunView:
         If the run has no configuration snapshot or no scored forecast yet.
     """
     try:
-        return StoredRunView(run_path)
+        return StoredRunView(run_path, viewers=viewers, grid_file=grid_file)
     except ConfigError:
         raise
     except (ApexError, OSError, ValueError) as error:

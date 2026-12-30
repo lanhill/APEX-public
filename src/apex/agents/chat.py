@@ -705,7 +705,8 @@ SYSTEM = (
     "you cannot list them or offer to read the draft for them. A caveat you add "
     "about a plan concerns a setting "
     "the plan shows (held_fixed, differs, defaults), such as a localization shown 'within "
-    "the strategy <name>' (that strategy localizes by itself, e.g. adaptive_rows), never "
+    "the strategy <name>' or 'within the method <name>' (that strategy or method localizes "
+    "by itself, e.g. adaptive_rows, chop), never "
     "one from background knowledge. A setting is shared only when every arm has it at "
     "the same value: an option equal across different strategies (e.g. energy 0.99 in "
     "approx and rlmmac) does not make the strategy shared: name the option, not the "
@@ -771,7 +772,8 @@ SYSTEM = (
     "each other one's options yourself (get_schema: e.g. its ensemble size and "
     "iterations) to match the baseline's evaluations within the budget, and the metrics "
     "(objective:final, objective:best, evaluations:all, iterations:all; front_size:final "
-    "and hypervolume:final for several objectives); "
+    "and hypervolume:final for several objectives; the study's page then draws the finished "
+    "cells' Pareto fronts in one figure, so say so to a user who wants to see them together); "
     "from a history-matching case, first draft_optimization "
     "(controls of the case's wells over a forecast after its history, robust over its "
     "posterior), whose prices, discount and producer pressure bounds you ask the user for "
@@ -2150,18 +2152,14 @@ class ChatAssistant:
             }
 
         def figure_status(args: RunArgument) -> dict[str, Any]:
-            from apex.services.figures import DEFAULT_SUBDIR, drawing_state
+            from apex.services.figures import DEFAULT_SUBDIR, drawing_state, pictures
 
             check_run(args.run)
             path, _ = RunMonitor(service, None).resolve(args.run)
             output = Path(path) / DEFAULT_SUBDIR
             state = drawing_state(output)
             # The PNGs on disk: while a drawing runs, summary.json does not list them yet.
-            files = (
-                sorted(str(f.relative_to(output)) for f in output.rglob("*.png"))
-                if output.is_dir()
-                else []
-            )
+            files = [str(f.relative_to(output)) for f in pictures(output)]
             shown = ("state", "queued", "requests", "written", "skipped", "error")
             found = {k: v for k, v in state.items() if k in shown}
             return {**found, "files": files[:200], "file_count": len(files),
@@ -2322,7 +2320,8 @@ class ChatAssistant:
                       "recommended changes, with validated patches.", RunArgument, diagnose),
             LocalTool("write_report", "Write the narrative report of a run or a study "
                       "(Markdown; numbers checked against the facts): a summary, the run's "
-                      "setup from its configuration, its results and health, and with "
+                      "setup from its configuration, its results and health, its warnings with "
+                      "what was checked for them (the run's log, members, spread), and with "
                       "compare_with a comparison with another run; saved in this chat's "
                       "drafts folder unless save = false (say where it is). Each call writes the "
                       "whole report and updates this chat's earlier one (asked to add a "
@@ -3070,7 +3069,7 @@ def _over_budget(message: str) -> bool:
 PLAN_FIRST = (
     "draft", "study", "kind", "alternative_to", "previous_draft", "changed_from_previous",
     "kept_from_previous", "cost", "budget", "within_budget", "seeds",
-    "seed_rule", "cost_line",
+    "seed_rule", "cost_line", "cost_basis",
     "design_warnings", "design_revision", "design_unfit", "design_warnings_note", "approval",
     "arm_costs",
     "unmatched", "matched", "next", "differences", "true_model", "simulator", "replicates",
@@ -3564,7 +3563,8 @@ class _Matching:
 #: What the assistant does with a plan's ``unmatched`` list (reported issues, 2026-10-20).
 UNMATCHED_NEXT = (
     "; 'unmatched' lists how the arms are not like for like (budget, a setting both "
-    "arms take set differently, the case's own settings changed): tell the user each, "
+    "arms take set differently, localization in some arms only, the case's own settings "
+    "changed): tell the user each, "
     "in the answer, and offer to match them (revise_draft) or explain why they cannot be "
     "matched within the budget; never leave it to the card alone. For a budget difference, "
     "offer an equal-budget variant (the larger arm's max_iterations capped so that its "
@@ -3581,7 +3581,8 @@ MATCHED_NEXT = (
 #: replicates was given as the study's total).
 COST_NEXT = (
     "; for the cost, quote 'cost_line' (arms x replicates x runs = total) and 'cost' as the "
-    "study's total; never compute a total of your own"
+    "study's total; never compute a total of your own; when 'cost_basis' is given, say what "
+    "its 'say' asks for, above all when you match the arms' budgets"
 )
 #: Arms whose budgets differ by more than this fraction of the largest are "not matched in
 #: budget": a reported issue (2026-10-20) compared optimizers given 12 and 29 evaluations,
@@ -3641,15 +3642,20 @@ def _unmatched(
     matching: _Matching,
     costs: Mapping[str, Mapping[str, int | str | None] | None],
     populations: Mapping[str, int | None] | None = None,
+    foreign: Collection[str] = (),
 ) -> list[str]:
     """Return how a study's arms are not like for like (reported issues, 2026-10-20).
 
-    Three things a fair comparison holds equal, said by code so that no model has to notice
+    Four things a fair comparison holds equal, said by code so that no model has to notice
     them: the arms' budgets (within :data:`BUDGET_TOLERANCE`); options both arms' plugins
-    take but set differently (a strategy's energy, an optimizer's step size); and the
+    take but set differently (a strategy's energy, an optimizer's step size); a
+    localization only some of the compared methods have (CHOP's own, #324); and the
     case's own algorithm as the case configures it (its ensemble size and iterations
     changed without a word). They are reported, never matched here: each algorithm is its
     own base, and under a tight budget a match may not exist.
+
+    ``foreign``: the arms another engine runs (ERT). Their configuration holds the
+    case's own method, which that engine does not run, so nothing is said of its localization.
     """
     found: list[str] = []
     # Budgets are compared between the methods of one case and variant: a variant's own
@@ -3717,6 +3723,29 @@ def _unmatched(
             if len({json.dumps(v, default=str) for v in values.values()}) > 1:
                 listed = ", ".join(f"{label}: {v}" for label, v in values.items())
                 found.append(f"same setting, different values: {key} ({listed})")
+    # Methods compared where only some localize (#324: CHOP's length scales are localization,
+    # and ES-MDA beside it had none, which the answer never said). Another method, not
+    # another strategy: there the localization is what the study compares.
+    localized: dict[tuple[str, str], dict[str, Any]] = {}
+    for label, flat in arms.items():
+        if "method.name" in flat and label not in foreign:
+            how = flat.get("method.localization.name", flat.get("method.localization"))
+            localized.setdefault(labels[label], {})[label] = how
+    for (_, variant), hows in localized.items():
+        intended = matching.intended.get(variant, frozenset())
+        # Each method's kinds of arm; both kinds of every method is a design of its own.
+        kinds: dict[str, set[bool]] = {}
+        for label, how in hows.items():
+            kinds.setdefault(arms[label]["method.name"], set()).add(how is not None)
+        if (
+            len(kinds) < 2 or len(set().union(*kinds.values())) < 2
+            or all(len(k) == 2 for k in kinds.values())
+            or any(k.startswith("method.localization") for k in intended)
+        ):  # fmt: skip
+            continue
+        listed = ", ".join(f"{label}: {how or 'none'}" for label, how in hows.items())
+        found.append(f"localization: only some arms are localized ({listed}); a difference in "
+                     "results may come from the localization, not the method")  # fmt: skip
     for label, flat in arms.items():
         case, variant = labels[label]
         document = matching.cases.get(case)
@@ -3784,6 +3813,54 @@ def _approval(
     return result
 
 
+#: Whether a run always takes its planned simulator runs, or they are only the most it may take.
+RunsKind = Literal["fixed", "at most"]
+
+
+def _runs_kind(cell: Any) -> RunsKind | None:  # noqa: ANN401 (a PlannedCell)
+    """Return whether a history-matching cell's planned simulator runs are what it will use.
+
+    A schedule (ES-MDA, ES; ERT's own methods) runs every step; an iterative method's plan
+    counts every iteration and every trial it may take, and it may end earlier (#326).
+    ``None``: neither is said (an optimization; a method not registered here; a run with a
+    surrogate, whose planned runs are checks and the posterior's forecast).
+    """
+    if getattr(cell, "engine", None) is not None:
+        return "fixed"
+    if getattr(cell.config, "surrogate", None) is not None:
+        return None
+    method = cell.config.model_dump(mode="json").get("method")
+    if not isinstance(method, dict) or not isinstance(method.get("name"), str):
+        return None
+    options = method.get("options") or {}
+    try:
+        steps, _ = iterated_method(method["name"], options)
+    except (KeyError, ApexError):
+        return None
+    if steps not in REGISTRIES["methods"].names():
+        return None
+    return "at most" if _iterative(method) else "fixed"
+
+
+def _cost_basis(kinds: Mapping[str, RunsKind | None]) -> dict[str, Any] | None:
+    """Return what arms of both kinds of cost mean for a comparison (#326), else ``None``.
+
+    An assistant matched ES-MDA's fixed 180 runs to GIES's bound of 197 as an equal budget,
+    though GIES may stop far earlier. Stated only: the design is the user's (#291).
+    """
+    if set(kinds.values()) < {"fixed", "at most"} or None in kinds.values():
+        return None
+    return {
+        "arms": dict(kinds),
+        "say": "tell the user: the arms marked 'fixed' run every planned step (fewer simulator "
+        "runs only if members fail), those marked 'at most' may use far fewer (they count "
+        "every iteration and trial allowed), so arms matched on these numbers can still differ "
+        "in the runs they use, either way; advise comparing the simulator runs each run "
+        "actually used (its summary and report give them) beside the results. Change nothing "
+        "in the design for this unless the user asks",
+    }
+
+
 def _cost_line(cells: Sequence[Any], runs: Sequence[int | None], total: int | None) -> str | None:
     """Return a study's cost as one line to quote: arms x replicates x runs = total.
 
@@ -3795,13 +3872,17 @@ def _cost_line(cells: Sequence[Any], runs: Sequence[int | None], total: int | No
     if total is None or len(runs) != len(cells) or any(r is None for r in runs):
         return None
     arms: dict[str, list[int]] = {}
+    kinds: dict[str, RunsKind | None] = {}
     for cell, cost in zip(cells, runs, strict=True):
         label = " | ".join(p for p in (cell.case, cell.method, cell.variant) if p)
         arms.setdefault(label, []).append(int(cost or 0))
+        kinds.setdefault(label, _runs_kind(cell))
+    mixed = _cost_basis(kinds) is not None
     replicates = {len(c) for c in arms.values()}
     per_arm = {label: set(c) for label, c in arms.items()}
     if (
-        len(replicates) == 1
+        not mixed
+        and len(replicates) == 1
         and len({frozenset(c) for c in per_arm.values()}) == 1
         and all(len(c) == 1 for c in per_arm.values())
     ):
@@ -3810,7 +3891,8 @@ def _cost_line(cells: Sequence[Any], runs: Sequence[int | None], total: int | No
         return (f"{len(arms)} arm{'s' * (len(arms) != 1)} x {n} replicate{'s' * (n != 1)} x "
                 f"{each} simulator runs = {total} simulator runs at most")  # fmt: skip
     parts = [f"{label}: {' + '.join(map(str, c)) if len(set(c)) > 1 else f'{len(c)} x {c[0]}'}"
-             f" = {sum(c)}" for label, c in arms.items()]  # fmt: skip
+             f" = {sum(c)}" + (f" ({kinds[label]})" if mixed else "")
+             for label, c in arms.items()]  # fmt: skip
     return "; ".join(parts) + f"; in total {total} simulator runs at most"
 
 
@@ -3866,9 +3948,10 @@ def _strategy_localization(method: dict[str, Any]) -> None:
     ``[method.localization]`` is set (the strategy's ``localizes``). Unset, the section
     read "none" in both arms of an approx against adaptive_rows study, and a caveat about
     localization was judged wrong, though adaptive_rows is ERT's per-row adaptive
-    localization. A section the arm sets is shown as it is.
+    localization. A section the arm sets is shown as it is. A method that
+    localizes whatever its strategy (CHOP's length scales, #324) is shown likewise.
     """
-    shown = strategy_localization(method.get("strategy"), method.get("localization"))
+    shown = strategy_localization(method.get("strategy"), method.get("localization"), method)
     if shown is not None:
         method["localization"] = shown
 
@@ -4160,6 +4243,8 @@ def _comparison(
     costs: dict[str, Mapping[str, int | str | None] | None] = {}
     populations: dict[str, int | None] = {}
     methods: dict[str, dict[str, Any]] = {}  # each arm's method section, as configured
+    foreign: set[str] = set()  # the arms another engine runs
+    kinds: dict[str, RunsKind | None] = {}  # each arm's planned runs: fixed, or a bound
     for index, cell in enumerate(cells):
         config = cell.config
         identity = getattr(config, "run", None) or getattr(config, "optimization", None)
@@ -4186,6 +4271,9 @@ def _comparison(
                     )  # fmt: skip
             arms[label] = _flatten(dumped)
             labels[label] = (cell.case, cell.variant)
+            kinds[label] = _runs_kind(cell)
+            if getattr(cell, "engine", None) is not None:
+                foreign.add(label)
             if matching is not None and index < len(matching.costs):
                 costs[label] = matching.costs[index]
     keys = sorted({k for flat in arms.values() for k in flat})
@@ -4225,7 +4313,8 @@ def _comparison(
         "'not set: the method's own default, <plugin> (...)' a section the method chooses "
         "itself: that plugin with the option values it runs with (name them; #260), its "
         "entries pointing there ('(see method.damping)'), or the bare words when it cannot "
-        "be told; 'within the strategy <name>' a localization that strategy does itself",
+        "be told; 'within the strategy <name>' or 'within the method <name>' a localization "
+        "that strategy or method does itself",
     }
     if warnings := _design_warnings(cells, arms, methods):
         result["design_warnings"] = warnings
@@ -4293,6 +4382,8 @@ def _comparison(
     if matching is not None and len(arms) > 1:
         if costs:
             result["arm_costs"] = costs
+            if basis := _cost_basis(kinds):
+                result["cost_basis"] = basis
         # Every option any arm sets or defaults, as each arm runs it.
         options = sorted({k for f in arms.values() for k in f}
                          | {k for d in defaults.values() for k in d})  # fmt: skip
@@ -4304,7 +4395,7 @@ def _comparison(
                          else _shown_value(flat, k, defaults.get(label, {}), accepted.get(label))
                          for k in options}
                  for label, flat in arms.items()}  # fmt: skip
-        unmatched = _unmatched(arms, shown, labels, matching, costs, populations)
+        unmatched = _unmatched(arms, shown, labels, matching, costs, populations, foreign)
         if unmatched:
             result["unmatched"] = unmatched
     return result

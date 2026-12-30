@@ -10,6 +10,8 @@ import {
   studyNames,
   type StudyCellRow,
 } from "../comparison";
+import { StudyFrontChart } from "../components/StudyFrontChart";
+import { frontGroups } from "../front";
 import { fmt } from "../chart";
 import { ErrorBox, PathText, Short, Show, StateBadge, useApi, useAsync } from "../components/common";
 import { StudyReport } from "../components/Agents";
@@ -268,6 +270,12 @@ function ComparisonView({ comparison: c }: { comparison: Comparison }) {
               </tbody>
             </table>
           </div>
+        </div>
+      ))}
+      {frontGroups(c.fronts ?? []).map((group) => (
+        <div key={group.key} className="card">
+          <h3>{group.case} · Pareto fronts together</h3>
+          <StudyFrontChart group={group} />
         </div>
       ))}
     </>

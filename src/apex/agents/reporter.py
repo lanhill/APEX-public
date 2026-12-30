@@ -14,30 +14,44 @@ The report agent reads only; it writes Markdown (:func:`markdown`).
 """
 
 import json
+import logging
 import math
 import re
+from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
+from zipfile import BadZipFile
 
+import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 
 from apex.agents.common import close, decide
 from apex.agents.diagnosis import Diagnostician, diagnose_facts
 from apex.agents.diagnosis import rules as diagnosis_rules
 from apex.agents.loop import LoopSettings
+from apex.agents.monitor import RunObservation
 from apex.agents.monitor import rules as monitor_rules
 from apex.agents.trace import CallRecorder
 from apex.core.advice import advise_prompt
+from apex.core.errors import ApexError
 from apex.core.llm import LLMProvider
+from apex.domain.config import ObservationsSection, ValidationSection
+from apex.domain.data_split import resolve as resolve_split
+from apex.domain.observations import DataKey, ObservationSet
 from apex.domain.services import Comparison, RunSteps, RunSummary
+from apex.services import composition
 from apex.services.api import ApexService, steps_document
 from apex.services.compatibility import default_damping, plugin_settings
 from apex.services.plugins import strategy_localization
 from apex.services.summaries import summarize_one
+from apex.storage.inputs import read_observation_section
 from apex.storage.locks import in_use
+from apex.storage.provenance import file_hash
 from apex.storage.run_directory import RunDirectory
+
+logger = logging.getLogger(__name__)
 
 #: Numbers in prose are rounded: a key number within 0.5% of a fact matches it.
 NUMBER_RTOL = 0.005
@@ -47,6 +61,9 @@ _NUMBER = re.compile(r"(?<![\w.])[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?(?![\w])")
 #: (a folder or a name ``run-123412``, a version, a time) are no results: no number may cite them.
 _NOT_RESULTS = frozenset(
     {"path", "run_dir", "run_id", "job_id", "provenance", "name", "study", "case"}
+    | {"unknown"}  # names a file (#325)
+    # How often a log names an event is no result either (#321).
+    | {"logged_warnings", "logged_errors", "earlier_warnings", "earlier_errors"}
 )
 #: An absolute path within a fact's text ("/srv/run-123412/case", "~/cases/run-7"); a number
 #: after a slash ("5/20") is none.
@@ -83,6 +100,11 @@ class RunReportFacts(BaseModel):
         description="Every warning of the run: how it ended (not converged, stopped early) "
         "and the monitor's and diagnosis' causes above info.",
     )
+    checks: "RunChecks | None" = Field(
+        default=None,
+        description="What was looked at for the warnings: the run's logged warnings and "
+        "errors, its failed members and its spread.",
+    )
 
 
 #: How a run ended (:class:`StopReason`).
@@ -109,6 +131,41 @@ class StopReason(BaseModel):
     evidence: list[str] = Field(description="The records it is read from.")
 
 
+class RunChecks(BaseModel):
+    """What a report's warnings rest on, so that "none" says what was looked at (#321).
+
+    A saved report said its run had no warnings, and the assistant named the checks behind
+    that (the events, the spread) in the chat only: who got the file saw none of them.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    has_log: bool = Field(description="Whether the run's log (events.jsonl) holds events.")
+    logged_warnings: dict[str, int] = Field(
+        description="The log's warnings since the run's last resume: how many of each event."
+    )
+    logged_errors: dict[str, int] = Field(description="Its errors, likewise.")
+    earlier_warnings: dict[str, int] = Field(
+        default_factory=dict,
+        description="The warnings before the last resume: an earlier session's, which may "
+        "have failed where this one went on.",
+    )
+    earlier_errors: dict[str, int] = Field(default_factory=dict, description="Likewise, errors.")
+    members_prior: int
+    members_configured: bool = Field(
+        default=True,
+        description="False if members_prior counts the members the prior's forecast kept, "
+        "since the configuration gives no ensemble size.",
+    )
+    members_now: int = Field(description="Members of the last accepted step.")
+    spread_ratio: dict[str, float] = Field(
+        description="Per variable: the last accepted step's mean ensemble std / the prior's."
+    )
+    spread_unknown: list[str] = Field(
+        default_factory=list, description="The variables without that ratio (no prior spread)."
+    )
+
+
 class ComparedRun(BaseModel):
     """A run a report compares its run with: its summary and setup."""
 
@@ -116,9 +173,41 @@ class ComparedRun(BaseModel):
 
     summary: RunSummary
     setup: dict[str, object]
+    data: "DataComparison | None" = Field(
+        default=None, description="Whether both runs were matched to the same data."
+    )
 
 
-RunReportFacts.model_rebuild()  # its compared_with and stop name models defined after it
+class DataComparison(BaseModel):
+    """Whether two runs assimilated the same observations, with the same error variances.
+
+    From the observation files the runs name, before any data transform.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    same_observations: bool | None = Field(
+        description="The same data with the same values; null when it cannot be told."
+    )
+    same_variances: bool | None = Field(
+        description="The same error variances; null when it cannot be told or the data differ."
+    )
+    same_transforms: bool | None = Field(
+        default=None, description="The same data transforms with the same options (or none)."
+    )
+    same_split: bool | None = Field(
+        default=None, description="The same data held out by [validation] (none held out by both)."
+    )
+    unknown: str | None = Field(default=None, description="Why it cannot be told, if so.")
+
+    @property
+    def alike(self) -> bool:
+        """Whether both runs' data mismatches are known to be over the same data."""
+        return bool(self.same_observations and self.same_variances and self.same_transforms
+                    and self.same_split)  # fmt: skip
+
+
+RunReportFacts.model_rebuild()  # its compared_with, stop and checks name models defined after it
 
 
 class StudyReportFacts(BaseModel):
@@ -179,14 +268,59 @@ def run_facts(service: ApexService, run_path: Path) -> RunReportFacts:
         for c in diagnosis_rules(diagnosis, settings.diagnosis, settings.monitor).causes
     ]
     stop = run_stop(run_path, summary)
+    setup = run_setup(run_path)
     return RunReportFacts(
-        setup=run_setup(run_path),
+        setup=setup,
         summary=summary,
         steps=steps_document(summarize_one(run_path)),
         monitor=monitor_rules(diagnosis.observation, settings.monitor).model_dump(),
         causes=causes,
         stop=stop,
         warnings=run_warnings(summary, stop, causes),
+        checks=run_checks(
+            run_path, diagnosis.observation, configured=setup.get("ensemble_size") is not None
+        ),
+    )
+
+
+#: The levels (``events.jsonl``) a report counts as errors.
+_ERRORS = frozenset({"ERROR", "CRITICAL"})
+
+
+def run_checks(run_path: Path, observation: RunObservation, *, configured: bool) -> RunChecks:
+    """Return what the warnings of a run's report rest on (#321).
+
+    Events are given by name and number only: a message may hold a path, which a web-UI
+    guest must not see. ``configured``: the configuration gives the ensemble size.
+    """
+    events = RunDirectory(run_path).events()
+    warnings: Counter[str] = Counter()
+    errors: Counter[str] = Counter()
+    earlier_warnings: Counter[str] = Counter()
+    earlier_errors: Counter[str] = Counter()
+    for event in events:
+        level = event.get("level")
+        if event.get("event") == "resume":  # as _events_since_resume divides them
+            earlier_warnings += warnings
+            earlier_errors += errors
+            warnings, errors = Counter(), Counter()
+        elif level == "WARNING" or level in _ERRORS:
+            # Some are logged with their name as the message ("final_ensemble_failed").
+            name = str(event.get("event") or event.get("message") or "")
+            counted = errors if level in _ERRORS else warnings
+            counted[name if re.fullmatch(r"\w+", name) else "unnamed"] += 1
+    ratios = observation.spread_ratio
+    return RunChecks(
+        has_log=bool(events),
+        logged_warnings=dict(warnings),
+        logged_errors=dict(errors),
+        earlier_warnings=dict(earlier_warnings),
+        earlier_errors=dict(earlier_errors),
+        members_prior=observation.members_prior,
+        members_now=observation.members_now,
+        members_configured=configured,
+        spread_ratio={k: v for k, v in ratios.items() if math.isfinite(v)},
+        spread_unknown=[k for k, v in ratios.items() if not math.isfinite(v)],
     )
 
 
@@ -475,7 +609,7 @@ def run_setup(run_path: Path) -> dict[str, object]:
     }
     if isinstance(method, dict):
         # #261: an adaptive_rows run's report said it had no localization.
-        within = strategy_localization(method.get("strategy"), method.get("localization"))
+        within = strategy_localization(method.get("strategy"), method.get("localization"), method)
         if within is not None:
             sections = {**{k: v for k, v in sections.items() if k == "strategy"},
                         "localization": within,
@@ -705,20 +839,72 @@ WARNINGS = "Warnings"
 
 
 def warnings_section(facts: RunReportFacts) -> Section:
-    """Return a run report's warnings section, from the facts' warnings alone (#259)."""
+    """Return a run report's warnings section, from the facts alone (#259).
+
+    It ends with what was checked (:class:`RunChecks`, #321).
+    """
+    checks = facts.checks
+    logged = checks is not None and any(
+        (checks.logged_warnings, checks.logged_errors,
+         checks.earlier_warnings, checks.earlier_errors)
+    )  # fmt: skip
+    running = facts.stop is not None and facts.stop.code == "running"
     if facts.warnings:
-        return Section(heading=WARNINGS, text="\n".join(f"- {w}" for w in facts.warnings))
-    if facts.stop is not None and facts.stop.code == "running":
-        return Section(
-            heading=WARNINGS,
-            text="None so far: the run is still running, and the monitor and diagnosis rules "
-            "found nothing above info yet.",
+        text = "\n".join(f"- {w}" for w in facts.warnings)
+    elif logged:  # not "None": the run's own log holds some
+        text = (
+            f"The run {'is still running' if running else 'ended as planned'}, and the monitor "
+            "and diagnosis rules found nothing above info, but the run logged warnings or "
+            "errors (below)."
         )
-    return Section(
-        heading=WARNINGS,
-        text="None: the run ended as planned, and the monitor and diagnosis rules found "
-        "nothing above info.",
+    elif running:
+        text = (
+            "None so far: the run is still running, and the monitor and diagnosis rules "
+            "found nothing above info yet."
+        )
+    else:
+        text = (
+            "None: the run ended as planned, and the monitor and diagnosis rules found "
+            "nothing above info."
+        )
+    if checks is not None:
+        text += f"\n\nChecked:\n\n{_checks_text(checks)}"
+    return Section(heading=WARNINGS, text=text)
+
+
+def _checks_text(checks: RunChecks) -> str:
+    """Return what was checked for a run's warnings as a list."""
+
+    def counted(errors: dict[str, int], warnings: dict[str, int]) -> str:
+        parts = []
+        for found, what in ((errors, "error"), (warnings, "warning")):
+            total = sum(found.values())
+            names = ", ".join(f"{name} ({n})" for name, n in sorted(found.items()))
+            parts.append(f"{total} {what}{'s' * (total != 1)}: {names}" if found else f"no {what}s")
+        return "; ".join(parts)
+
+    resumed = bool(checks.earlier_errors or checks.earlier_warnings)
+    since = " since it was last resumed" if resumed else ""
+    lines = [
+        f"- **In the run's log{since}**: {counted(checks.logged_errors, checks.logged_warnings)}."
+        if checks.has_log
+        else "- **The run's log** is missing or empty, so it was not checked."
+    ]
+    if resumed:
+        earlier = counted(checks.earlier_errors, checks.earlier_warnings)
+        lines.append(f"- **In the log before that**: {earlier}.")
+    kept = "" if checks.members_configured else " that the prior's forecast kept"
+    lines.append(
+        f"- **Members**: {checks.members_now} left at the last accepted step, of "
+        f"{checks.members_prior}{kept}."
     )
+    ratios = [f"{k} {_fmt(v)}" for k, v in checks.spread_ratio.items()]
+    ratios += [f"{k} not known (no spread in the prior)" for k in checks.spread_unknown]
+    if ratios:
+        lines.append(
+            f"- **Spread** at the last accepted step, relative to the prior's: {', '.join(ratios)}."
+        )
+    return "\n".join(lines)
 
 
 def hold_warnings(
@@ -756,9 +942,15 @@ def hold_warnings(
         sections.append(ours)
     stop = facts.stop
     if stop is not None and sections:
-        where = next((n for n, x in enumerate(sections) if x.heading.lower() == "overview"), 0)
-        if stop.text not in sections[where].text:
-            text = f"{sections[where].text.rstrip()} {stop.text}"
+        # The overview, else the first section of the model's; never code's warnings.
+        others = [n for n, x in enumerate(sections) if x is not ours]
+        where = next((n for n in others if sections[n].heading.lower() == "overview"),
+                     others[0] if others else None)  # fmt: skip
+        if where is None:
+            sections.insert(0, Section(heading="Overview", text=stop.text))
+        elif stop.text not in sections[where].text:
+            # A paragraph of its own: the section may end with a list or a table.
+            text = f"{sections[where].text.rstrip()}\n\n{stop.text}"
             sections[where] = sections[where].model_copy(update={"text": text})
     return report.model_copy(update={"sections": sections}), corrections
 
@@ -865,6 +1057,121 @@ def _shown(value: object) -> str:
     return "not set" if value is None else _scalar(value)
 
 
+def compare_data(ours: Path, theirs: Path) -> DataComparison:
+    """Compare the data two runs were matched to: values, variances, transforms and split.
+
+    The runs' files as they are now: a run's provenance holds their digests, and without
+    them, or with others, the answer is left open rather than wrong.
+    """
+    sets, transforms, splits = [], [], []
+    for run in (ours, theirs):
+        try:
+            config = composition.snapshot_config(RunDirectory(run))
+            if unsure := _other_files(run, config.observations):
+                return _unknown_data(unsure)
+            observations = read_observation_section(config.observations)
+            sets.append(observations)
+            transforms.append([t.model_dump(mode="json") for t in config.data_transforms])
+            splits.append(_assimilated(observations, config.validation))
+        except (ApexError, OSError, ValueError, LookupError, TypeError, EOFError,
+                BadZipFile) as error:  # fmt: skip
+            logger.info("a run's observations cannot be read again: %s", error)
+            return _unknown_data(f"the observations of {run.name} could not be read again")
+    one, other = sets
+    # By key: the same data listed in another order are the same data.
+    places = {key: i for i, key in enumerate(other.keys)}
+    if places.keys() != set(one.keys):
+        return DataComparison(same_observations=False, same_variances=None)
+    order = [places[key] for key in one.keys]
+    return DataComparison(
+        same_observations=bool(np.array_equal(one.values, other.values[order])),
+        same_variances=bool(np.array_equal(one.variances, other.variances[order])),
+        same_transforms=transforms[0] == transforms[1],
+        same_split=splits[0] == splits[1],
+    )
+
+
+def _unknown_data(why: str) -> DataComparison:
+    return DataComparison(same_observations=None, same_variances=None, unknown=why)
+
+
+def _assimilated(observations: ObservationSet, roles: ValidationSection | None) -> set[DataKey]:
+    """Return the data a run was matched to, before its transforms."""
+    if roles is None:
+        return set(observations.keys)
+    split = resolve_split(observations, cv=roles.cv, test=roles.test,
+                          history_matching=roles.history_matching)  # fmt: skip
+    return set(split.history_matching)
+
+
+def _other_files(run: Path, section: ObservationsSection) -> str | None:
+    """Return why the observation files may not be the ones ``run`` read (``None``: they are)."""
+    try:
+        record = json.loads((run / "provenance.json").read_text(encoding="utf-8"))
+        recorded = dict(record["start"]["inputs"])
+    except (OSError, ValueError, LookupError, TypeError):
+        recorded = {}
+    files = {f"observations.fields.{f.datatype}@{f.time}": f.file for f in section.fields}
+    if section.file is not None:
+        files["observations"] = section.file
+    for name, path in files.items():
+        if recorded.get(name) in (None, "missing"):
+            return f"{run.name} has no record of what its observation files held"
+        if file_hash(path) != recorded[name]:
+            return f"the observation file {path.name} has changed since {run.name} ran"
+    return None
+
+
+def _data_text(data: DataComparison | None) -> str:
+    """Return whether the runs were matched to the same data, in one sentence."""
+    if data is None or data.same_observations is None:
+        why = f": {data.unknown}" if data is not None and data.unknown else ""
+        return f"Whether both runs used the same observations could not be checked{why}."
+    if not data.same_observations:
+        return ("The runs did not use the same observations: their data mismatches are not "
+                "comparable.")  # fmt: skip
+    if not data.same_variances:
+        return ("Both runs used the same observations, but with different error variances, "
+                "which scale both data mismatches: they are not comparable.")  # fmt: skip
+    if not data.same_transforms:
+        return ("Both runs used the same observations and error variances, but transformed "
+                "them differently: their data mismatches are over different data.")  # fmt: skip
+    if not data.same_split:
+        return ("Both runs used the same observations and error variances, but held out "
+                "different data for validation: their data mismatches are over different "
+                "data.")  # fmt: skip
+    return "Both runs used the same observations and error variances."
+
+
+#: The two data mismatches of a run, which can rank two runs differently (#325).
+_OBJECTIVE, _NORMALIZED = "data_mismatch", "normalized_data_mismatch"
+
+
+def _ranking_text(facts: RunReportFacts) -> str | None:
+    """Return why the two data mismatches rank the runs differently, when they do (#325)."""
+    other = facts.compared_with
+    assert other is not None
+    pairs = [
+        (facts.summary.posterior_metrics.get(name, {}).get("all"),
+         other.summary.posterior_metrics.get(name, {}).get("all"))
+        for name in (_OBJECTIVE, _NORMALIZED)
+    ]  # fmt: skip
+    if any(a is None or b is None for a, b in pairs):
+        return None
+    (a, b), (c, d) = cast("list[tuple[float, float]]", pairs)
+    if not (a - b) * (c - d) < 0:  # a mismatch that is not finite ranks nothing
+        return None
+    text = (
+        f"The two mismatches rank the runs differently. {_OBJECTIVE} is measured against each "
+        "member's own perturbed observations, whose random draws can differ between runs; "
+        f"{_NORMALIZED} against the observations themselves, relative to their errors."
+    )
+    data = other.data
+    if data is not None and data.alike:
+        text += f" On the same data, {_NORMALIZED} is the better one to compare the runs by."
+    return text
+
+
 def _comparison_text(facts: RunReportFacts) -> str:
     """Return how the run compares with the other run: setup differences and final metrics."""
     other = facts.compared_with
@@ -900,10 +1207,17 @@ def _comparison_text(facts: RunReportFacts) -> str:
         lines.append(f"Both runs used seed {ours}" + (
             ", with the same method, ensemble size and prior: the same prior ensemble."
             if alike else "."))  # fmt: skip
+    lines.append(_data_text(other.data))
+    if (ranking := _ranking_text(facts)) is not None:
+        lines.append(ranking)
     for metric, by_label in facts.summary.posterior_metrics.items():
         theirs = other.summary.posterior_metrics.get(metric, {})
+        # With one data type (or variable), its value is the total's: said once.
+        only = len(by_label) == 2 and by_label.keys() == theirs.keys() and all(
+            len(set(values.values())) == 1 for values in (by_label, theirs)
+        )  # fmt: skip
         for label, value in by_label.items():
-            if label in theirs:
+            if label in theirs and not (only and label != "all" and "all" in by_label):
                 name = metric if label == "all" else f"{metric} ({label})"
                 lines.append(f"- **{name}**: {_fmt(value)} here, {_fmt(theirs[label])} there.")
     return "\n".join(lines)
@@ -1014,7 +1328,12 @@ SYSTEM = (
     "better when it is below the noise). Do not invent causes; use the diagnosis given. "
     "Open with a short summary of the key results; for a run, describe its setup (method, "
     "strategy, localization, damping, prior, data, simulator) from the facts' setup, and "
-    "when the facts have compared_with, add a comparison with that run. "
+    "when the facts have compared_with, add a comparison with that run. In it, say whether "
+    "both runs used the same observations and error variances (compared_with.data; say so "
+    "when it is not known), and when data_mismatch and normalized_data_mismatch rank the "
+    "runs differently, explain why: the first is measured against each member's own "
+    "perturbed observations, the second against the observations themselves, so on the same "
+    "data the second is the better one to compare runs by. "
     # #259: a cause of non-convergence was stated with no record behind it.
     "Why a run ended (converged, its iteration budget, a stall, cross validation, a stop) "
     "comes only from the facts' stop: state its text as the cause, and when stop.recorded "
@@ -1086,7 +1405,10 @@ class Reporter:
         facts = run_facts(self.service, run_path)
         if compare_with is not None:
             other, _ = resolve(compare_with)
-            facts.compared_with = ComparedRun(summary=summarise_run(other), setup=run_setup(other))
+            facts.compared_with = ComparedRun(
+                summary=summarise_run(other), setup=run_setup(other),
+                data=compare_data(run_path, other),
+            )  # fmt: skip
         return self._write(facts, run_rules(facts), CallRecorder(run_path, "report"))
 
     def study_report(self, name: str) -> ReportResult:

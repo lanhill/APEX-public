@@ -166,7 +166,7 @@ function SurrogateView({ summary: s, job, path }: { summary: SurrogateBuildSumma
         <dd>
           <code>{s.plan}</code>:{" "}
           {s.validation
-            ? `${s.training_runs} training runs, validated by ${s.validation.folds} folds`
+            ? `${s.training_runs} training runs, validated by ${s.validation.folds} folds${s.validation.fold_by === "model" ? " of whole models" : ""}`
             : `${s.training_runs} training and ${s.held_out_runs} held-out runs`}
           {s.coarse_only_runs ? `, ${s.coarse_only_runs} on the coarse stack only` : ""}
         </dd>

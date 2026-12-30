@@ -896,8 +896,22 @@ def objective_plugins(config: OptimizationConfig) -> list[tuple[str, PluginSecti
     ]
 
 
-def strategy_localization(strategy: object, localization: object) -> str | None:
-    """Return how a method's localization reads when its update strategy localizes itself.
+def takes_localization(method: str | None) -> bool:
+    """Return whether ``method`` may take ``[method.localization]`` (CHOP refuses any).
+
+    ``True`` for a method that is not known: nothing is said against it.
+    """
+    try:
+        factory = REGISTRIES["methods"].factory(method or "")
+    except (PluginError, ImportError):
+        return True
+    return getattr(factory, "takes_localization", True) is not False
+
+
+def strategy_localization(
+    strategy: object, localization: object, method: object = None
+) -> str | None:
+    """Return how a method's localization reads when its strategy, or itself, localizes.
 
     A reported issue (#261): a local analysis (``local_analysis``, ``local_rlmmac``,
     ``adaptive_rows``) or ERT's ``ert_adaptive``/``ert_localized`` localizes its update
@@ -906,12 +920,28 @@ def strategy_localization(strategy: object, localization: object) -> str | None:
     and ``localization`` are the method's sections as in a configuration snapshot (dicts or
     ``None``). ``None`` when the localization is set, the strategy does not localize or is
     not known (e.g. its extra is missing).
+
+    ``method``: the ``[method]`` section, for a method that localizes whatever its strategy
+    (its class's ``own_localization(options)``, CHOP's length scales; #324: a study of CHOP
+    against ES-MDA read as both arms without localization).
     """
-    name = strategy.get("name") if isinstance(strategy, Mapping) else None
-    if localization is not None or not isinstance(name, str):
+    if localization is not None:
         return None
+    name = strategy.get("name") if isinstance(strategy, Mapping) else None
+    if isinstance(name, str):
+        try:
+            localizes = getattr(REGISTRIES["update_strategies"].factory(name), "localizes", False)
+        except (PluginError, ImportError):
+            localizes = False
+        if localizes is True:
+            return f"within the strategy {name} (it localizes by itself)"
+    chosen = method.get("name") if isinstance(method, Mapping) else None
+    if not isinstance(method, Mapping) or not isinstance(chosen, str):
+        return None
+    options = method.get("options") or {}
     try:
-        localizes = getattr(REGISTRIES["update_strategies"].factory(name), "localizes", False)
+        describe = getattr(REGISTRIES["methods"].factory(chosen), "own_localization", None)
     except (PluginError, ImportError):
         return None
-    return f"within the strategy {name} (it localizes by itself)" if localizes is True else None
+    what = describe(options) if callable(describe) and isinstance(options, Mapping) else None
+    return None if what is None else f"within the method {chosen} ({what})"

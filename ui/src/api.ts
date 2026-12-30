@@ -242,6 +242,9 @@ export interface SurrogateBuildSummary {
   validation?: {
     folds: number;
     fold_seed: number;
+    /** What each fold left out; absent: single runs. */
+    fold_by?: "run" | "model";
+    models_per_fold?: number[];
     per_fold: { fold: number; runs: number[]; gate: { datatypes: SurrogateDatatypeGate[]; passed: boolean } }[];
     note: string;
   };
@@ -256,6 +259,8 @@ export interface SurrogateBuildPlan {
   held_out: number;
   /** K of a build validated by folds; null when gated on held-out runs. */
   folds?: number | null;
+  /** What each fold leaves out: single runs, or all runs of a model. */
+  fold_by?: "run" | "model" | null;
   simulator_runs: number;
   coarse_only: number;
   keys: number;
@@ -430,6 +435,16 @@ export interface DeletionPlan {
   token: string;
 }
 
+/** One finished cell's Pareto front in a study of optimizations: its feasible members. */
+export interface StudyFront {
+  case: string;
+  method?: string | null;
+  variant: string;
+  replicate: number;
+  objective_names: string[];
+  objectives: number[][];
+}
+
 export interface Comparison {
   study: string;
   replicates: number;
@@ -441,6 +456,8 @@ export interface Comparison {
   missing: string[];
   /** Cells the study does not run, and why; absent from older services. */
   skipped?: { label: string; reason: string }[];
+  /** The finished cells' fronts, several objectives only; absent from older services. */
+  fronts?: StudyFront[];
 }
 
 export interface PredictionSummary {
@@ -701,7 +718,7 @@ export class Api {
   }
 
   study = (name: string) => this.get<JobStatus>(`/studies/${enc(name)}`);
-  comparison = (name: string) => this.get<Comparison>(`/studies/${enc(name)}/comparison`);
+  comparison = (name: string) => this.get<Comparison>(`/studies/${enc(name)}/comparison?fronts=true`);
   prediction = (path: string) => this.get<PredictionSummary>("/predictions/summary", { path });
   plugins = () => this.get<PluginInfo[]>("/plugins");
   schema = (kind: "history_match" | "prediction" | "study") =>

@@ -57,9 +57,12 @@ from apex.algorithms.geophysics.reflectivity import PPReflectivity
 
 type Array = NDArray[np.float64]
 
-#: Trace-chunk size: the interfaces' wavelet matrix is (chunk, n_interface, n_time), 128 MB
-#: in float64; with the wavelet's temporaries the peak is about five times that.
-_CHUNK_ELEMENTS = 2**24
+#: Trace-chunk size: the interfaces' wavelet matrix is (chunk, n_interface, n_time), about
+#: 1 MB in float64 (at least one trace), so that it and the wavelet's temporaries stay near the
+#: processor's cache: about twice as fast as 128 MB, with far less memory. The traces are the
+#: same bit for bit whatever it is (each is summed over its own interfaces, in one order), so a
+#: run may resume across a change.
+_CHUNK_ELEMENTS = 2**17
 
 
 @dataclass(frozen=True)
@@ -455,6 +458,9 @@ class SeismicModel:
         tau = top_time[:, np.newaxis] + np.concatenate(
             (np.zeros((n_trace, 1)), np.cumsum(2.0 * thickness / lvp[:, 1:-1], axis=1)), axis=1
         )
+        # C order whatever the columns' layout: einsum picks its summation order from the
+        # strides, which would otherwise let the chunk size reach the last bits.
+        tau = np.ascontiguousarray(tau)
         # Zero-thickness cells form no interface: interface k counts only if the layer
         # below it is thick, and its upper medium is the last thick layer above.
         thick = np.column_stack((np.ones(n_trace, bool), thickness > 0, np.ones(n_trace, bool)))

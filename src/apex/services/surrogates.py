@@ -98,6 +98,8 @@ from apex.core.simulation import (
 from apex.core.surrogates import (
     SURROGATE_REQUIREMENTS,
     AdaptiveDesign,
+    BuildRefuser,
+    BuildRequest,
     BuiltinDesign,
     CoarseCorrectedSurrogate,
     EarlyStartSurrogate,
@@ -106,6 +108,9 @@ from apex.core.surrogates import (
     SurrogateModel,
     WorkflowRefuser,
     capabilities_of,
+    control_variables_of,
+    equal_columns,
+    fit_fields_of,
     predicts_fields,
     refusal,
 )
@@ -123,6 +128,7 @@ from apex.domain.optimization import OptimizationConfig
 from apex.domain.prediction import PredictionSurrogateSection
 from apex.domain.state import StateLayout, StateVariable
 from apex.domain.surrogate import (
+    FOLDS_BY_MODEL_NOTE,
     FOLDS_NOTE,
     STORED_PLANS,
     BuildCost,
@@ -222,12 +228,14 @@ from apex.workflows.surrogate import (
     FitOutcome,
     FoldPrediction,
     MembersOutcome,
+    RunModels,
     check_success,
     column_objectives,
     early_data,
     fit_and_gate,
     fit_folds_and_gate,
     fold_split,
+    fold_split_by_model,
     gated_rows,
     relative_datatypes,
     run_members,
@@ -1369,7 +1377,9 @@ def _field_stack(
                 raise ConfigError(
                     "[case] fields: the deck writes no restart at "
                     + ", ".join(d.isoformat() for d in missing)
-                    + " (give each field time a report time and a restart, e.g. RPTRST BASIC=2)"
+                    + " (give each field time a report time and a restart, e.g. RPTRST "
+                    "BASIC=2; for the start itself, ask in SOLUTION, "
+                    "with no BASIC=0 there before it)"
                 )
         total = int(np.prod(grid)) if grid is not None else int(cells or 0)
         if cells is not None and cells != total:
@@ -2514,6 +2524,459 @@ def _also_calibrates(config: SurrogateConfig) -> bool:
     return bool(getattr(model, "uses_calibration_runs", False))
 
 
+#: ``state.json``'s record of :func:`_models_rule`; absent for a build by single runs.
+MODELS_RULE = "models_kept_apart"
+
+
+@dataclass(frozen=True)
+class _ModelInputs:
+    """The inputs that make a run's model.
+
+    ``names``: the inputs that are not controls; none is a case with one model. ``unknown``:
+    the plugin takes controls and does not say which of the state's variables they are.
+    """
+
+    names: tuple[str, ...]
+    unknown: bool = False
+
+    def labels(self, inputs: Mapping[str, NDArray[np.float64]]) -> list[int]:
+        """Return a label per run of ``inputs`` ``(size, n)``, the same for the same model."""
+        if not self.names:
+            return [0] * next(iter(inputs.values())).shape[1]
+        return [int(label) for label in equal_columns(inputs, self.names)]
+
+
+def _model_inputs(model: object, case: SurrogateCase) -> _ModelInputs | None:
+    """Return what makes a run's model for this plugin; ``None``: it takes controls alone.
+
+    An optimization knows its controls (:func:`_control_inputs`); otherwise a plugin that
+    takes some of the state's variables as controls names them in ``control_variables``.
+    """
+    if capabilities_of(model).inputs == {"controls"}:
+        return None
+    declared = control_variables_of(model)
+    controls = set(declared or ())
+    if case.optimization:
+        controls |= _control_inputs(case)
+    return _ModelInputs(
+        tuple(n for n in case.input_layout.names if n not in controls),
+        unknown=not case.optimization and declared is None,
+    )
+
+
+def _leaves_out_models(model: object) -> bool:
+    """Whether the plugin's fitting procedure needs whole models left out."""
+    return bool(getattr(model, "leaves_out_models", False))
+
+
+def _fold_by(config: SurrogateConfig, model: object) -> Literal["run", "model"]:
+    """Return what the folds leave out: the design's choice, else the plugin's need.
+
+    Raises
+    ------
+    ConfigError
+        If the design names ``run`` for a plugin that needs whole models left out.
+    """
+    needs = _leaves_out_models(model)
+    given = config.design.fold_by
+    if given == "run" and needs:
+        raise ConfigError(
+            f"[design] fold_by = 'run': the surrogate {config.surrogate.model!r} with these "
+            "options needs folds of whole models (fold_by = 'model', its default)"
+        )
+    return "model" if given == "model" or needs else "run"
+
+
+def _created(config: SurrogateConfig) -> SurrogateModel | None:
+    """Return the configured plugin, or ``None`` if it cannot be made (others say why)."""
+    try:
+        return surrogate_models.create(config.surrogate.model, **config.surrogate.options)
+    except (PluginError, ImportError, TypeError, ValueError, ConfigError, OSError):
+        return None
+
+
+def _planned_fold_by(config: SurrogateConfig) -> Literal["run", "model"] | None:
+    """Return :func:`_fold_by` for a plan; ``None`` without folds, or if it cannot be told."""
+    if config.design.validation != "folds":
+        return None
+    model = _created(config)
+    return config.design.fold_by if model is None else _fold_by(config, model)
+
+
+def _training_models(
+    config: SurrogateConfig, model: object, case: SurrogateCase, design: StoredDesign | None
+) -> int | None:  # fmt: skip
+    """Return at most how many different models the smallest fit has; ``None``: not known yet.
+
+    A design's runs tell it; before, an optimization's do, by their ids (their realizations).
+    """
+    made = _model_inputs(model, case)
+    if made is None or made.unknown:
+        return None
+    section = config.design
+    if design is not None:
+        inputs: Mapping[str, NDArray[np.float64]] = design.training
+        if design.plan != SNAPSHOTS_PLAN:  # a snapshot file's runs hold the mapped inputs
+            inputs = case.properties.ensemble(inputs)
+        count = len({int(m) for m in made.labels(inputs)})
+    elif case.optimization and section.plan in BUILTIN_PLANS and section.plan not in STORED_PLANS:
+        stored = case.realizations
+        every = [int(m) for m in equal_columns(stored, sorted(stored))] if stored else [0]
+        if section.plan == "file":  # as many models as the columns drawn can have
+            count = min(len(set(every)), section.training)
+        else:
+            held = section.held_out
+            count = len({every[m % len(every)] for m in range(held, held + section.training)})
+    else:
+        return None
+    if section.validation == "folds" and _fold_by(config, model) == "model":
+        count -= -(-count // section.n_folds)  # some fold leaves out as many, or more
+    return count
+
+
+def _check_fit(
+    config: SurrogateConfig, case: SurrogateCase, design: StoredDesign | None = None
+) -> None:
+    """Refuse, before any run, a build whose runs the plugin says it could not be fitted on.
+
+    ``design``, once drawn, tells the runs' models.
+
+    Raises
+    ------
+    ConfigError
+        With the plugin's own reason (``core.surrogates.BuildRefuser``).
+    """
+    model = _created(config)
+    if not isinstance(model, BuildRefuser):
+        return
+    runs = config.design.training
+    if config.design.validation == "folds":
+        runs -= -(-runs // config.design.n_folds)  # the largest fold left out
+    reason = model.refuses_build(BuildRequest(
+        case.keys, case.fit_only_keys, case.fields, case.field_times, runs,
+        bool(case.optimization), _training_models(config, model, case, design),
+        config.design.plan in STORED_PLANS,
+    ))  # fmt: skip
+    if reason is not None:
+        raise ConfigError(
+            f"the surrogate {config.surrogate.model!r} cannot be fitted on this build's runs: "
+            f"{reason}"
+        )
+
+
+def _models_rule(config: SurrogateConfig, case: SurrogateCase) -> dict[str, object] | None:
+    """Return what a build that keeps models apart records of it, beside its fit.
+
+    Which inputs make a model, and by what they are kept apart (folds, or held-out runs of a
+    plugin that needs it): both may follow from the plugin, which can change under its name.
+    ``None`` for a build that goes by single runs.
+    """
+    model = _created(config)
+    if model is None:
+        return None
+    folds = config.design.validation == "folds"
+    if (folds and _fold_by(config, model) == "run") or (
+        not folds and not _leaves_out_models(model)
+    ):
+        return None
+    made = _model_inputs(model, case)
+    return None if made is None else {"by": "model", "inputs": sorted(made.names)}
+
+
+def _same_models(config: SurrogateConfig, case: SurrogateCase, state: Mapping[str, object]) -> bool:
+    """Whether a complete build kept apart the models its configuration asks for now.
+
+    A plugin that cannot be asked is taken to need what it needed, unless the design says.
+    """
+    recorded = state.get(MODELS_RULE)
+    if _created(config) is None:
+        given = config.design.fold_by
+        return given is None or (given == "model") == (recorded is not None)
+    return _models_rule(config, case) == recorded
+
+
+def _refuse_models(
+    config: SurrogateConfig, model: object, held_out: Sequence[int], training: Sequence[int]
+) -> None:
+    """Refuse runs whose models (labels) the validation asked for cannot use.
+
+    Raises
+    ------
+    ConfigError
+        If there are fewer models than folds of whole models, or held-out runs share a model
+        with training runs and the plugin needs them apart.
+    """
+    needs, name = _leaves_out_models(model), config.surrogate.model
+    if config.design.validation == "folds":
+        folds, found = config.design.n_folds, len({*held_out, *training})
+        if _fold_by(config, model) == "model" and found < folds:
+            raise ConfigError(
+                f"[design] fold_by = 'model': {folds} folds need at least {folds} different "
+                f"models, and the {len(held_out) + len(training)} runs have {found}; "
+                + (f"the surrogate {name!r} needs whole models left out: give the runs more "
+                   "models (several realizations are needed), or lower folds"
+                   if needs else "use fold_by = 'run', lower folds, or give the runs more models")
+            )  # fmt: skip
+        return
+    shared = sum(label in set(training) for label in held_out)
+    if shared and needs:
+        raise ConfigError(
+            f"{shared} of the {len(held_out)} held-out runs have the model of a training run: "
+            f"the gate would see models the surrogate {name!r} learned from; give the held-out "
+            "runs models of their own (several realizations are needed), or use validation = "
+            "'folds' (another build, under another name, that makes its runs again)"
+        )
+
+
+def _check_validation_models(config: SurrogateConfig, case: SurrogateCase) -> None:
+    """Refuse, before any run, a validation by models that the configuration rules out.
+
+    For an optimization the runs' models are known from their ids alone (their
+    realizations); for other cases once the design is drawn (:func:`_check_design_models`).
+
+    Raises
+    ------
+    ConfigError
+        If whole models are asked for and the plugin has none, or cannot tell them; or as
+        :func:`_refuse_models`.
+    """
+    model = _created(config)
+    if model is None:
+        return
+    folds = config.design.validation == "folds"
+    by_model = _fold_by(config, model) == "model" if folds else _leaves_out_models(model)
+    if not by_model:
+        return
+    what = "[design] fold_by = 'model'" if folds else "held-out runs of other models"
+    made = _model_inputs(model, case)
+    name = config.surrogate.model
+    if made is None:
+        if not folds:
+            return
+        raise ConfigError(
+            f"{what}: the surrogate {name!r} takes controls only, so its runs have no models "
+            "to keep apart" + ("" if _leaves_out_models(model) else "; use fold_by = 'run'")
+        )
+    if made.unknown:
+        raise ConfigError(
+            f"{what}: the surrogate {name!r} takes controls and does not say which of the "
+            "case's state variables they are, so runs of the same model cannot be told"
+            + ("" if _leaves_out_models(model) else "; use fold_by = 'run'")
+        )
+    # Plan file draws its runs from the ensemble's columns, by the seed: which model a held-out
+    # run has is known once they are drawn; the most models there can be, for folds, before.
+    drawn = config.design.plan in BUILTIN_PLANS and config.design.plan not in STORED_PLANS
+    if case.optimization and drawn and (folds or config.design.plan != "file"):
+        held, total = config.design.held_out, config.design.held_out + config.design.training
+        stored = case.realizations
+        every = [int(m) for m in equal_columns(stored, sorted(stored))] if stored else [0]
+        if config.design.plan == "file":  # as many models as the columns drawn can have
+            every = list(range(len(set(every))))
+        labels = [every[m % len(every)] for m in range(total)]
+        _refuse_models(config, model, labels[:held], labels[held:])
+
+
+def _check_design_models(
+    config: SurrogateConfig, case: SurrogateCase, design: StoredDesign,
+    failed: Collection[int] = (),
+) -> None:  # fmt: skip
+    """Refuse, before its runs, a drawn design as :func:`_refuse_models` does.
+
+    ``failed``: the ids of its runs known to have failed, which give no model.
+    """
+    model = _created(config)
+    if model is None or not (
+        _leaves_out_models(model) or config.design.fold_by == "model"
+    ):  # fmt: skip
+        return
+    made = _model_inputs(model, case)
+    if made is None:
+        return
+    inputs: Mapping[str, NDArray[np.float64]] = {
+        k: np.concatenate([design.held_out[k], v], axis=1) for k, v in design.training.items()
+    }
+    if design.plan != SNAPSHOTS_PLAN:  # a snapshot file's runs hold the mapped inputs
+        inputs = case.properties.ensemble(inputs)
+    labels = made.labels(inputs)
+    held = len(design.held_out_ids)
+    lost = set(failed)
+    _refuse_models(
+        config, model,
+        [m for i, m in zip(design.held_out_ids, labels[:held], strict=True) if i not in lost],
+        [m for i, m in zip(design.training_ids, labels[held:], strict=True) if i not in lost],
+    )  # fmt: skip
+
+
+def _check_saved_models(
+    config: SurrogateConfig, case: SurrogateCase, directory: SurrogateDirectory
+) -> None:
+    """Refuse as :func:`_check_design_models`, before ``directory`` changes, its own design.
+
+    Only a folder that holds this build's runs: any other is for :func:`_open_build`.
+    """
+    model = _created(config)
+    if model is None or not (_leaves_out_models(model) or config.design.fold_by == "model"):
+        return
+    design = directory.load_design()
+    saved = directory.read_state().get(BUILD_FINGERPRINT)
+    if design is None or saved is None or saved not in (
+        _fingerprint(fingerprint_parts(config, case)),
+        _fingerprint(fingerprint_parts(config, case, legacy=True)),  # upgraded when opened
+    ):  # fmt: skip
+        return
+    coarse = SurrogateDirectory(directory.path / COARSE)  # a run needs both stacks
+    lost = [m for d in (directory, coarse) for m, run in d.journal().items() if not run.ok]
+    _check_design_models(config, case, design, (*design.failed_ids, *lost))
+
+
+def _run_models(made: _ModelInputs, *sets: SnapshotSet) -> list[RunModels]:
+    """Return the models of ``sets``' runs, labelled alike; extra runs as the last set's."""
+    last = sets[-1]
+    blocks: list[Mapping[str, NDArray[np.float64]]] = [s.inputs for s in sets]
+    blocks += [b for b in (last.calibration_inputs, last.coarse_only_inputs) if b is not None]
+    joined = {n: np.concatenate([b[n] for b in blocks], axis=1) for n in last.layout.names}
+    labels = made.labels(joined)
+    cuts = np.cumsum([next(iter(b.values())).shape[1] for b in blocks])[:-1]
+    parts = [tuple(int(m) for m in part) for part in np.split(np.asarray(labels), cuts)]
+    runs, extra = parts[: len(sets)], parts[len(sets) :]
+    calibration = extra.pop(0) if last.calibration_inputs is not None else ()
+    coarse_only = extra.pop(0) if last.coarse_only_inputs is not None else ()
+    return [RunModels(r, calibration, coarse_only) for r in runs]
+
+
+def _split_of(
+    config: SurrogateConfig, case: SurrogateCase, model: object, snapshots: SnapshotSet
+) -> tuple[list[tuple[int, ...]], RunModels | None]:
+    """Return the build's folds and, for folds of whole models, the runs' models.
+
+    Raises
+    ------
+    ConfigError
+        If the successful runs have fewer models than the folds of whole models asked for.
+    """
+    by = _fold_by(config, model)
+    folds, seed = config.design.n_folds, _fold_seed(config)
+    made = _model_inputs(model, case)
+    logger.info(
+        "folds of %ss", by,
+        extra={"event": "surrogate_fold_by", "fold_by": by,
+               "model_inputs": [] if made is None else list(made.names)},
+    )  # fmt: skip
+    if by == "model":
+        _check_validation_models(config, case)
+        assert made is not None  # refused above
+        (models,) = _run_models(made, snapshots)
+        _refuse_models(config, model, (), models.runs)
+        split = fold_split_by_model(snapshots.run_ids, models.runs, folds, seed)
+        of = dict(zip(snapshots.run_ids, models.runs, strict=True))
+        for k, fold in enumerate(split):
+            if models.calibration and set(models.calibration) <= {of[r] for r in fold}:
+                logger.warning(
+                    "fold %d is fitted without calibration runs: all of them have models it "
+                    "leaves out (raise [design] calibration)", k,
+                    extra={"event": "surrogate_fold_without_calibration", "fold": k},
+                )  # fmt: skip
+        return split, models
+    split = fold_split(snapshots.run_ids, folds, seed)
+    if made is not None:
+        (models,) = _run_models(made, snapshots)
+        of = dict(zip(snapshots.run_ids, models.runs, strict=True))
+        inside = [{of[r] for r in fold} for fold in split]
+        shared = sum(any(of[r] in other for m, other in enumerate(inside) if m != k)
+                     for k, fold in enumerate(split) for r in fold)  # fmt: skip
+        hint = "; [design] fold_by = 'model' keeps them together"
+        _warn_shared_models(made, shared, len(of), len(set(of.values())), snapshots.inputs,
+                            snapshots.layout, hint)  # fmt: skip
+    return split, None
+
+
+def _repeats(values: NDArray[np.float64], variable: StateVariable) -> bool:
+    """Whether runs share a variable's values ``(size, n)`` as runs of one model would.
+
+    Not a variable constant over the runs, nor runs whose single value is clipped to a bound
+    (a field's many values lie on its bounds together only if they belong there: a 0/1 one).
+    """
+    free = np.ones(values.shape[1], dtype=bool)
+    if variable.size == 1:
+        free = ~np.all((values <= variable.lower) | (values >= variable.upper), axis=0)
+    labels = equal_columns({"v": values}, ["v"])
+    return len(set(labels.tolist())) > 1 and len(set(labels[free].tolist())) < int(free.sum())
+
+
+def _warn_shared_models(
+    made: _ModelInputs, shared: int, runs: int, models: int,
+    inputs: Mapping[str, NDArray[np.float64]], layout: StateLayout, hint: str,
+) -> None:  # fmt: skip
+    """Warn that runs are validated by a surrogate fitted on other runs of the same model.
+
+    Not with one model for every run: there is then no other model to validate on. Where the
+    controls are unknown, warn if some input repeats between runs (:func:`_repeats`): the
+    sign of several runs of one model.
+    """
+    if made.unknown:
+        repeated = [v.name for v in layout.variables if _repeats(inputs[v.name], v)]
+        if repeated and len(inputs) > 1:
+            logger.warning(
+                "some runs have equal values of %s. If they are runs of one model under other "
+                "controls (the surrogate does not say which inputs are controls), the gate "
+                "does not show the error on models it has not seen; otherwise nothing is wrong",
+                ", ".join(repeated),
+                extra={"event": "surrogate_unknown_controls", "repeated": repeated},
+            )
+        return
+    if shared == 0 or models < 2:
+        return
+    logger.warning(
+        "%d of %d validated runs share their model with training runs: the gate does not show "
+        "the error on models the surrogate has not seen%s",
+        shared, runs, hint,
+        extra={"event": "surrogate_shared_models", "runs": shared, "models": models},
+    )  # fmt: skip
+
+
+def _held_out_training(
+    config: SurrogateConfig, case: SurrogateCase, model: object, training: SnapshotSet,
+    held_out: SnapshotSet,
+) -> SnapshotSet:  # fmt: skip
+    """Return ``training`` checked against the held-out runs' models.
+
+    Runs that share a model are warned of or, for a plugin that needs them apart, refused; for
+    such a plugin the calibration runs and coarse-only members of the held-out models go too.
+
+    Raises
+    ------
+    ConfigError
+        If held-out runs share a training run's model and the plugin needs them apart.
+    """
+    made = _model_inputs(model, case)
+    if made is None:
+        return training
+    if _leaves_out_models(model):
+        _check_validation_models(config, case)
+    first, trained = _run_models(made, held_out, training)
+    _refuse_models(config, model, first.runs, trained.runs)
+    if _leaves_out_models(model):
+        held = set(first.runs)
+        if trained.calibration and set(trained.calibration) <= held:
+            logger.warning(
+                "the surrogate is fitted without calibration runs: all of them have models of "
+                "held-out runs (raise [design] calibration)",
+                extra={"event": "surrogate_without_calibration"},
+            )
+        if dropped := trained.shared_extras(held):
+            logger.info(
+                "%d extra runs of held-out models are not used",
+                dropped,
+                extra={"event": "surrogate_extra_runs_left_out", "runs": dropped},
+            )
+        return trained.without(training, held)
+    both = {n: np.concatenate([held_out.inputs[n], v], axis=1) for n, v in training.inputs.items()}
+    seen = set(trained.runs)
+    _warn_shared_models(made, sum(m in seen for m in first.runs), held_out.n_runs,
+                        len(seen | set(first.runs)), both, training.layout, "")  # fmt: skip
+    return training
+
+
 def _with_gradients(config: SurrogateConfig, case: SurrogateCase) -> SurrogateCase:
     """Return ``case`` whose runs return their sensitivities.
 
@@ -2995,6 +3458,7 @@ def fingerprint_parts(
     # build gated on held-out runs; the mode itself stays, with its held_out = 0.)
     design.pop("folds", None)
     design.pop("fold_seed", None)
+    design.pop("fold_by", None)
     if not design.get("options"):
         # Absent before the plans' options existed: builds keep their digest.
         design.pop("options", None)
@@ -3255,9 +3719,12 @@ def _fit_fingerprint(config: SurrogateConfig) -> str:
     if config.design.validation == "folds":
         # The folds: absent for a build gated on held-out runs, whose
         # fingerprint keeps its bytes.
-        document["validation"] = {
+        validation: dict[str, object] = {
             "folds": config.design.n_folds, "fold_seed": _fold_seed(config)
         }  # fmt: skip
+        # What the folds leave out may follow from the plugin: compared with the build's own
+        # record instead (:func:`_same_models`).
+        document["validation"] = validation
     if _has_responses(config):
         # The gate's derived data, by the groups' content: other groups are
         # another gate on the same runs.
@@ -3378,6 +3845,9 @@ def plan_build(config: SurrogateConfig) -> SurrogateBuildPlan:
     assert config.surrogate.output_dir is not None
     case = _build_case(config, loaded)
     counted = calibration_count(config, case)
+    _check_validation_models(config, case)
+    _check_fit(config, case)
+    fold_by = _planned_fold_by(config)
     warnings = []
     notice = counted.notice()
     if notice is not None:
@@ -3395,6 +3865,7 @@ def plan_build(config: SurrogateConfig) -> SurrogateBuildPlan:
         # Stated wherever the plan is read: the verdict will be on the procedure.
         warnings.append(
             f"[design] validation = 'folds' ({config.design.n_folds} folds): {FOLDS_NOTE}"
+            + (FOLDS_BY_MODEL_NOTE if fold_by == "model" else "")
         )
     if config.design.plan == "lhs" and case.layout.n_state > 50:
         warnings.append(
@@ -3439,6 +3910,7 @@ def plan_build(config: SurrogateConfig) -> SurrogateBuildPlan:
         training=config.design.training,
         held_out=config.design.held_out,
         folds=config.design.n_folds if config.design.validation == "folds" else None,
+        fold_by=fold_by,
         simulator_runs=runs,
         coarse_only=config.design.coarse_only,
         calibration=counted.runs,
@@ -3608,6 +4080,8 @@ def _fields_problem(config: SurrogateConfig) -> str | None:
         return None
     if not callable(getattr(factory, "predict_fields", None)) or predicts_fields(model):
         return None
+    if not _has_responses(config) and set(config.case.fields) <= set(fit_fields_of(model)):
+        return None  # saved for its fit only
     return (
         f"[case] fields{_RESPONSES_TOO if _has_responses(config) else ''}: the surrogate "
         f"{config.surrogate.model!r} predicts no fields with its [surrogate] options: "
@@ -4142,6 +4616,8 @@ def _completed_build(directory: SurrogateDirectory, config: SurrogateConfig) -> 
     if saved is None or not all(f.is_file() for f in _model_files(directory)):
         return None
     case = _build_case(config)
+    if not _same_models(config, case, state):
+        return None
     if not _same_calibration(config, directory, _lenient_count(config, case)):
         return None
     parts = fingerprint_parts(config, case)
@@ -4196,6 +4672,18 @@ def _build(
             "replace: give the runs another name, or build without it to fit again"
         )
     case = _build_case(config, cell_graph=runs_only)
+    if not runs_only:  # a bank of runs is fitted by others
+        _check_validation_models(config, case)
+        try:
+            _check_fit(config, case)
+        except ConfigError:
+            # As above: a complete build is returned, though the plugin would refuse it here
+            # (a package it trains with is not installed on this host, say).
+            done = _completed_build(directory, config)
+            if done is not None:
+                return done
+            raise
+        _check_saved_models(config, case, directory)  # its plugin may need models since
     picked: ChosenSnapshots | None = None
     if config.design.plan == SNAPSHOTS_PLAN and not directory.read_state():
         # Before the folder is claimed: refused runs leave it free for a corrected list.
@@ -4220,13 +4708,16 @@ def _build(
         and _same_calibration(config, directory, lenient)
     ):
         saved = directory.read_json(SUMMARY)
+        same = _same_models(config, case, state)
         # A complete build whose model files are gone (deleted, say, to drop a model a
         # changed format cannot read) is fitted again on the runs it made.
-        if saved is not None and _model_intact(directory):
+        if saved is not None and same and _model_intact(directory):
             return BuildResult(directory.path, SurrogateBuildSummary.model_validate(saved))
         if saved is not None:
             logger.info(
-                "surrogate model files missing or changed; refitting on the runs made",
+                "surrogate model files missing or changed; refitting on the runs made"
+                if same
+                else "the folds leave out something else now; refitting on the runs made",
                 extra={"event": "surrogate_refit_missing_model"},
             )
     plan = design_plan(config)
@@ -4297,6 +4788,10 @@ def _build(
         )  # fmt: skip
     if isinstance(plan, BuiltinDesign) and picked is None:
         design = _reconciled_design(config, case, directory, design, counted)
+    if not runs_only:
+        _check_design_models(config, case, design)
+        if design.plan not in FREE_PLANS and picked is None:  # their runs are made
+            _check_fit(config, case, design)
     notice = counted.notice()
     if notice is not None:
         logger.info(
@@ -4519,6 +5014,9 @@ def _build(
                     extra={"event": "surrogate_runs_only", "runs": simulator_runs})  # fmt: skip
         return BuildResult(directory.path, summary)
     _refuse_inactive(directory.path, case.derived)
+    # Those the shipped model is fitted with; a held-out build may leave some out.
+    used_calibration = len(calibration_values)
+    used_coarse_only = 0 if coarse_only is None else coarse_only[1].shape[1]
     try:
         model = surrogate_models.create(section.model, **section.options)
     except (TypeError, ValueError) as error:
@@ -4541,20 +5039,29 @@ def _build(
         else:
             assert held_out is not None
             assert training is not None
+            training = _held_out_training(config, case, model, training, held_out)
+            used_calibration = len(training.calibration_ids)
+            used_coarse_only = training.n_coarse_only
             fitted = fit_and_gate(
                 model, training, held_out, streams["surrogate"],
                 tolerances=config.gate.tolerances(), variances=case.variances,
                 kinds=config.gate.kinds, extent=section.extent, failed=failed_ids,
                 objective=case.objective_of(), derived=case.derived,
             )  # fmt: skip
-    except (TypeError, ValueError, ArithmeticError, LookupError, AttributeError) as error:
-        # A plugin's own failure (an option of the wrong type, a shape it cannot take), named
+    except (TypeError, ValueError, ArithmeticError, LookupError, AttributeError,
+            ImportError) as error:  # fmt: skip
+        # A plugin's own failure (an option of the wrong type, a shape it cannot take, a package
+        # it trains with that is not installed; the runs are kept), named
         # with its options, never a traceback from inside the plugin.
         given = ", ".join(f"{k} = {v!r}" for k, v in section.options.items()) or "no options"
         raise ConfigError(
             f"the surrogate {section.model!r} ({given}) cannot be fitted: "
             f"{type(error).__name__}: {error}"
         ) from error
+    if directory.read_state().get("complete"):
+        # Until its summary is written, a build killed here is neither the last one, whose
+        # summary is still there, nor this one: the next start fits it again.
+        directory.write_state(complete=False)
     stored = write_surrogate(
         directory.model,
         plugin=section.model,
@@ -4619,9 +5126,9 @@ def _build(
     summary = _summary(config, design, case, failed, 0, simulator_runs).model_copy(update={
         "status": "complete",
         "gate": fitted.gate, "identity": stored.identity,
-        "coarse_only_runs": 0 if coarse_only is None else coarse_only[1].shape[1],
+        "coarse_only_runs": used_coarse_only,
         "coarse_only_failed": sorted(coarse_only_failed),
-        "calibration_runs": len(calibration_values),
+        "calibration_runs": used_calibration,
         "calibration_failed": sorted(calibration_failed),
         "calibration_fallback": fallback,
         "model": str(MODEL),
@@ -4633,7 +5140,13 @@ def _build(
         "validation": fitted.validation,
     })  # fmt: skip
     directory.write_json(SUMMARY, json.loads(summary.model_dump_json()))
-    directory.write_state(complete=True, fit_fingerprint=fit_key, identity=stored.identity)
+    rule = _models_rule(config, case)
+    kept_apart = {} if rule is None and MODELS_RULE not in directory.read_state() else {
+        MODELS_RULE: rule
+    }  # fmt: skip
+    directory.write_state(
+        complete=True, fit_fingerprint=fit_key, identity=stored.identity, **kept_apart
+    )
     logger.info(
         "surrogate built",
         extra={"event": "surrogate_built", "identity": stored.identity,
@@ -4670,8 +5183,12 @@ def _fit_by_folds(
         _hand_connectivity(model, directory)
         return model
 
-    split = fold_split(snapshots.run_ids, config.design.n_folds, _fold_seed(config))
+    split, models = _split_of(config, case, first, snapshots)
     graph = _cell_graph_part(config)  # read once: it may be large
+    if models is not None and (models.calibration or models.coarse_only):
+        # Such a fold is fitted without some of the extra runs: not the fold of the same runs
+        # that folds of single runs would save.
+        graph = {**graph, "fold_by": "model"}
     keys = [_fold_key(config, snapshots, k, fold, graph) for k, fold in enumerate(split)]
 
     def saved(k: int) -> FoldPrediction | None:
@@ -4688,7 +5205,7 @@ def _fit_by_folds(
         fold_seed=_fold_seed(config), tolerances=config.gate.tolerances(),
         variances=case.variances, kinds=config.gate.kinds, extent=section.extent,
         failed=failed, objective=case.objective_of(), saved=saved, save=save,
-        stopped=stopped, derived=case.derived,
+        stopped=stopped, derived=case.derived, models=models,
     )  # fmt: skip
 
 
@@ -6459,7 +6976,9 @@ def _model_refit_refusals(section: SurrogateRunSection, model: ActiveModel) -> l
             f"{where} {name} trains on coarse "
             'runs, which a run does not make; use "stop" or "simulator", or rebuild it'
         )
-    if model.domain.fields and not getattr(model.model, "refits_without_fields", False):
+    if (model.domain.fields or fit_fields_of(model.model)) and not getattr(
+        model.model, "refits_without_fields", False
+    ):
         # A refit's snapshots hold the outputs alone: the fit would fail, the runs spent.
         found.append(
             f"{where} {name} was fitted on state fields, which a run's checks do not save, and "
